@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { ConnectorApiError } from "../http-retry.js";
 import { describeErrorForOperator, WearablesInputError } from "./errors.js";
 
 test("foreign errors expose only the error class and errno code", () => {
@@ -29,4 +30,17 @@ test("wearables' own input errors pass through verbatim", () => {
     describeErrorForOperator(new WearablesInputError("invalid days '0'")),
     "invalid days '0'",
   );
+});
+
+test("connector API errors keep their authored message for operators", () => {
+  const err = new ConnectorApiError("Dead API responded 503 for /v1/lifelogs", 503);
+  err.name = "DeadApiError";
+  assert.equal(
+    describeErrorForOperator(err),
+    "DeadApiError: Dead API responded 503 for /v1/lifelogs",
+  );
+});
+
+test("plain foreign errors still expose only the class name", () => {
+  assert.equal(describeErrorForOperator(new Error("raw vendor body")), "Error");
 });

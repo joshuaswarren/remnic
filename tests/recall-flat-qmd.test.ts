@@ -48,7 +48,12 @@ for (const explicitCollection of [false, true]) {
   test(`flat QMD ${explicitCollection ? "explicit collection" : "namespace fanout bypass"} preserves candidate union and merges native identity (#3194)`, async () => {
     const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-flat-qmd-"));
     try {
-      const cfg = parseConfig({ memoryDir, namespacesEnabled: false, qmdSearchStrategy: "lex-vec" });
+      const cfg = parseConfig({
+        memoryDir,
+        namespacesEnabled: false,
+        qmdSearchStrategy: "lex-vec",
+        recallQmdFetchDeadlineMs: 0,
+      });
       // Pin the Oct 19 recall budgets: this fix must never buy correctness by timing out earlier.
       assert.deepEqual(
         [cfg.recallOuterTimeoutMs, cfg.recallCoreDeadlineMs, cfg.recallEnrichmentDeadlineMs, cfg.qmdDaemonTimeoutMs],
@@ -67,19 +72,21 @@ for (const explicitCollection of [false, true]) {
       const hit = (docid: string, p: string, score: number): QmdSearchResult => ({
         docid, path: p, score, snippet: RAW_CHUNK, line: 23, transport: "daemon",
       });
+      // lex-vec runs its lex+vec legs inside one QMD plan, so the vec-side
+      // candidate arrives through the primary search, not a hybrid top-up.
       const primary = [
         hit("qmd-shared", `${cfg.qmdCollection}/${relative(shared.path)}`, 1.01),
         hit("qmd-only", `qmd://${cfg.qmdCollection}/${relative(qmdOnly.path)}`, 0.9),
         hit("stale", `${cfg.qmdCollection}/facts/stale.md`, 0.5),
+        hit("hybrid", `${cfg.qmdCollection}/${relative(hybridOnly.path)}`, 0.8),
       ];
-      const hybrid = [hit("hybrid", `${cfg.qmdCollection}/${relative(hybridOnly.path)}`, 0.8)];
       const calls: unknown[][] = [];
       const controller = new AbortController();
       const onDegradation = () => {};
       const searchOptions = { explain: true, candidateLimit: 96, rerank: false };
       orchestrator.qmd = {
         search: async (...args: unknown[]) => { calls.push(["search", ...args]); return primary; },
-        hybridSearch: async (...args: unknown[]) => { calls.push(["hybrid", ...args]); return hybrid; },
+        hybridSearch: async () => { throw new Error("lex-vec must not run a separate hybrid top-up"); },
       };
       const seedPaths = new Set<string>([shared.path, nativeOnly.path]);
       const results = await orchestrator.fetchQmdMemoryResultsWithArtifactTopUp("Recall regression", 8, 12, {
@@ -96,8 +103,7 @@ for (const explicitCollection of [false, true]) {
       const collection = explicitCollection ? cfg.qmdCollection : undefined;
       assert.deepEqual(calls, [
         ["search", "Recall regression", collection, 12, searchOptions, execution],
-        ["hybrid", "Recall regression", collection, 12, execution],
-      ], "both sources, collection selection, candidate headroom, search hints and cancellation are unchanged");
+      ], "lex-vec issues one QMD plan; collection selection, candidate headroom, search hints and cancellation are unchanged");
       assert.deepEqual([...seedPaths].sort(), [shared.path, nativeOnly.path].sort());
       assert.deepEqual(results.map((r: QmdSearchResult) => r.path).sort(),
         [...memories.map((m) => m.path), path.join(memoryDir, "facts/stale.md")].sort(),
@@ -181,7 +187,7 @@ for (const budget of [undefined, 90_000, 0]) {
 test("namespaced recall keeps every namespace candidate and its fanout options (#3194)", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-qmd-namespace-parity-"));
   try {
-    const cfg = parseConfig({ memoryDir, namespacesEnabled: true });
+    const cfg = parseConfig({ memoryDir, namespacesEnabled: true, recallQmdFetchDeadlineMs: 0 });
     const orchestrator = flatHarness(cfg);
     const namespaces = ["team-a", "team-b"];
     const hits = namespaces.map((namespace) => ({

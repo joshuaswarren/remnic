@@ -697,6 +697,28 @@ test("startup retries share one pending maintenance discovery and only a later r
   }
 });
 
+test("destroy during transcript startup prevents later summarizer initialization", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-retired-transcript-"));
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  const orchestrator = new Orchestrator(parseConfig({ memoryDir, qmdEnabled: false }));
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  orchestrator.transcript.initialize = () => {
+    reached.resolve();
+    return release.promise;
+  };
+  const summarize = t.mock.method(orchestrator.summarizer, "initialize");
+  const initializing = orchestrator.initialize();
+  try {
+    assert.notEqual(await withTestDeadline(reached.promise), "deadline");
+    await orchestrator.destroy();
+  } finally {
+    release.resolve();
+    await initializing;
+  }
+  assert.equal(summarize.mock.callCount(), 0);
+});
+
 test("destroying a paused initializer prevents its later raw catalog and maintenance discovery", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-destroy-before-discovery-"));
   const orchestrator = new Orchestrator(
@@ -1178,6 +1200,9 @@ test("a stale startup-search-sync disposal cannot replace the newer QMD backend"
     probe: async () => true,
     debugStatus: () => "newer-qmd",
     isAvailable: () => true,
+    markUnavailable() {
+      this.available = false;
+    },
     search: async () => [],
   };
 
@@ -1187,6 +1212,9 @@ test("a stale startup-search-sync disposal cannot replace the newer QMD backend"
       probe: async () => true,
       debugStatus: () => "old-qmd",
       isAvailable: () => true,
+      markUnavailable() {
+        this.available = false;
+      },
       search: async () => [],
     };
     (orchestrator as any).passiveCorrectionService = () => ({
@@ -1604,6 +1632,8 @@ test("daemon start builds the fact-hash index once in the background and a save 
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-warm-fact-hash-"));
   const orchestrator = new Orchestrator(
     parseConfig({
+      // The preference warm-up also reads the corpus; this test counts only the fact-hash build.
+      ircEnabled: false,
       memoryDir,
       workspaceDir: path.join(memoryDir, "workspace"),
       qmdEnabled: false,
@@ -1623,6 +1653,8 @@ test("daemon start builds the fact-hash index once in the background and a save 
   let releaseCorpus: (() => void) | undefined;
   try {
     const storage = await orchestrator.getStorage("default");
+    // Storage objects that strip citations differently cannot share an index, so this one has to build its own.
+    storage.citationTemplateHistory = ["[[{sessionId}]]"];
     const realRead = storage.readAllMemories.bind(storage);
     let corpusReads = 0;
     let signalStarted!: () => void;
@@ -2019,6 +2051,7 @@ interface SyncTestQmd {
   lastUpdateRanAtMs: number | null;
   lastUpdateFailedAtMs: number | null;
   resetUpdateThrottles(): void;
+  markUnavailable?(): void;
 }
 
 function syncTestQmd(overrides: Partial<SyncTestQmd> = {}): SyncTestQmd {
@@ -2118,6 +2151,185 @@ test("a startup sync that skips a namespace names it and counts namespaces, not 
     assert.deepEqual(warnings, []);
   } finally {
     resetLogger();
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("a missing default collection marks the dropped backend unavailable before the noop swap (#3697)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-sync-missing-"));
+  const orchestrator = new Orchestrator(syncTestConfig(memoryDir, false));
+  // SAFETY: qmd and disposeSearchBackendIfNeeded are private orchestrator
+  // seams the neighbouring startup-sync tests stub the same way.
+  const orch = orchestrator as any;
+  let markUnavailableCalls = 0;
+  let updateCalls = 0;
+  try {
+    const missingQmd = syncTestQmd({
+      ensureCollection: async () => "missing",
+      update: async () => { updateCalls += 1; },
+      markUnavailable: () => { markUnavailableCalls += 1; },
+    });
+    orch.qmd = missingQmd;
+    orch.disposeSearchBackendIfNeeded = async () => undefined;
+
+    assert.equal(await orchestrator.startupSearchSync(), false);
+    assert.equal(markUnavailableCalls, 1, "the dropped backend must be told it is unavailable");
+    assert.ok(orch.qmd instanceof NoopSearchBackend, "the missing backend is replaced by the noop backend");
+    assert.equal(updateCalls, 0, "no corpus update runs against a missing collection");
+  } finally {
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("a missing default collection still clears a custom backend's available flag without markUnavailable (#3697)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-sync-missing-legacy-"));
+  const orchestrator = new Orchestrator(syncTestConfig(memoryDir, false));
+  // SAFETY: qmd and disposeSearchBackendIfNeeded are private orchestrator
+  // seams the neighbouring startup-sync tests stub the same way.
+  const orch = orchestrator as any;
+  try {
+    const legacyQmd = { ...syncTestQmd({ ensureCollection: async () => "missing" }), available: true };
+    orch.qmd = legacyQmd;
+    orch.disposeSearchBackendIfNeeded = async () => undefined;
+
+    assert.equal(await orchestrator.startupSearchSync(), false);
+    assert.equal(legacyQmd.available, false, "a backend without markUnavailable keeps the direct flag reset");
+    assert.ok(orch.qmd instanceof NoopSearchBackend);
+  } finally {
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("a startup sync detects an update failure the fail-open update swallowed (#3697)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-sync-silent-fail-"));
+  const orchestrator = new Orchestrator(syncTestConfig(memoryDir, false));
+  const warnings: string[] = [];
+  initLogger({ info() {}, warn: (msg) => { warnings.push(msg); }, error() {}, debug() {} }, false);
+  const events: string[] = [];
+  try {
+    const qmd = syncTestQmd({
+      lastUpdateFailedAtMs: 1,
+      resetUpdateThrottles: () => {
+        events.push("reset");
+        qmd.lastUpdateFailedAtMs = null;
+      },
+      update: async () => {
+        events.push("update");
+        qmd.lastUpdateFailedAtMs = 2;
+      },
+    });
+    // SAFETY: the stub covers every qmd member startupSearchSync touches;
+    // the field is private so the test injects it through `any`.
+    (orchestrator as any).qmd = qmd;
+
+    assert.equal(await orchestrator.startupSearchSync(), false);
+    assert.deepEqual(events, ["reset", "update"], "throttles are reset before the update runs");
+    assert.ok(
+      warnings.some((msg) => msg.includes("update silently failed")),
+      `the swallowed failure must be reported; warnings: ${JSON.stringify(warnings)}`,
+    );
+  } finally {
+    resetLogger();
+    await orchestrator.destroy().catch(() => undefined);
+    await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("post-gate rewarm keeps the epoch abort linked while the ensure is in flight", async () => {
+  const originalTimeout = process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS;
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-rewarm-epoch-abort-"));
+  const orchestrator = new Orchestrator(
+    parseConfig({
+      memoryDir,
+      workspaceDir: path.join(memoryDir, "workspace"),
+      qmdEnabled: true,
+      namespacesEnabled: true,
+      namespaceCatalogEnabled: false,
+      defaultNamespace: "default",
+      sharedNamespace: "shared",
+      namespacePolicies: [],
+      embeddingFallbackEnabled: false,
+      identityContinuityEnabled: false,
+      transcriptEnabled: false,
+      hourlySummariesEnabled: false,
+      compoundingEnabled: false,
+      knowledgeIndexEnabled: false,
+    }),
+  );
+  const enabledQmd = {
+    probe: async () => true,
+    debugStatus: () => "synthetic-qmd",
+    isAvailable: () => true,
+    search: async () => [],
+  };
+  let releaseRewarm: (() => void) | undefined;
+  const rewarmFlight = new Promise<void>((resolve) => {
+    releaseRewarm = resolve;
+  });
+  let markRewarmCalled: (() => void) | undefined;
+  const rewarmCalled = new Promise<void>((resolve) => {
+    markRewarmCalled = resolve;
+  });
+  let rewarmSignal: AbortSignal | undefined;
+  let rewarmNamespace: string | undefined;
+
+  try {
+    process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = "1000";
+    // SAFETY: private orchestrator seam; the stub stands in for the real QMD client.
+    (orchestrator as any).qmd = enabledQmd;
+    // SAFETY: private orchestrator seam; the stub fixes namespace discovery to the default set.
+    (orchestrator as any).maintenanceNamespaces = () => Promise.resolve(["default"]);
+    // SAFETY: private orchestrator seam; the stub clears the router's collection cache.
+    (orchestrator as any).namespaceSearchRouter.clearCache = () => undefined;
+    // SAFETY: namespaceSearchRouter is a private orchestrator seam; the stub hangs
+    // so the startup batch settles `unknown` and the post-gate rewarm path runs.
+    (orchestrator as any).namespaceSearchRouter.ensureNamespaceCollection = async () =>
+      new Promise(() => undefined);
+    // SAFETY: same private seam; the stub returns the router's
+    // NamespaceUpdateResult shape (backendCount, eligibleNamespaces).
+    (orchestrator as any).namespaceSearchRouter.updateNamespacesDetailed = async (namespaces: string[]) => ({
+      backendCount: namespaces.length,
+      eligibleNamespaces: [...namespaces],
+    });
+    // SAFETY: same private seam; captures the epoch-linked signal and holds the
+    // re-ensure in flight so the test can abort the startup epoch mid-flight.
+    (orchestrator as any).namespaceSearchRouter.rewarmNamespaceCollection = (
+      namespace: string,
+      execution?: { signal?: AbortSignal },
+    ) => {
+      rewarmNamespace = namespace;
+      rewarmSignal = execution?.signal;
+      markRewarmCalled?.();
+      return rewarmFlight;
+    };
+
+    const initialized = await withTestDeadline(
+      orchestrator.initialize().then(() => "settled" as const),
+    );
+    assert.equal(initialized, "settled", "the timed-out startup check must not block initialize");
+    await withTestDeadline(rewarmCalled);
+    assert.equal(rewarmNamespace, "default");
+    assert.equal(rewarmSignal?.aborted, false);
+
+    // destroy() synchronously aborts the startup epoch controller. If the
+    // rewarm callback returned the router promise without awaiting it, the
+    // finally block already ran epochAbort.dispose() and unlinked the epoch
+    // signal — the in-flight ensure would observe nothing.
+    const destroyPromise = orchestrator.destroy().catch(() => undefined);
+    assert.equal(
+      rewarmSignal?.aborted,
+      true,
+      "an epoch abort during an in-flight rewarm ensure must reach its signal",
+    );
+    releaseRewarm?.();
+    await destroyPromise;
+  } finally {
+    releaseRewarm?.();
+    if (originalTimeout === undefined) delete process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS;
+    else process.env.REMNIC_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = originalTimeout;
     await orchestrator.destroy().catch(() => undefined);
     await rm(memoryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -9,11 +9,15 @@ import {
   clearHarmonicGraphCache,
   harmonicGraphCacheStats,
   type ProjectedHarmonicGraph,
+  readAbstractionNodes,
+  readCueAnchors,
   readProjectedHarmonicGraph,
   searchHarmonicRetrieval,
+  setHarmonicGraphBuildTestHooks,
   settleHarmonicGraphBuilds,
 } from "./harmonic-retrieval.js";
 import { bumpMemoryCorpusVersionForDir } from "./memory-corpus-version.js";
+import { setJsonStoreReadTestHooks } from "./json-store.js";
 import { StorageManager } from "./storage.js";
 
 function node(nodeId: string, title: string, sourceMemoryIds: string[]): AbstractionNode {
@@ -43,7 +47,7 @@ async function withDir(run: (memoryDir: string, storage: StorageManager) => Prom
   }
 }
 
-const read = (memoryDir: string, extra: { nowMs?: number } = {}) =>
+const read = (memoryDir: string, extra: { nowMs?: number; ttlMs?: number } = {}) =>
   readProjectedHarmonicGraph({ memoryDir, anchorsEnabled: true, useCache: true, ...extra });
 
 test("a second cached read does no file reads", async () => {
@@ -63,7 +67,7 @@ test("a second cached read does no file reads", async () => {
   });
 });
 
-test("a recall after a new memory is saved sees it", async () => {
+test("a recall after a new memory is saved sees it once the background rebuild lands (#15477)", async () => {
   await withDir(async (memoryDir, storage) => {
     const first = await storage.writeMemory("fact", "alpha harmonic", { source: "test" });
     await recordAbstractionNode({ memoryDir, node: node("n1", "alpha harmonic", [first.id]) });
@@ -76,12 +80,19 @@ test("a recall after a new memory is saved sees it", async () => {
 
     const second = await storage.writeMemory("fact", "bravo cache", { source: "test" });
     await recordAbstractionNode({ memoryDir, node: node("n2", "bravo cache", [second.id]) });
+    // The write bumped the stamp. Stale-while-revalidate (issue #15477) serves
+    // the cached graph for this recall and rebuilds behind it, instead of making
+    // the recall wait for a full rebuild; the rebuild's result is what the next
+    // recall sees.
+    const stale = await searchHarmonicRetrieval(query);
+    assert.equal(stale.length, 0, "the recall is answered from the cached graph without waiting");
+    await settleHarmonicGraphBuilds();
     const results = await searchHarmonicRetrieval(query);
     assert.deepEqual(results.map((result) => result.node.nodeId), ["n2"]);
   });
 });
 
-test("an out-of-band corpus bump invalidates, so a source that leaves the active set drops out", async () => {
+test("an out-of-band corpus bump revalidates behind the caller, then drops a source that left the active set", async () => {
   await withDir(async (memoryDir, storage) => {
     const memory = await storage.writeMemory("fact", "gamma status fact", { source: "test" });
     await recordAbstractionNode({ memoryDir, node: node("n1", "gamma status fact", [memory.id]) });
@@ -92,7 +103,45 @@ test("an out-of-band corpus bump invalidates, so a source that leaves the active
       (await readFile(memoryPath, "utf8")).replace("category: fact", "category: fact\nstatus: quarantined"),
     );
     bumpMemoryCorpusVersionForDir(memoryDir);
+    // Stale-while-revalidate (issue #15477): the bump answers from the cached
+    // graph and rebuilds behind the caller; the rebuild is what applies the
+    // governance change to every later recall.
+    assert.equal((await read(memoryDir)).nodes.length, 1);
+    await settleHarmonicGraphBuilds();
     assert.equal((await read(memoryDir)).nodes.length, 0);
+  });
+});
+
+test("a stamp change answers from the stale graph without waiting for the rebuild (#15477)", async (t) => {
+  await withDir(async (memoryDir, storage) => {
+    const first = await storage.writeMemory("fact", "sigma swr fact", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n1", "sigma swr fact", [first.id]) });
+    assert.equal((await read(memoryDir)).nodes.length, 1);
+
+    // A memory write bumps the corpus sentinel, so the cached graph stops
+    // matching the stamp. A slow rebuild must not make the recall wait for it.
+    setHarmonicGraphBuildTestHooks({ buildDelayMs: 250 });
+    t.after(() => setHarmonicGraphBuildTestHooks(null));
+    const second = await storage.writeMemory("fact", "sigma swr fact two", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n2", "sigma swr fact two", [second.id]) });
+
+    const deadlineExitsBefore = harmonicGraphCacheStats.deadlineExits;
+    const staleBefore = harmonicGraphCacheStats.stale;
+    const started = Date.now();
+    const stale = await readProjectedHarmonicGraph({
+      memoryDir,
+      anchorsEnabled: true,
+      useCache: true,
+      waitBudgetMs: 25,
+    });
+    const elapsedMs = Date.now() - started;
+    assert.equal(stale.nodes.length, 1, "the cached graph is served while the rebuild runs behind the caller");
+    assert.ok(elapsedMs < 200, `stale read waited ${elapsedMs}ms for the rebuild`);
+    assert.equal(harmonicGraphCacheStats.deadlineExits, deadlineExitsBefore, "no wait-budget drop-out on a stamp change");
+    assert.equal(harmonicGraphCacheStats.stale, staleBefore + 1, "the stale hit is counted");
+
+    await settleHarmonicGraphBuilds();
+    assert.equal((await read(memoryDir)).nodes.length, 2, "the background rebuild lands for the next recall");
   });
 });
 
@@ -208,8 +257,12 @@ for (const { name, write, expected } of storeWrites) {
 
       await write(memoryDir, { m1: m1.id, m2: m2.id });
       const missesBefore = harmonicGraphCacheStats.misses;
+      // The store write bumped the stamp: this read is answered from the cached
+      // graph while the refresh runs behind it (stale-while-revalidate, #15477).
+      await counts(memoryDir);
+      assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "a refresh was started");
+      await settleHarmonicGraphBuilds();
       assert.deepEqual(await counts(memoryDir), expected);
-      assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1);
     });
   });
 }
@@ -222,6 +275,10 @@ test("pruneOrphanCueAnchors alone invalidates the cached graph", async () => {
     await rm(path.join(memoryDir, "state", "abstraction-nodes", "nodes", new Date().toISOString().slice(0, 10), "n2.json"), { force: true });
     assert.deepEqual(await counts(memoryDir), { nodes: 2, anchors: 2 });
     assert.equal(await pruneOrphanCueAnchors({ memoryDir }), 1);
+    // Stale-while-revalidate (#15477): the prune serves the cached graph, then
+    // its background rebuild drops the orphaned node and anchor.
+    await counts(memoryDir);
+    await settleHarmonicGraphBuilds();
     assert.deepEqual(await counts(memoryDir), { nodes: 1, anchors: 1 });
   });
 });
@@ -269,13 +326,32 @@ test("a read past the TTL answers from the stale graph and refreshes behind it",
     const clock = t.mock.method(Date, "now", () => start);
     assert.equal((await read(memoryDir)).nodes.length, 1);
     await rm(nodeFile, { force: true });
-    clock.mock.mockImplementation(() => start + 29_000);
+    clock.mock.mockImplementation(() => start + 299_000);
     assert.equal((await read(memoryDir)).nodes.length, 1, "still cached inside the TTL");
     const missesBefore = harmonicGraphCacheStats.misses;
-    clock.mock.mockImplementation(() => start + 31_000);
+    clock.mock.mockImplementation(() => start + 301_000);
     assert.equal((await read(memoryDir)).nodes.length, 1, "past the TTL the caller does not wait for a rebuild");
     assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "a refresh was started");
     await until(async () => (await read(memoryDir)).nodes.length === 0);
+  });
+});
+
+test("a custom ttlMs moves the refresh boundary (COS-825)", async (t) => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "theta ttl fact", { source: "test" });
+    const nodeFile = await recordAbstractionNode({ memoryDir, node: node("n1", "theta ttl fact", [memory.id]) });
+    const start = Date.now();
+    const clock = t.mock.method(Date, "now", () => start);
+    assert.equal((await read(memoryDir, { ttlMs: 2_000 })).nodes.length, 1);
+    await rm(nodeFile, { force: true });
+    clock.mock.mockImplementation(() => start + 1_999);
+    const before = { ...harmonicGraphCacheStats };
+    assert.equal((await read(memoryDir, { ttlMs: 2_000 })).nodes.length, 1, "fresh inside the custom TTL");
+    assert.equal(harmonicGraphCacheStats.misses, before.misses, "no refresh inside the custom TTL");
+    clock.mock.mockImplementation(() => start + 2_001);
+    assert.equal((await read(memoryDir, { ttlMs: 2_000 })).nodes.length, 1, "past the custom TTL the stale graph is served");
+    assert.equal(harmonicGraphCacheStats.misses, before.misses + 1, "a refresh was started at the custom TTL");
+    await until(async () => (await read(memoryDir, { ttlMs: 2_000 })).nodes.length === 0);
   });
 });
 
@@ -287,8 +363,8 @@ test("a graph past the stale limit is rebuilt before it is served", async (t) =>
     const clock = t.mock.method(Date, "now", () => start);
     assert.equal((await read(memoryDir)).nodes.length, 1);
     await rm(nodeFile, { force: true });
-    clock.mock.mockImplementation(() => start + 330_000);
-    assert.equal((await read(memoryDir)).nodes.length, 0, "the stale window ends 300 s after the TTL, at 330 s");
+    clock.mock.mockImplementation(() => start + 601_000);
+    assert.equal((await read(memoryDir)).nodes.length, 0, "the stale window ends 300 s after the 300 s TTL, at 600 s");
   });
 });
 
@@ -300,7 +376,7 @@ test("a graph is still served stale one millisecond before the stale window ends
     const clock = t.mock.method(Date, "now", () => start);
     assert.equal((await read(memoryDir)).nodes.length, 1);
     await rm(nodeFile, { force: true });
-    clock.mock.mockImplementation(() => start + 329_999);
+    clock.mock.mockImplementation(() => start + 599_999);
     assert.equal((await read(memoryDir)).nodes.length, 1, "up to 300 s past the TTL the stale graph is served");
     await settleHarmonicGraphBuilds();
   });
@@ -400,17 +476,17 @@ test("a failing refresh is retried at most once per TTL, not on every stale read
     const clock = t.mock.method(Date, "now", () => start);
     assert.equal((await read(memoryDir)).nodes.length, 1);
     const restore = await breakNodeStore(memoryDir);
-    clock.mock.mockImplementation(() => start + 31_000);
+    clock.mock.mockImplementation(() => start + 301_000);
     const missesBefore = harmonicGraphCacheStats.misses;
     assert.equal((await read(memoryDir)).nodes.length, 1, "the stale graph is still served");
     await settleHarmonicGraphBuilds();
     assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "one refresh was started");
-    clock.mock.mockImplementation(() => start + 40_000);
+    clock.mock.mockImplementation(() => start + 310_000);
     for (let i = 0; i < 5; i += 1) await read(memoryDir);
     await settleHarmonicGraphBuilds();
     assert.equal(harmonicGraphCacheStats.misses, missesBefore + 1, "no new build inside the backoff");
     await restore();
-    clock.mock.mockImplementation(() => start + 62_000);
+    clock.mock.mockImplementation(() => start + 602_000);
     await read(memoryDir);
     await until(async () => harmonicGraphCacheStats.misses === missesBefore + 2);
   });
@@ -572,5 +648,154 @@ test("clearing the cache drops a running build: the next read starts its own and
     }
     await old;
     assert.equal(await read(memoryDir), kept, "the finished old build did not overwrite the newer cache entry");
+  });
+});
+
+test("the parsed node store survives a memory write but reloads on a node write", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "rho store cache fact", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n1", "rho store cache fact", [memory.id]) });
+    const first = await readAbstractionNodes({ memoryDir });
+    assert.equal(first.length, 1);
+    // A memory write moves the corpus sentinels — the projected-graph stamp —
+    // but not the node-store sentinel, so the parsed store is reused instead of
+    // re-reading every node file.
+    await storage.writeMemory("fact", "rho unrelated memory write", { source: "test" });
+    assert.equal(await readAbstractionNodes({ memoryDir }), first);
+    // A node write bumps the node-store sentinel: the next read is a fresh scan.
+    await recordAbstractionNode({ memoryDir, node: node("n2", "rho store cache fact", [memory.id]) });
+    const third = await readAbstractionNodes({ memoryDir });
+    assert.notEqual(third, first);
+    assert.equal(third.length, 2);
+  });
+});
+
+test("the parsed cue anchor store survives a memory write but reloads on an anchor write", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "sigma anchor cache fact", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n1", "sigma anchor cache fact", [memory.id]) });
+    await recordCueAnchor({ memoryDir, anchor: anchor("a1", "n1", memory.id) });
+    const first = await readCueAnchors({ memoryDir });
+    assert.equal(first.length, 1);
+    await storage.writeMemory("fact", "sigma unrelated memory write", { source: "test" });
+    assert.equal(await readCueAnchors({ memoryDir }), first);
+    await recordCueAnchor({ memoryDir, anchor: anchor("a2", "n1", memory.id) });
+    const third = await readCueAnchors({ memoryDir });
+    assert.notEqual(third, first);
+    assert.equal(third.length, 2);
+  });
+});
+
+test("a node write between reads is picked up even when another reader cached mid-write", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "tau stamp race fact", { source: "test" });
+    await recordAbstractionNode({ memoryDir, node: node("n1", "tau stamp race fact", [memory.id]) });
+    const first = await readAbstractionNodes({ memoryDir });
+    assert.equal(first.length, 1);
+    await recordAbstractionNode({ memoryDir, node: node("n2", "tau stamp race fact", [memory.id]) });
+    const second = await readAbstractionNodes({ memoryDir });
+    assert.equal(second.length, 2, "the bump after the write invalidates the earlier entry");
+    assert.equal(await readAbstractionNodes({ memoryDir }), second, "and the fresh set caches for the next reader");
+  });
+});
+
+const SAME_LEN_ALPHA = "1234567890";
+const SAME_LEN_BRAVO = "0987654321";
+
+/** Integral-second mtime avoids sub-ms truncation in `Date`/`utimes` comparisons. */
+const PINNED_STORE_MTIME_MS = 1_704_000_000_000;
+
+async function pinIntegralMtime(filePath: string, mtimeMs = PINNED_STORE_MTIME_MS) {
+  await utimes(filePath, new Date(mtimeMs), new Date(mtimeMs));
+}
+
+async function atomicReplacePreservingSizeAndMtime(
+  filePath: string,
+  mutate: (body: string) => string,
+  mtimeMs = PINNED_STORE_MTIME_MS,
+) {
+  const before = await stat(filePath);
+  const body = mutate(await readFile(filePath, "utf8"));
+  assert.equal(Buffer.byteLength(body), before.size, "preserved byte length");
+  const dir = path.dirname(filePath);
+  const tmp = path.join(dir, `.${path.basename(filePath)}.replace-${process.pid}.tmp`);
+  await writeFile(tmp, body, "utf8");
+  await utimes(tmp, new Date(mtimeMs), new Date(mtimeMs));
+  await rename(tmp, filePath);
+}
+
+test("out-of-band same-size same-mtime replacement invalidates parsed node and anchor stores", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", SAME_LEN_ALPHA, { source: "test" });
+    const nodePath = await recordAbstractionNode({
+      memoryDir,
+      node: node("n1", SAME_LEN_ALPHA, [memory.id]),
+    });
+    await pinIntegralMtime(nodePath);
+    assert.equal((await readAbstractionNodes({ memoryDir }))[0]?.title, SAME_LEN_ALPHA);
+    await atomicReplacePreservingSizeAndMtime(nodePath, (body) =>
+      body.replaceAll(SAME_LEN_ALPHA, SAME_LEN_BRAVO),
+    );
+    assert.equal((await readAbstractionNodes({ memoryDir }))[0]?.title, SAME_LEN_BRAVO);
+
+    clearHarmonicGraphCache();
+    const anchorPath = await recordCueAnchor({
+      memoryDir,
+      anchor: anchor(SAME_LEN_ALPHA, "n1", memory.id),
+    });
+    await pinIntegralMtime(anchorPath);
+    assert.equal((await readCueAnchors({ memoryDir }))[0]?.anchorId, SAME_LEN_ALPHA);
+    await atomicReplacePreservingSizeAndMtime(anchorPath, (body) =>
+      body.replaceAll(SAME_LEN_ALPHA, SAME_LEN_BRAVO),
+    );
+    assert.equal((await readCueAnchors({ memoryDir }))[0]?.anchorId, SAME_LEN_BRAVO);
+  });
+});
+
+test("a transient per-file read failure is not memoized", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "phi transient fact", { source: "test" });
+    const nodePath = await recordAbstractionNode({ memoryDir, node: node("n1", "phi transient fact", [memory.id]) });
+    await pinIntegralMtime(nodePath);
+    clearHarmonicGraphCache();
+
+    let injectReject = true;
+    let readAttempts = 0;
+    setJsonStoreReadTestHooks({
+      shouldReadJsonFile(filePath) {
+        if (filePath !== nodePath) return true;
+        readAttempts += 1;
+        if (injectReject) {
+          injectReject = false;
+          return false;
+        }
+        return true;
+      },
+    });
+    try {
+      assert.equal((await readAbstractionNodes({ memoryDir })).length, 0);
+      const nodes = await readAbstractionNodes({ memoryDir });
+      assert.equal(nodes.length, 1);
+      assert.equal(nodes[0]?.title, "phi transient fact");
+      assert.equal((await readAbstractionNodes({ memoryDir })).length, 1);
+      assert.equal(readAttempts, 2, "reject once then one successful read; third hit uses cache");
+    } finally {
+      setJsonStoreReadTestHooks(null);
+    }
+  });
+});
+
+test("upsertAbstractionNodes merges an existing node without reading unrelated files", async () => {
+  await withDir(async (memoryDir, storage) => {
+    const memory = await storage.writeMemory("fact", "upsilon merge fact", { source: "test" });
+    await upsertAbstractionNodes({ memoryDir, nodes: [node("n1", "upsilon merge fact", [memory.id])] });
+    await upsertAbstractionNodes({ memoryDir, nodes: [node("n2", "upsilon other", [memory.id])] });
+    // Merge a second claim into n1: the store keeps one file and unions sources.
+    const merged = await upsertAbstractionNodes({ memoryDir, nodes: [node("n1", "upsilon merge fact", [memory.id])] });
+    assert.equal(merged.length, 1);
+    const nodes = await readAbstractionNodes({ memoryDir });
+    assert.equal(nodes.length, 2, "the merge did not create a second n1 file");
+    const n1 = nodes.find((candidate) => candidate.nodeId === "n1");
+    assert.ok(n1, "n1 is still readable through the store cache");
   });
 });

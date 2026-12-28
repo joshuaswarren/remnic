@@ -28,7 +28,7 @@ import type { GraphIndex } from "../graph.js";
 import type { GraphRecallExpandedEntry } from "../recall-state.js";
 import { clampGraphRecallExpandedEntries } from "../recall-state.js";
 import { scoreEvidencePathDetail, type PathNodeState } from "../graph-path-scoring.js";
-import { isValidAsOf, isValidityExpiredNow } from "../temporal-validity.js";
+import { createdAfterRewindAnchor, isValidAsOf, isValidityExpiredNow } from "../temporal-validity.js";
 import { inferMemoryStatus, toMemoryPathRel } from "../memory-lifecycle-ledger-utils.js";
 import { GraphPathStateLoader } from "./graph-path-state-loader.js";
 import { qmdCollectionPathParts } from "./qmd-result-resolver.js";
@@ -62,6 +62,8 @@ export interface GraphRecallExpansionOptions {
   /** Query-time instant used for graph-path invalidity checks. */
   asOf?: string;
   asOfMs?: number;
+  /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+  asOfTsMs?: number;
   deadlineAtMs?: number | null;
   /** Issue #681 — when true, bypass graphTraversalConfidenceFloor. */
   includeLowConfidence?: boolean;
@@ -132,6 +134,9 @@ export function blendGraphExpandedRecallScore(options: {
   const blended = graphNorm * weight + seedScore * (1 - weight);
   return Math.max(minBound, Math.min(maxBound, blended));
 }
+
+/** Expanded candidates whose memory files are read at the same time. */
+const GRAPH_NODE_READ_AHEAD = 8;
 
 const KNOWN_PATH_NODE_STATUSES: Record<string, true> = {
   active: true,
@@ -222,6 +227,9 @@ export class GraphRecallCoordinator {
         : Date.now();
     const effectiveAsOf = new Date(effectiveAsOfMs).toISOString();
     const isEligibleGraphCandidate = (memory: MemoryFile, storageDir: string): boolean => {
+      if (createdAfterRewindAnchor(memory.frontmatter, options.asOfTsMs)) {
+        return false;
+      }
       if (hasHistoricalAsOf && !isValidAsOf(memory.frontmatter, effectiveAsOfMs)) {
         return false;
       }
@@ -372,13 +380,14 @@ export class GraphRecallCoordinator {
         ...seedRelativePaths.map((rel) => path.join(storage.dir, rel)),
       );
       const seedSet = new Set(seedRelativePaths);
-      const nodeMemoryCache = new Map<string, MemoryFile | null>();
-      const readGraphNode = async (
+      const nodeMemoryCache = new Map<string, Promise<MemoryFile | null>>();
+      const readGraphNode = (
         nodeId: string,
         allowArchiveLookup: boolean,
       ): Promise<MemoryFile | null> => {
-        if (nodeMemoryCache.has(nodeId)) return nodeMemoryCache.get(nodeId) ?? null;
-        const memory = await this.graphPathStateLoader.readNode(
+        const cached = nodeMemoryCache.get(nodeId);
+        if (cached) return cached;
+        const memory = this.graphPathStateLoader.readNode(
           storage,
           nodeId,
           options.deadlineAtMs,
@@ -386,6 +395,27 @@ export class GraphRecallCoordinator {
         );
         nodeMemoryCache.set(nodeId, memory);
         return memory;
+      };
+      // Candidates are still judged one by one in rank order; only their reads overlap.
+      const readAhead = (
+        upcoming: ReadonlyArray<{ path: string }>,
+        allowArchiveLookup: boolean,
+      ): void => {
+        for (const { path: nodeId } of upcoming) {
+          if (seedSet.has(nodeId)) continue;
+          // A failed read is reported when its candidate is reached, if it ever is.
+          readGraphNode(nodeId, allowArchiveLookup).catch(() => undefined);
+        }
+      };
+      // A read ahead can fail after the deadline. That ends the pass with what
+      // was already accepted; it must not fail the recall.
+      const readJudgedNode = async (nodeId: string, allowArchiveLookup: boolean): Promise<MemoryFile | null> => {
+        try {
+          return await readGraphNode(nodeId, allowArchiveLookup);
+        } catch (error) {
+          if (deadlineExpired()) return null;
+          throw error;
+        }
       };
       const scoringEnabled = config.graphPathScoring.enabled;
       const expanded = await this.graphIndexFor(storage).spreadingActivation(
@@ -401,12 +431,17 @@ export class GraphRecallCoordinator {
       );
       if (expanded.length === 0) continue;
       if (deadlineExpired()) break;
+      const candidates = expanded.slice(0, graphCandidateScanLimit);
 
       if (!scoringEnabled) {
         let eligibleCount = 0;
-        for (const candidate of expanded.slice(0, graphCandidateScanLimit)) {
+        for (const [index, candidate] of candidates.entries()) {
+          // Past the deadline, a read-ahead that failed must not discard the candidates already kept.
+          if (deadlineExpired()) break;
           if (seedSet.has(candidate.path)) continue;
-          const memory = await readGraphNode(candidate.path, false);
+          const window = Math.min(GRAPH_NODE_READ_AHEAD, perNamespaceExpandedCap - eligibleCount);
+          readAhead(candidates.slice(index, index + window), false);
+          const memory = await readJudgedNode(candidate.path, false);
           if (deadlineExpired()) break;
           if (!memory) continue;
           if (/(?:^|[\\/])artifacts(?:[\\/]|$)/i.test(memory.path)) continue;
@@ -471,10 +506,11 @@ export class GraphRecallCoordinator {
         result: QmdSearchResult;
         entry: GraphRecallExpandedEntry;
       }> = [];
-      for (const candidate of expanded.slice(0, graphCandidateScanLimit)) {
+      for (const [index, candidate] of candidates.entries()) {
         if (deadlineExpired()) break;
         if (seedSet.has(candidate.path)) continue;
-        const memory = await readGraphNode(candidate.path, true);
+        readAhead(candidates.slice(index, index + GRAPH_NODE_READ_AHEAD), true);
+        const memory = await readJudgedNode(candidate.path, true);
         if (deadlineExpired()) break;
         if (!memory) continue;
         if (/(?:^|[\\/])artifacts(?:[\\/]|$)/i.test(memory.path)) continue;

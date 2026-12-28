@@ -397,6 +397,11 @@ remain. Work with this, not against it:
    and repository association alone do not establish agent trust.
    Without a bot or trusted-agent verdict, the gate fails at the poll deadline.
    A posted `CHANGES_REQUESTED` or dismissed review still fails the gate.
+   Only a later `success` check run from that same reviewer supersedes its
+   `CHANGES_REQUESTED`; a `neutral` run never does.
+   A `skipped` reviewer check run (CodeRabbit on a bot-authored PR) blocks on
+   its own, and is set aside only when a formal `APPROVED` review or a
+   `success` reviewer check run is bound to the current head commit.
 6. Rulesets evaluate the LATEST check-run per required context, not the best
    one. A `neutral` check-run posted after a `success` on the same head keeps
    `mergeable_state: blocked` indefinitely — the gate reads red even though a
@@ -1084,6 +1089,7 @@ In `openclaw.json`:
 | `qmdCollection` | string | `"openclaw-engram"` | QMD collection name |
 | `qmdMaxResults` | number | `10` | Max search results |
 | `consolidateEveryN` | number | `10` | Consolidate every N extractions |
+| `consolidationEnabled` | boolean | `true` | Background consolidation and retention deletes; `false` on a failover replica |
 | `maxMemoryTokens` | number | `2000` | Max tokens in context injection |
 | `identityEnabled` | boolean | `true` | Enable identity reflections |
 | `injectQuestions` | boolean | `false` | Inject curiosity questions |
@@ -1624,7 +1630,7 @@ grep "\[engram\]" ~/.openclaw/logs/gateway.log
 5. **SIGUSR1 doesn't fire gateway_start** — use `launchctl kickstart -k` for full restart
 6. **profile.md injected everywhere** — keep under 600 lines or consolidation triggers
 7. **QMD `query` is intentional** — DO NOT change the *default* from `query` to `search` or `vsearch`. The `query` command provides LLM expansion + reranking that Remnic relies on. Remnic's own reranking was disabled because `qmd query` handles it. Likewise, the daemon's `query` MCP call intentionally runs a `lex+vec+hyde` plan (full hybrid recall), not BM25-only. Both are by design, not bugs — a slower daemon path doing more inference is expected on CPU-only models, NOT 70x "overhead" (issue #1335). If you need a faster BM25-only path, it is exposed as opt-in config, never as a default change: `qmdSubprocessStrategy: "search"` (CLI fallback) and `qmdSearchStrategy: "lex"`/`"lex-vec"` (daemon plan). Defaults stay `query`/`hybrid`. See `docs/search-backends.md` → "Tuning daemon latency on CPU-only models".
-8. **QMD version gates** — Remnic's supported QMD install reports `@tobilu/qmd` 2.8.3 from `qmd --version`. That string is also what stock npm `@tobilu/qmd@2.8.3` prints. The recall binary is git `93d211f9ef4a869a9aed0d075ca767dda552627f` plus `docs/patches/qmd-2.8.3-mcp-cancel.patch` and `docs/patches/qmd-2.8.3-stdio-stdout.patch`. Apply `docs/patches/qmd-2.8.3-rerank-mocks.patch` as well so QMD's rerank tests call `rank()` the way the cancel patch does (see `docs/qmd-2.8.3.md`). Do not point operators at `npm install -g @tobilu/qmd@2.8.3` alone, and leave `qmdAutoUpgradeEnabled` off: for a supported version of 2.8.3 or later it skips and installs nothing, because the stock tarball lacks the per-collection vector index and these patches. Probe `qmd --version` and keep older installs working by omitting unsupported flags. Use `--format json` for QMD 2.5.3+ query/search subprocess calls; keep legacy `--json` for older versions. The stdio client still sends MCP protocol `2024-11-05`; SDK 2.x accepts it.
+8. **QMD version gates** — Remnic's supported QMD install reports `@tobilu/qmd` 2.9.0 from `qmd --version`. That string is also what stock npm `@tobilu/qmd@2.9.0` prints. The recall binary is tag `v2.9.0` (`aa247d0ee2e5dc3b83e1270714c0f06ca94e2514`) plus `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, and `docs/patches/qmd-2.9.0-mcp-cancel.patch` (the cancel patch carries the `test/llm.test.ts` mock updates; see `docs/qmd-2.9.0.md`). Do not point operators at `npm install -g @tobilu/qmd@2.9.0` alone, and leave `qmdAutoUpgradeEnabled` off by default: for a supported version of 2.8.3 or later the upgrade path runs the autopatcher (`qmd-patched-build` — marker probe, then pinned tag + patches, never stock npm; see `docs/qmd-2.9.0.md`). `openclaw engram qmd status|patch`, `remnic qmd status|patch`, doctor, setup, and postinstall all reach the same code. Probe `qmd --version` and keep older installs working by omitting unsupported flags. Use `--format json` for QMD 2.5.3+ query/search subprocess calls; keep legacy `--json` for older versions. The stdio client still sends MCP protocol `2024-11-05`; SDK 2.x accepts it.
 11. **Scope globals per plugin ID** — runtime orchestrator mirrors, CLI dedupe guards, and capability caches must be keyed by `serviceId` when multiple instances can coexist.
 12. **Write rollback data before success markers** — if a migration writes `.migrated-from-engram`, the `.rollback.json` must be written first so failures don't leave a false success marker.
 13. **Wrap external service calls in try-catch** — token generation, daemon health probes, and filesystem writes must not crash the primary install/remove/config flow. Fail gracefully and surface a user-facing note instead.

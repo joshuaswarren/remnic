@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import {
   ConnectorApiError,
@@ -121,6 +122,41 @@ test("a caller abort mid-flight rethrows the raw error without retrying", async 
   assert.equal(calls, 1);
 });
 
+for (const failure of ["network", "rate limit"]) {
+  test(`a caller abort interrupts ${failure} backoff`, async () => {
+    const controller = new AbortController();
+    const reason = new Error("caller disconnected");
+    const started = Promise.withResolvers<void>();
+    const delay = Promise.withResolvers<void>();
+    const { fetchImpl, calls } = scriptFetch([
+      () => failure === "network" ? Promise.reject(new Error("network")) : jsonResponse({}, 429),
+    ]);
+    const pending = retryingFetch("https://api.example.invalid", {
+      fetchImpl,
+      signal: controller.signal,
+      sleep: () => {
+        started.resolve();
+        return delay.promise;
+      },
+      networkError: () => new ConnectorApiError("network"),
+      retryableError: (response) => new ConnectorApiError("retry", response.status),
+    });
+    const finished = assert.rejects(pending, (err) => err === reason);
+    try {
+      await started.promise;
+      controller.abort(reason);
+      assert.equal(
+        await Promise.race([finished.then(() => "aborted"), setImmediate("waiting")]),
+        "aborted",
+      );
+      assert.equal(calls(), 1);
+    } finally {
+      delay.resolve();
+      await finished;
+    }
+  });
+}
+
 test("Retry-After seconds and HTTP-date override the exponential backoff, capped", async () => {
   const sleeps: number[] = [];
   const options = {
@@ -179,6 +215,33 @@ test("a vendor retryAfterMs override wins over the header; null falls back", asy
     retryableError: (r) => new ConnectorApiError(`responded ${r.status}`, r.status),
   });
   assert.deepEqual(sleeps, [2_000]);
+});
+
+test("a vendor retryAfterMs override is capped and non-finite values fall back", async () => {
+  const overrides = [3_600_000, -5, Number.NaN, Number.POSITIVE_INFINITY];
+  const sleeps: number[] = [];
+  const { fetchImpl } = scriptFetch([
+    () => jsonResponse({}, 503),
+    () => jsonResponse({}, 503),
+    () => jsonResponse({}, 503),
+    () => jsonResponse({}, 503),
+    () => jsonResponse([]),
+  ]);
+  const response = await retryingFetch("https://api.example.invalid", {
+    fetchImpl,
+    maxRetries: 4,
+    maxRetryDelayMs: 5_000,
+    backoffBaseMs: 100,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    retryAfterMs: () => overrides.shift(),
+    networkError: () => new ConnectorApiError("network"),
+    retryableError: (r) => new ConnectorApiError(`responded ${r.status}`, r.status),
+  });
+  assert.equal(response.status, 200);
+  // Huge -> cap, negative -> 0, NaN and Infinity -> exponential backoff (attempts 2 and 3).
+  assert.deepEqual(sleeps, [5_000, 0, 400, 800]);
 });
 
 test("non-retryable statuses are returned to the caller untouched", async () => {

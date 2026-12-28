@@ -22,7 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { defaultNamespaceForPrincipal, parseConfig, resolvePrincipal, resolveRemnicConfigRecord, StorageManager } from "@remnic/core";
+import { defaultNamespaceForPrincipal, parseConfig, registerBufferSessionStoreMode, resolvePrincipal, resolveRemnicConfigRecord, StorageManager } from "@remnic/core";
 import { z } from "zod";
 import type { BufferEntryState } from "@remnic/core/types.js";
 
@@ -192,6 +192,9 @@ export async function runBufferDrain(argv: readonly string[], deps: BufferDrainD
 
   let storage: StorageManager;
   try {
+    // Register the operator's buffer backend for this dir BEFORE constructing
+    // the store so a WAL deployment's sessions are visible here too (#3867).
+    registerBufferSessionStoreMode(deps.memoryDir, loadDrainConfig(deps.configPath).bufferSessionWalEnabled);
     storage = new StorageManager(deps.memoryDir);
   } catch (err) {
     deps.stderr(`remnic buffer drain: cannot open the memory store: ${err instanceof Error ? err.message : String(err)}`);
@@ -200,9 +203,12 @@ export async function runBufferDrain(argv: readonly string[], deps: BufferDrainD
 
   if (options.foldInboxes) {
     try {
-      const folded = await storage.bufferDrainClaims().foldAllInboxes();
+      const { folded, failed } = await storage.bufferDrainClaims().foldAllInboxes();
       deps.stdout(`Folded ${folded} claim inbox(es) into their claim files.`);
-      return 0;
+      for (const { inbox, error } of failed) {
+        deps.stderr(`remnic buffer drain: fold skipped ${inbox}: ${error}`);
+      }
+      return failed.length > 0 ? 1 : 0;
     } catch (err) {
       deps.stderr(`remnic buffer drain: fold failed: ${err instanceof Error ? err.message : String(err)}`);
       return 1;
@@ -316,8 +322,10 @@ export async function planDrain(
   options: BufferDrainOptions,
   resolveNamespace: (sessionKey: string) => string,
 ): Promise<{ sessions: { key: string; turns: number; claimed: boolean }[]; totalTurns: number }> {
-  const state = await storage.loadBuffer();
-  const claims = storage.bufferDrainClaims();
+  // Read-only inspection: planning must not migrate WAL state, retire
+  // session files, or create the database — `--dry-run` changes nothing.
+  const state = await storage.peekBuffer();
+  const claims = storage.peekBufferClaims();
   const sessions: { key: string; turns: number; claimed: boolean }[] = [];
   for (const [key, entry] of Object.entries(state.entries ?? {})) {
     const turns = entry.turns.length + (entry.retainedTurns?.length ?? 0);

@@ -1,7 +1,7 @@
 import type { ResponseFormatJSONSchema } from "openai/resources/shared";
-import type { Agent } from "undici";
+import { fetch as undiciFetch, type Response as UndiciResponse } from "undici";
 import { log } from "./logger.js";
-import { directProbeDispatcher } from "./local-llm-transport.js";
+import { directProbeDispatcher, isInvalidDispatcherArg, type TransportRequestInit } from "./local-llm-transport.js";
 import type { LocalLlmRequestPriority } from "./local-llm.js";
 
 export interface LocalLlmChatCompletionOptions {
@@ -23,7 +23,7 @@ export interface LocalLlmChatCompletionOptions {
    * callers can classify it (e.g. HTTP 429 → rate-limited) in memory
    * instead of seeing only null. Never logged.
    */
-  failureDiag?: { lastError?: unknown; finishReason?: string };
+  failureDiag?: { lastError?: unknown; finishReason?: string; sawTransientAttempt?: boolean };
 }
 
 export interface LocalLlmChatCompletionResult {
@@ -85,7 +85,7 @@ export function normalizeBackendTripReason(reason: string): string {
 
 export function extractNonRecoverableBackendReason(reason: string): string | null {
   const match = reason.match(
-    /Failed to load model|Library not loaded|different Team IDs|code signature|llm_engine_mlx_amphibian/i,
+    /Failed to load model|Library not loaded|different Team IDs|code signature|llm_engine_mlx_amphibian|unknown model|model not found|model.{0,200}does not exist/i,
   );
   return match?.[0] ?? null;
 }
@@ -121,6 +121,19 @@ export function describeFetchFailure(err: unknown): string {
   return `${name ? `${name}: ` : ""}${message}${causeText}`;
 }
 
+/**
+ * What to record when every availability probe failed.
+ *
+ * A probe that TIMED OUT is not evidence the backend is down: the budget is a
+ * fixed 2s and a busy event loop can burn it before the socket is scheduled,
+ * so the backend looks dead while it answers other callers in single-digit ms.
+ * Caching that verdict took extraction offline for a whole health-check
+ * interval at a time (issue #2210), so a timeout leaves availability UNKNOWN —
+ * this call fails, the next one re-probes instead of reading a stale false.
+ *
+ * A backend that ANSWERED and said no is a real verdict and stays cached, or
+ * the daemon re-probes a known-bad endpoint on every request.
+ */
 export function resolveUnavailableVerdict(args: {
   baseUrl: string;
   sawAbortedProbe: boolean;
@@ -136,6 +149,8 @@ export function resolveUnavailableVerdict(args: {
   }
   return {
     cacheVerdict: true,
+    // Surfaced at warn, not debug: extraction stops silently when this flips,
+    // and the daemon emits no debug at all unless configured for it.
     warning: args.wasAvailable !== false ? `local LLM became unavailable at ${args.baseUrl}` : null,
   };
 }
@@ -166,10 +181,20 @@ export async function probeFetch(
     : controller.signal;
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs);
   try {
-    const init: RequestInit & { dispatcher?: Agent } = { signal: requestSignal, headers: options.headers };
+    const init: TransportRequestInit = { signal: requestSignal, headers: options.headers };
     const dispatcher = directProbeDispatcher();
     if (dispatcher) init.dispatcher = dispatcher;
-    const response = await fetch(url, init);
+    let response: Response | UndiciResponse;
+    try {
+      response = await fetch(url, init);
+    } catch (err) {
+      // node >= 26 wraps dispatch failures in TypeError("fetch failed"),
+      // so UND_ERR_INVALID_ARG can ride `err` or its cause chain; the
+      // bundled undici's fetch accepts the same init on every supported
+      // Node, so direct-mode probes still run there.
+      if (!(err instanceof Error) || !isInvalidDispatcherArg(err)) throw err;
+      response = await undiciFetch(url, init);
+    }
     clearTimeout(timeout);
     if (!response.ok) {
       log.debug(`local LLM probe: ${url} returned HTTP ${response.status}`);
@@ -195,6 +220,18 @@ interface PendingProbe {
   waiters: number;
 }
 
+/**
+ * Collapses concurrent probe sequences onto one in-flight run.
+ *
+ * A timed-out availability probe deliberately caches nothing (issue #2210),
+ * which removed the false verdict that used to absorb concurrent callers:
+ * every queued request would then run its own full probe sequence, on a host
+ * already slow enough to blow the probe budget.
+ *
+ * Cancellation is refcounted rather than shared: one caller walking away must
+ * not abort a sequence the others are still waiting on, so the underlying task
+ * is aborted only once every waiter has gone.
+ */
 export class SingleFlightProbe {
   private pending: PendingProbe | null = null;
 
@@ -217,6 +254,10 @@ export class SingleFlightProbe {
       released = true;
       entry.waiters -= 1;
       if (entry.waiters > 0) return;
+      // Detach BEFORE aborting. `pending` would otherwise still point at this
+      // doomed entry until the task's own `finally` runs a microtask later, and
+      // a caller arriving in that window would join an aborted sequence and
+      // read its `false` as a verdict.
       if (this.pending === entry) this.pending = null;
       entry.controller.abort();
     };
@@ -261,8 +302,12 @@ function trimTrailingSlashes(url: string): string {
   return end === url.length ? url : url.slice(0, end);
 }
 
+export function isModelScopedBackendReason(reason: string): boolean {
+  return /unknown model|model not found|model.{0,200}does not exist/i.test(reason);
+}
+
 /** Circuit-breaker and rate-limit scope when recall/extraction share one proxy URL. */
-export function formatLocalLlmPoolKey(chatUrl: string, operation: string): string {
+export function formatLocalLlmPoolKey(chatUrl: string, operation: string, model?: string): string {
   let normalized = chatUrl.replace("localhost", "127.0.0.1");
   normalized = trimTrailingSlashes(normalized);
   if (normalized.endsWith("/v1")) {
@@ -271,7 +316,9 @@ export function formatLocalLlmPoolKey(chatUrl: string, operation: string): strin
   const completions = normalized.endsWith("/chat/completions")
     ? normalized
     : `${normalized}/v1/chat/completions`;
-  return `${completions}|op=${operation}`;
+  const base = `${completions}|op=${operation}`;
+  const trimmedModel = model?.trim();
+  return trimmedModel ? `${base}|model=${trimmedModel}` : base;
 }
 
 /** HTTP headers the jarvis-ml recall proxy reads for pool routing. */
@@ -296,9 +343,14 @@ const LOCAL_LLM_GLOBAL_BACKEND_STATE = "__openclawEngramLocalLlmBackendState";
 export type LocalLlmBackendPoolState = {
   untilMs: number;
   reason: string;
+  /** Once the trip lapses this is set instead of deleting the entry: every
+   * client must observe the transition once, so a tombstone stays visible for
+   * BACKEND_POOL_TOMBSTONE_MS. */
   expiredAtMs?: number;
 };
 
+/** How long a lapsed circuit stays readable so each client can invalidate its
+ * cached health verdict once (the health cache is 60s; this leaves margin). */
 const BACKEND_POOL_TOMBSTONE_MS = 15 * 60_000;
 
 function localLlmBackendPoolMap(): Map<string, LocalLlmBackendPoolState> {
@@ -317,8 +369,9 @@ export function getLocalLlmTrippedBackendPoolState(
   now: number,
   chatUrl: string,
   operation: string,
+  model?: string,
 ): LocalLlmBackendPoolState | null {
-  const key = formatLocalLlmPoolKey(chatUrl, operation);
+  const key = formatLocalLlmPoolKey(chatUrl, operation, model);
   const map = localLlmBackendPoolMap();
   const state = map.get(key) ?? null;
   if (!state) return null;
@@ -330,8 +383,12 @@ export function getLocalLlmTrippedBackendPoolState(
   return state;
 }
 
-export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, operation: string): number | null {
-  const key = formatLocalLlmPoolKey(chatUrl, operation);
+/** The instant this pool's circuit lapsed, or null while it is active or
+ * absent. The tombstone stays in the map so every client holding a cached
+ * health verdict can observe the transition once — deleting on first read left
+ * later clients stale (wAN review on #3474). */
+export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, operation: string, model?: string): number | null {
+  const key = formatLocalLlmPoolKey(chatUrl, operation, model);
   const state = localLlmBackendPoolMap().get(key) ?? null;
   if (state && state.untilMs <= now) {
     state.expiredAtMs ??= state.untilMs;
@@ -340,17 +397,96 @@ export function localLlmBackendPoolExpiredAtMs(now: number, chatUrl: string, ope
   return null;
 }
 
+export const LOCAL_LLM_CIRCUIT_OPEN_LOG_INTERVAL_MS = 60_000;
+
+export type LocalLlmPoolGateOutcome =
+  | { kind: "expiry-seen" }
+  | { kind: "tripped"; modelScoped: boolean };
+
+export type LocalLlmPoolGateBeforeHealthCheck = {
+  continueHealthCheck: boolean;
+  availability?: boolean | null;
+  lastHealthCheck?: number;
+};
+
+export function localLlmPoolGateBeforeHealthCheck(
+  gate: LocalLlmPoolGateOutcome | null,
+): LocalLlmPoolGateBeforeHealthCheck {
+  if (gate?.kind === "expiry-seen") {
+    return { continueHealthCheck: true, availability: null, lastHealthCheck: 0 };
+  }
+  if (gate?.kind === "tripped") {
+    // A model-only circuit rejects that model only; clearing the backend-wide
+    // health verdict would make every healthy-model request re-probe (#3841).
+    if (gate.modelScoped) return { continueHealthCheck: false };
+    return { continueHealthCheck: false, availability: false, lastHealthCheck: 0 };
+  }
+  return { continueHealthCheck: true };
+}
+
+/** Model-scoped pool expiry + circuit gate for LocalLlmClient.checkAvailability (#3836). */
+export function runLocalLlmBackendPoolGate(params: {
+  now: number;
+  chatUrl: string;
+  operation?: string;
+  model?: string;
+  poolExpirySeenMs: Map<string, number>;
+  poolCircuitOpenLoggedMs: Map<string, number>;
+}): LocalLlmPoolGateOutcome | null {
+  const { now, chatUrl, operation, model, poolExpirySeenMs, poolCircuitOpenLoggedMs } = params;
+  const poolOperation = operation ?? "unspecified";
+  const poolKeys = [
+    formatLocalLlmPoolKey(chatUrl, poolOperation),
+    ...(model ? [formatLocalLlmPoolKey(chatUrl, poolOperation, model)] : []),
+  ];
+  let sawExpiry = false;
+  for (const poolKey of poolKeys) {
+    const poolModel = poolKey.includes("|model=") ? model : undefined;
+    const expiredAtMs = localLlmBackendPoolExpiredAtMs(now, chatUrl, poolOperation, poolModel);
+    if (expiredAtMs !== null && expiredAtMs > (poolExpirySeenMs.get(poolKey) ?? 0)) {
+      poolExpirySeenMs.set(poolKey, expiredAtMs);
+      sawExpiry = true;
+    }
+  }
+  if (sawExpiry) return { kind: "expiry-seen" };
+  const globalTripped = getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation);
+  const modelTripped =
+    model ? getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation, model) : null;
+  const trippedState = globalTripped ?? modelTripped;
+  if (!trippedState) return null;
+  const logPoolKey = globalTripped ? poolKeys[0] : (poolKeys[1] ?? poolKeys[0]);
+  const lastLogged = poolCircuitOpenLoggedMs.get(logPoolKey) ?? 0;
+  if (now - lastLogged >= LOCAL_LLM_CIRCUIT_OPEN_LOG_INTERVAL_MS) {
+    poolCircuitOpenLoggedMs.set(logPoolKey, now);
+    log.info(
+      `local LLM availability: backend circuit open for ${Math.max(0, trippedState.untilMs - now)}ms (${trippedState.reason}) op=${poolOperation}`,
+    );
+  }
+  return { kind: "tripped", modelScoped: !globalTripped };
+}
+
 export function markLocalLlmBackendPoolUnavailable(
   reason: string,
   durationMs: number,
   chatUrl: string,
   operation: string,
-): void {
+  model?: string,
+): boolean {
   const normalizedReason = normalizeBackendTripReason(reason);
-  const key = formatLocalLlmPoolKey(chatUrl, operation);
+  // Classify the untruncated reason too: normalization clips at 160 chars, so a
+  // long model name can push "does not exist" past the cut and collapse a
+  // model-scoped failure into an operation-wide circuit.
+  const trimmedModel = model?.trim();
+  const scopedModel =
+    trimmedModel &&
+    (isModelScopedBackendReason(reason) || isModelScopedBackendReason(normalizedReason))
+      ? trimmedModel
+      : undefined;
+  const key = formatLocalLlmPoolKey(chatUrl, operation, scopedModel);
   if (durationMs > 0) {
     localLlmBackendPoolMap().set(key, { untilMs: Date.now() + durationMs, reason: normalizedReason });
   } else {
     localLlmBackendPoolMap().delete(key);
   }
+  return scopedModel !== undefined;
 }

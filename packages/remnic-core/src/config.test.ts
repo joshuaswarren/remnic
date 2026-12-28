@@ -6,6 +6,11 @@ import test from "node:test";
 
 import { parseConfig } from "./config.js";
 
+/**
+ * Run `body` with XDG_CONFIG_HOME pointing at a throwaway dir so the
+ * sticky-legacy `emitLegacyTools` default (#1550) never reads the real
+ * machine state. `withLegacyEntry` seeds one persisted connector file.
+ */
 function withIsolatedConnectorsDir<T>(
   withLegacyEntry: boolean,
   body: () => T,
@@ -129,8 +134,11 @@ test("parseConfig honors REMNIC_MEMORY_INJECTION_DEFENSE_MODE when the operator 
     assert.equal(resolved.originAuthorityEnabled, true);
     assert.equal(resolved.injectionScreenEnabled, true);
     assert.equal(resolved.injectionScreenProfile, "hardened");
+    // A host that materializes the manifest default into cfg while the
+    // operator's raw config omits the key must not shadow the env override.
     const materialized = parseConfig({ memoryInjectionDefenseMode: "custom" }, {});
     assert.equal(materialized.memoryInjectionDefenseMode, "layered");
+    // An operator-authored value still outranks the environment.
     const authored = parseConfig(
       { memoryInjectionDefenseMode: "fencing" },
       { memoryInjectionDefenseMode: "fencing" },
@@ -143,30 +151,52 @@ test("parseConfig honors REMNIC_MEMORY_INJECTION_DEFENSE_MODE when the operator 
 });
 
 test("parseConfig emitLegacyTools sticky-legacy default (issue #1550)", () => {
+  // Fresh install (no legacy connector entries): canonical-only surface.
   withIsolatedConnectorsDir(false, () => {
     assert.equal(parseConfig({}).emitLegacyTools, false, "fresh install defaults false");
     assert.equal(parseConfig({ emitLegacyTools: null }).emitLegacyTools, false);
   });
+  // Existing install with a persisted legacy connector entry: aliases stay on.
   withIsolatedConnectorsDir(true, () => {
     assert.equal(parseConfig({}).emitLegacyTools, true, "legacy connector entry keeps aliases");
+    // Explicit opt-out still wins over the sticky evidence.
     assert.equal(parseConfig({ emitLegacyTools: false }).emitLegacyTools, false);
     assert.equal(parseConfig({ emitLegacyTools: "false" }).emitLegacyTools, false);
   });
 });
 
 test("parseConfig emitLegacyTools raw-vs-effective: schema default does not block sticky legacy (#1550, PR #1593 review)", () => {
+  // Cursor Bugbot + chatgpt-codex-connector both flagged the same class: the
+  // OpenClaw SDK materializes JSON-schema defaults into `api.pluginConfig`
+  // BEFORE `parseConfig` runs, so a fresh install would arrive with
+  // `emitLegacyTools: false` already populated even though the operator never
+  // wrote the key. The original resolver treated any present value as
+  // operator-set, which short-circuited the sticky-legacy fallback to
+  // `hasLegacyConnectorEntries()` and broke upgrades with legacy connector
+  // entries on disk. Fix: parseConfig now takes an optional `rawOperatorConfig`
+  // argument (sourced from `loadPluginConfigFromFile`, the pre-defaults
+  // operator file). Resolvers check `rawOperatorConfig` first — if the key is
+  // absent there, the present value is treated as a schema default and the
+  // env / sticky-legacy fallback chain runs.
   withIsolatedConnectorsDir(false, () => {
+    // Fresh install + schema-default false in the merged config: sticky
+    // legacy path should still run and resolve to false.
     assert.equal(
       parseConfig({ emitLegacyTools: false }, {}).emitLegacyTools,
       false,
       "fresh install with schema-default false still resolves false",
     );
+    // Explicit operator opt-out (rawOperatorConfig has the key): false wins.
     assert.equal(
       parseConfig({ emitLegacyTools: false }, { emitLegacyTools: false })
         .emitLegacyTools,
       false,
       "explicit operator opt-out via file is honored",
     );
+    // When raw author wrote a real value but the merged configValue
+    // disagrees, configValue wins (matches the runtime-over-file spread in
+    // src/index.ts — chatgpt-codex-connector P2, PR #1593 round 4).
+    // coerceBooleanLikeOrThrow normalizes string "false" to boolean false.
     assert.equal(
       parseConfig({ emitLegacyTools: "false" }, { emitLegacyTools: "true" })
         .emitLegacyTools,
@@ -174,18 +204,23 @@ test("parseConfig emitLegacyTools raw-vs-effective: schema default does not bloc
       "merged value wins over raw value (runtime-over-file precedence)",
     );
   });
+  // Upgraded install with legacy connector JSON on disk: schema-default
+  // `false` in merged config MUST NOT mask the sticky-legacy fallback. This
+  // is the exact Cursor Bugbot scenario.
   withIsolatedConnectorsDir(true, () => {
     assert.equal(
       parseConfig({ emitLegacyTools: false }, {}).emitLegacyTools,
       true,
       "upgraded install with legacy connector JSON keeps aliases on",
     );
+    // Raw operator opt-out still wins over the sticky evidence.
     assert.equal(
       parseConfig({ emitLegacyTools: false }, { emitLegacyTools: false })
         .emitLegacyTools,
       false,
       "raw operator opt-out overrides sticky-legacy",
     );
+    // Raw operator opt-IN also wins.
     assert.equal(
       parseConfig({ emitLegacyTools: true }, {}).emitLegacyTools,
       true,
@@ -195,21 +230,39 @@ test("parseConfig emitLegacyTools raw-vs-effective: schema default does not bloc
 });
 
 test("parseConfig namespaceCatalogEnabled raw-vs-effective: schema-default hardening (#1550 class hardening)", () => {
+  // Same-class hardening as emitLegacyTools: if a future schema revision flips
+  // namespaceCatalogEnabled's default to `false`, the resolver must still let
+  // the sticky / absent chain run unless the operator wrote the key. Today
+  // the schema default is `true`, so the bug doesn't manifest — but the helper
+  // now has the raw-vs-effective split, and this test pins the contract so a
+  // future schema flip can't reintroduce the bug class silently.
+  //
+  // Logic: when raw is missing the key, compare merged to the schema default
+  // (true). If merged equals the schema default, it's the materialized
+  // schema value — fall through to default. If merged differs (i.e. merged
+  // is `false`), it's runtime operator intent — honor it. Symmetric to
+  // resolveEmitLegacyTools, with the schema default inverted.
+  // Absent from both → schema default true (sticky chain returns true).
   assert.equal(
     parseConfig({}, {}).namespaceCatalogEnabled,
     true,
     "absent from both raw and merged -> true (schema default)",
   );
+  // Merged `true` (schema default) with empty raw → fall through, return true.
   assert.equal(
     parseConfig({ namespaceCatalogEnabled: true }, {}).namespaceCatalogEnabled,
     true,
     "merged true (schema default) with empty raw falls through to default",
   );
+  // Merged `false` (DIFFERENT from schema default) with empty raw → runtime
+  // opt-out intent — honor it, return false.
   assert.equal(
     parseConfig({ namespaceCatalogEnabled: false }, {}).namespaceCatalogEnabled,
     false,
     "merged false differs from schema default — runtime operator intent honored",
   );
+  // Merged value wins over raw value when both are present — matches
+  // the runtime-over-file spread in src/index.ts.
   assert.equal(
     parseConfig({ namespaceCatalogEnabled: true }, { namespaceCatalogEnabled: false })
       .namespaceCatalogEnabled,
@@ -225,7 +278,12 @@ test("parseConfig namespaceCatalogEnabled raw-vs-effective: schema-default harde
 });
 
 test("parseConfig emitLegacyTools raw null is treated as absent (PR #1593 review round 2)", () => {
+  // Cursor Bugbot round 2: when raw has the key but its value is `null`
+  // (operator explicitly cleared it in openclaw.json), the old resolver
+  // threw via coerceBooleanLikeOrThrow. New behavior: treat null/undefined
+  // in raw as "absent" and fall through to merged / env / sticky-legacy.
   withIsolatedConnectorsDir(false, () => {
+    // Fresh install: raw null + merged null + env absent + sticky false → false.
     assert.equal(
       parseConfig({ emitLegacyTools: null }, { emitLegacyTools: null }).emitLegacyTools,
       false,
@@ -243,12 +301,20 @@ test("parseConfig emitLegacyTools raw null is treated as absent (PR #1593 review
 });
 
 test("parseConfig emitLegacyTools runtime true overrides schema default (PR #1593 review round 2)", () => {
+  // Cursor Bugbot round 2: schema default is `false`. When raw is missing
+  // the key but merged carries `true` (runtime gateway set it), the old
+  // resolver dropped the runtime override as schema-default materialization.
+  // New behavior: if merged value differs from the schema default, treat
+  // it as runtime operator intent and honor it.
   withIsolatedConnectorsDir(false, () => {
+    // Merged `true` with empty raw → runtime opt-in honored, even on a
+    // fresh install (no legacy connector entries).
     assert.equal(
       parseConfig({ emitLegacyTools: true }, {}).emitLegacyTools,
       true,
       "runtime true with empty raw treated as operator intent",
     );
+    // Merged `false` (the schema default) with empty raw → sticky fallback.
     assert.equal(
       parseConfig({ emitLegacyTools: false }, {}).emitLegacyTools,
       false,
@@ -258,22 +324,34 @@ test("parseConfig emitLegacyTools runtime true overrides schema default (PR #159
 });
 
 test("parseConfig defensive null rawOperatorConfig (PR #1593 review round 3)", () => {
+  // Cursor Bugbot + kilo-code-bot round 3: a JSON `null` on disk for the
+  // operator config block surfaces as `null` at the second argument (the
+  // loader's `as Record | undefined` cast previously hid this). Both
+  // resolvers now normalize `null` to `{}` so the `"key" in raw` check
+  // never throws and the schema-default-detection logic still runs.
   withIsolatedConnectorsDir(false, () => {
+    // null raw + emitLegacyTools merged schema-default false → sticky-legacy
+    // fallback (no throw).
     assert.equal(
       parseConfig({ emitLegacyTools: false }, null as unknown as Record<string, unknown>).emitLegacyTools,
       false,
       "null raw with emitLegacyTools merged schema default falls through to sticky-legacy",
     );
+    // null raw + emitLegacyTools merged true (runtime intent) → honored.
     assert.equal(
       parseConfig({ emitLegacyTools: true }, null as unknown as Record<string, unknown>).emitLegacyTools,
       true,
       "null raw with emitLegacyTools runtime true honored as operator intent",
     );
+    // null raw + namespaceCatalogEnabled merged false → differs from schema
+    // default true → runtime intent → honored.
     assert.equal(
       parseConfig({ namespaceCatalogEnabled: false }, null as unknown as Record<string, unknown>).namespaceCatalogEnabled,
       false,
       "null raw with namespaceCatalogEnabled runtime false honored as operator intent",
     );
+    // null raw + namespaceCatalogEnabled merged true (schema default) →
+    // equals schema default → fall through to return SCHEMA_DEFAULT.
     assert.equal(
       parseConfig({ namespaceCatalogEnabled: true }, null as unknown as Record<string, unknown>).namespaceCatalogEnabled,
       true,
@@ -281,6 +359,8 @@ test("parseConfig defensive null rawOperatorConfig (PR #1593 review round 3)", (
     );
   });
   withIsolatedConnectorsDir(true, () => {
+    // null raw + emitLegacyTools merged false + legacy evidence →
+    // sticky-legacy returns true (upgraded install scenario).
     assert.equal(
       parseConfig({ emitLegacyTools: false }, null as unknown as Record<string, unknown>).emitLegacyTools,
       true,
@@ -290,20 +370,24 @@ test("parseConfig defensive null rawOperatorConfig (PR #1593 review round 3)", (
 });
 
 test("parseConfig emitLegacyTools coerces config/env (issue #1427)", () => {
+  // Boolean + boolean-like string config values.
   assert.equal(parseConfig({ emitLegacyTools: false }).emitLegacyTools, false);
   assert.equal(parseConfig({ emitLegacyTools: "false" }).emitLegacyTools, false);
   assert.equal(parseConfig({ emitLegacyTools: "0" }).emitLegacyTools, false);
   assert.equal(parseConfig({ emitLegacyTools: "true" }).emitLegacyTools, true);
 
+  // Env var fallback (REMNIC_ preferred, ENGRAM_ legacy) when config field absent.
   const prevRemnic = process.env.REMNIC_EMIT_LEGACY_TOOLS;
   const prevEngram = process.env.ENGRAM_EMIT_LEGACY_TOOLS;
   try {
     process.env.REMNIC_EMIT_LEGACY_TOOLS = "false";
     assert.equal(parseConfig({}).emitLegacyTools, false, "REMNIC_ env disables");
+    // Explicit config field wins over env.
     assert.equal(parseConfig({ emitLegacyTools: true }).emitLegacyTools, true, "config field wins over env");
     delete process.env.REMNIC_EMIT_LEGACY_TOOLS;
     process.env.ENGRAM_EMIT_LEGACY_TOOLS = "false";
     assert.equal(parseConfig({}).emitLegacyTools, false, "ENGRAM_ env fallback disables");
+    // Env "true" also wins over the fresh-install default (#1550).
     delete process.env.ENGRAM_EMIT_LEGACY_TOOLS;
     process.env.REMNIC_EMIT_LEGACY_TOOLS = "true";
     withIsolatedConnectorsDir(false, () => {
@@ -317,7 +401,44 @@ test("parseConfig emitLegacyTools coerces config/env (issue #1427)", () => {
   }
 });
 
+test("parseConfig MCP tool profile defaults to core and honors config/env (Workbook #245)", () => {
+  const prevRemnic = process.env.REMNIC_MCP_TOOL_PROFILE;
+  const prevEngram = process.env.ENGRAM_MCP_TOOL_PROFILE;
+  delete process.env.REMNIC_MCP_TOOL_PROFILE;
+  delete process.env.ENGRAM_MCP_TOOL_PROFILE;
+  try {
+    assert.equal(parseConfig({}).mcpToolProfile, "core");
+    process.env.REMNIC_MCP_TOOL_PROFILE = "full";
+    assert.equal(parseConfig({}).mcpToolProfile, "full", "REMNIC_ env opts into full");
+    assert.equal(parseConfig({ mcpToolProfile: "core" }).mcpToolProfile, "core", "config wins over env");
+    assert.equal(
+      parseConfig({ mcpToolProfile: "core" }, {}).mcpToolProfile,
+      "full",
+      "materialized schema default does not mask env",
+    );
+    assert.equal(
+      parseConfig({ mcpToolProfile: "core" }, { mcpToolProfile: "core" }).mcpToolProfile,
+      "core",
+      "explicit raw plugin config wins over env",
+    );
+    delete process.env.REMNIC_MCP_TOOL_PROFILE;
+    process.env.ENGRAM_MCP_TOOL_PROFILE = "full";
+    assert.equal(parseConfig({}).mcpToolProfile, "full", "ENGRAM_ env fallback opts into full");
+    process.env.REMNIC_MCP_TOOL_PROFILE = "core";
+    assert.equal(parseConfig({}).mcpToolProfile, "core", "REMNIC_ env wins over legacy env");
+    process.env.REMNIC_MCP_TOOL_PROFILE = "typo";
+    assert.throws(() => parseConfig({}), /mcpToolProfile expects/);
+  } finally {
+    if (prevRemnic === undefined) delete process.env.REMNIC_MCP_TOOL_PROFILE;
+    else process.env.REMNIC_MCP_TOOL_PROFILE = prevRemnic;
+    if (prevEngram === undefined) delete process.env.ENGRAM_MCP_TOOL_PROFILE;
+    else process.env.ENGRAM_MCP_TOOL_PROFILE = prevEngram;
+  }
+});
+
 test("parseConfig rejects a present-but-malformed emitLegacyTools (gotcha #51, #1427)", () => {
+  // A typo must fail fast, not silently fall through to the default (true) and
+  // re-enable legacy tool advertising.
   for (const bad of ["fales", "maybe", 2, "2", "enabled"]) {
     assert.throws(
       () => parseConfig({ emitLegacyTools: bad }),
@@ -325,6 +446,7 @@ test("parseConfig rejects a present-but-malformed emitLegacyTools (gotcha #51, #
       `emitLegacyTools=${JSON.stringify(bad)} should throw`,
     );
   }
+  // Malformed env var also fails fast (only when the config field is absent).
   const prev = process.env.REMNIC_EMIT_LEGACY_TOOLS;
   try {
     process.env.REMNIC_EMIT_LEGACY_TOOLS = "maybe";
@@ -332,6 +454,7 @@ test("parseConfig rejects a present-but-malformed emitLegacyTools (gotcha #51, #
       () => parseConfig({}),
       /REMNIC_EMIT_LEGACY_TOOLS must be a boolean-like value/,
     );
+    // An explicit valid config field overrides a malformed env (field wins first).
     assert.equal(parseConfig({ emitLegacyTools: false }).emitLegacyTools, false);
   } finally {
     if (prev === undefined) delete process.env.REMNIC_EMIT_LEGACY_TOOLS;
@@ -357,6 +480,7 @@ test("parseConfig expands tilde paths for core storage directories", () => {
   }
 });
 
+// ── PR #394 Bug 2: parseConfig must coerce string "false" for installExtension
 
 test('parseConfig codex.installExtension="false" (string) → false (boolean)', () => {
   const result = parseConfig({ codex: { installExtension: "false" } });
@@ -410,14 +534,17 @@ test("parseConfig codex missing entirely → installExtension defaults to true",
 test("parseConfig recallPlannerLlmEnabled defaults to false and coerces boolean-like strings (opt-in, issue #1367)", () => {
   assert.equal(parseConfig({}).recallPlannerLlmEnabled, false);
   assert.equal(parseConfig({ recallPlannerLlmEnabled: true }).recallPlannerLlmEnabled, true);
+  // CLI/env surfaces pass strings — these must enable the gate (gotcha #36).
   assert.equal(parseConfig({ recallPlannerLlmEnabled: "true" }).recallPlannerLlmEnabled, true);
   assert.equal(parseConfig({ recallPlannerLlmEnabled: "1" }).recallPlannerLlmEnabled, true);
   assert.equal(parseConfig({ recallPlannerLlmEnabled: "on" }).recallPlannerLlmEnabled, true);
+  // Boolean-like falses and junk stay off.
   assert.equal(parseConfig({ recallPlannerLlmEnabled: "false" }).recallPlannerLlmEnabled, false);
   assert.equal(parseConfig({ recallPlannerLlmEnabled: "0" }).recallPlannerLlmEnabled, false);
 });
 
 test("parseConfig coerces boolean-like strings for all recallPlanner gates (issue #1367, gotcha #36)", () => {
+  // Rollout switches must honor string config from CLI/env surfaces.
   assert.equal(parseConfig({ recallPlannerShadowMode: "true" }).recallPlannerShadowMode, true);
   assert.equal(parseConfig({ recallPlannerShadowMode: "off" }).recallPlannerShadowMode, false);
   assert.equal(parseConfig({}).recallPlannerShadowMode, false);
@@ -425,41 +552,51 @@ test("parseConfig coerces boolean-like strings for all recallPlanner gates (issu
   assert.equal(parseConfig({ recallPlannerTelemetryEnabled: "false" }).recallPlannerTelemetryEnabled, false);
   assert.equal(parseConfig({}).recallPlannerTelemetryEnabled, true);
 
+  // The enable gate must be disableable via string "false" (the old `!== false`
+  // check treated "false" as truthy → could not disable).
   assert.equal(parseConfig({ recallPlannerEnabled: "false" }).recallPlannerEnabled, false);
   assert.equal(parseConfig({}).recallPlannerEnabled, true);
 });
 
 test("parseConfig recall concurrency + single-flight knobs (issue #1906)", () => {
-  assert.equal(parseConfig({}).recallMaxConcurrentPerPrincipal, 4);
+  // Defaults: cap 24, single-flight on.
+  assert.equal(parseConfig({}).recallMaxConcurrentPerPrincipal, 24);
   assert.equal(parseConfig({}).recallSingleFlightEnabled, true);
+  // 0 (unlimited) is honored, not coerced to the default.
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: 0 }).recallMaxConcurrentPerPrincipal,
     0,
   );
+  // 1 restores exact serialization.
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: 1 }).recallMaxConcurrentPerPrincipal,
     1,
   );
+  // CLI/env surfaces pass strings — integer-like strings are accepted.
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: "8" }).recallMaxConcurrentPerPrincipal,
     8,
   );
+  // Fractional values are NOT floored (a typo like 0.5 must not become 0 =
+  // unlimited): they fall back to the default 24 (issue #1906 review round 3 #4).
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: 0.5 }).recallMaxConcurrentPerPrincipal,
-    4,
+    24,
   );
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: 3.9 }).recallMaxConcurrentPerPrincipal,
-    4,
+    24,
   );
+  // Negative / NaN fall back to the default 24.
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: -1 }).recallMaxConcurrentPerPrincipal,
-    4,
+    24,
   );
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: "abc" }).recallMaxConcurrentPerPrincipal,
-    4,
+    24,
   );
+  // Single-flight disable via boolean and boolean-like string.
   assert.equal(
     parseConfig({ recallSingleFlightEnabled: false }).recallSingleFlightEnabled,
     false,
@@ -574,6 +711,7 @@ test("parseConfig rejects external wiki collections as default memory collection
 });
 
 test("parseConfig qmdSearchStrategy defaults to hybrid and validates the enum", () => {
+  // Default must equal the historical lex+vec+hyde behavior. Issue #1335.
   assert.equal(parseConfig({}).qmdSearchStrategy, "hybrid");
   assert.equal(parseConfig({ qmdSearchStrategy: "hybrid" }).qmdSearchStrategy, "hybrid");
   assert.equal(parseConfig({ qmdSearchStrategy: "lex-vec" }).qmdSearchStrategy, "lex-vec");
@@ -590,6 +728,7 @@ test("parseConfig qmdSearchStrategy defaults to hybrid and validates the enum", 
 });
 
 test("parseConfig qmdSubprocessStrategy defaults to query (honors QMD query intent)", () => {
+  // Default must remain `qmd query` (LLM expansion + rerank) per CLAUDE.md gotcha #7.
   assert.equal(parseConfig({}).qmdSubprocessStrategy, "query");
   assert.equal(parseConfig({ qmdSubprocessStrategy: "query" }).qmdSubprocessStrategy, "query");
   assert.equal(parseConfig({ qmdSubprocessStrategy: "search" }).qmdSubprocessStrategy, "search");
@@ -608,11 +747,13 @@ test("parseConfig qmdDaemonTimeoutMs defaults to 60000 and clamps valid integers
   assert.equal(parseConfig({}).qmdDaemonTimeoutMs, 60_000);
   assert.equal(parseConfig({ qmdDaemonTimeoutMs: 20_000 }).qmdDaemonTimeoutMs, 20_000);
   assert.equal(parseConfig({ qmdDaemonTimeoutMs: "20000" }).qmdDaemonTimeoutMs, 20_000);
+  // Below floor clamps up; above ceiling clamps down.
   assert.equal(parseConfig({ qmdDaemonTimeoutMs: 100 }).qmdDaemonTimeoutMs, 1_000);
   assert.equal(parseConfig({ qmdDaemonTimeoutMs: 999_999 }).qmdDaemonTimeoutMs, 120_000);
 });
 
 test("parseConfig qmdDaemonTimeoutMs rejects non-numeric and non-integer input", () => {
+  // gotcha #51 + codex review on #1422: silent coercion hides config mistakes.
   for (const value of ["abc", "", 2500.9, "2500.9", Number.NaN, Infinity, true, {}]) {
     assert.throws(
       () => parseConfig({ qmdDaemonTimeoutMs: value }),
@@ -667,6 +808,7 @@ test("parseConfig treats an absent taskModelChain as not configured", () => {
 });
 
 test("parseConfig rejects a present-but-malformed taskModelChain (gotcha #51)", () => {
+  // A typo'd chain must surface loudly instead of silently reverting to defaults.
   assert.throws(() => parseConfig({ taskModelChain: [] }), /taskModelChain must be an object/);
   assert.throws(() => parseConfig({ taskModelChain: "openai/x" }), /taskModelChain must be an object/);
   assert.throws(() => parseConfig({ taskModelChain: { primary: " " } }), /taskModelChain\.primary is required/);
@@ -682,6 +824,8 @@ test("parseConfig rejects a present-but-malformed taskModelChain (gotcha #51)", 
 });
 
 test("parseConfig rejects unqualified taskModelChain model strings (codex review #1425)", () => {
+  // A slash-less id like "gpt-4.1" parses here but FallbackLlmClient.parseModelString
+  // drops it, leaving the chain silently using a different model — reject at parse.
   assert.throws(
     () => parseConfig({ taskModelChain: { primary: "gpt-4.1" } }),
     /taskModelChain\.primary must be in "provider\/model" form/,
@@ -698,6 +842,7 @@ test("parseConfig rejects unqualified taskModelChain model strings (codex review
     () => parseConfig({ taskModelChain: { primary: "openai/gpt", fallbacks: ["bare-model"] } }),
     /taskModelChain\.fallbacks entries must be in "provider\/model" form/,
   );
+  // Multi-slash provider/model paths remain valid.
   assert.deepEqual(
     parseConfig({
       taskModelChain: { primary: "fireworks/accounts/fireworks/models/glm-5p1" },
@@ -707,6 +852,7 @@ test("parseConfig rejects unqualified taskModelChain model strings (codex review
 });
 
 test("parseConfig rejects unknown taskModelChain keys (codex review #1425)", () => {
+  // A misspelled "fallback" must not silently drop the fallback chain.
   assert.throws(
     () => parseConfig({ taskModelChain: { primary: "openai/p", fallback: ["openai/q"] } }),
     /taskModelChain has unknown property: fallback/,
@@ -726,7 +872,11 @@ test("parseConfig routes gateway task-model defaults through taskModelChain prim
     },
   });
 
+  // Base model stays direct-compatible — direct-key call sites (e.g. briefing
+  // follow-ups) pass it straight to the OpenAI Responses API, so it must never
+  // become a provider-qualified gateway route string (issue #1469 / PR #1470).
   assert.equal(cfg.model, "gpt-5.5");
+  // Gateway-routed task models pick up the configured task-chain primary.
   assert.equal(cfg.summaryModel, "openrouter/deepseek/deepseek-v4-flash");
   assert.equal(cfg.recallPlannerModel, "openrouter/deepseek/deepseek-v4-flash");
 });
@@ -748,6 +898,9 @@ test("parseConfig lets explicit task models override taskModelChain defaults", (
 });
 
 test("parseConfig lets a provider-qualified base model feed summaryModel in gateway mode without a task chain (#1469)", () => {
+  // A provider-qualified explicit `model` (no summaryModel, no taskModelChain) is
+  // routable through the gateway, so summaryModel inherits it as its second-priority
+  // source. This exercises the `gatewayTaskModel(explicitModel)` leg of the chain.
   const cfg = parseConfig({
     modelSource: "gateway",
     model: "openrouter/my-model",
@@ -755,10 +908,18 @@ test("parseConfig lets a provider-qualified base model feed summaryModel in gate
 
   assert.equal(cfg.model, "openrouter/my-model");
   assert.equal(cfg.summaryModel, "openrouter/my-model");
+  // recallPlannerModel intentionally does NOT inherit cfg.model — it only
+  // considers its own explicit field then the gateway task fallback.
   assert.equal(cfg.recallPlannerModel, "");
 });
 
 test("parseConfig treats the injected bare schema-default model as absent for gateway task routing (#1469)", () => {
+  // OpenClaw applies the manifest schema defaults (model + recallPlannerModel
+  // default to "gpt-5.5") BEFORE parseConfig sees the config, so an operator who
+  // only set modelSource + taskModelChain still arrives here with a bare
+  // model === "gpt-5.5". The gateway-routed task models must NOT pin that bare id
+  // (it would resolve to an unroutable <provider>/gpt-5.5); they fall through to
+  // the configured task chain instead (codex review on PR #1470).
   const cfg = parseConfig({
     modelSource: "gateway",
     model: "gpt-5.5", // injected schema default, not an operator choice
@@ -766,7 +927,9 @@ test("parseConfig treats the injected bare schema-default model as absent for ga
     taskModelChain: { primary: "openrouter/deepseek/deepseek-v4-flash" },
   });
 
+  // Base model stays direct-compatible for direct-key call sites...
   assert.equal(cfg.model, "gpt-5.5");
+  // ...but the gateway-routed task models pick up the task-chain primary.
   assert.equal(cfg.summaryModel, "openrouter/deepseek/deepseek-v4-flash");
   assert.equal(cfg.recallPlannerModel, "openrouter/deepseek/deepseek-v4-flash");
 });
@@ -778,6 +941,8 @@ test("parseConfig drops a bare schema-default model in gateway mode with no task
     recallPlannerModel: "gpt-5.5",
   });
 
+  // Nothing routable is configured → gateway task models stay empty so the
+  // Gateway default wins (no bare "gpt-5.5" leaks to the flush plan / cron).
   assert.equal(cfg.summaryModel, "");
   assert.equal(cfg.recallPlannerModel, "");
 });
@@ -785,7 +950,10 @@ test("parseConfig drops a bare schema-default model in gateway mode with no task
 test("parseConfig leaves gateway task-model defaults empty without taskModelChain", () => {
   const cfg = parseConfig({ modelSource: "gateway" });
 
+  // Base model keeps the direct-compatible default...
   assert.equal(cfg.model, "gpt-5.5");
+  // ...but gateway-routed task models stay empty so the Gateway default wins
+  // (no unroutable bare id is ever sent to the gateway).
   assert.equal(cfg.summaryModel, "");
   assert.equal(cfg.recallPlannerModel, "");
 });
@@ -800,6 +968,10 @@ test("parseConfig keeps model direct-compatible when a direct openaiApiKey coexi
       taskModelChain: { primary: "openrouter/deepseek/deepseek-v4-flash" },
     });
 
+    // Direct-key call sites (e.g. briefing follow-ups) use cfg.model against the
+    // OpenAI Responses API, so it must NOT become the provider-qualified gateway
+    // route string even though a task chain is configured. The task chain only
+    // feeds the gateway-routed summary model (codex review on PR #1470).
     assert.equal(cfg.openaiApiKey, "sk-direct-key");
     assert.equal(cfg.model, "gpt-5.5");
     assert.equal(cfg.summaryModel, "openrouter/deepseek/deepseek-v4-flash");
@@ -923,8 +1095,8 @@ test("parseConfig localLlmTimeoutMs clamps invalid values to a positive timeout"
   assert.equal(parseConfig({ localLlmTimeoutMs: Number.NaN }).localLlmTimeoutMs, 180_000);
 });
 
-test("parseConfig extractionJudgeTimeoutMs defaults to 20000 — compact verdict measures 2.1-2.5 s on a small fast judge model", () => {
-  assert.equal(parseConfig({}).extractionJudgeTimeoutMs, 20_000);
+test("parseConfig extractionJudgeTimeoutMs defaults to 90000 — the core-model judge measures 13-22 s and 20s+ under queue contention", () => {
+  assert.equal(parseConfig({}).extractionJudgeTimeoutMs, 90_000);
 });
 
 test("parseConfig extractionJudgeTimeoutMs accepts numbers and CLI-style numeric strings", () => {
@@ -934,7 +1106,7 @@ test("parseConfig extractionJudgeTimeoutMs accepts numbers and CLI-style numeric
 
 test("parseConfig extractionJudgeTimeoutMs falls back to the default on unusable values and caps the top", () => {
   for (const value of [0, -1, Number.NaN, "abc"]) {
-    assert.equal(parseConfig({ extractionJudgeTimeoutMs: value }).extractionJudgeTimeoutMs, 20_000);
+    assert.equal(parseConfig({ extractionJudgeTimeoutMs: value }).extractionJudgeTimeoutMs, 90_000);
   }
   assert.equal(parseConfig({ extractionJudgeTimeoutMs: 10_000_000 }).extractionJudgeTimeoutMs, 3_600_000);
 });
@@ -1056,6 +1228,7 @@ test("parseConfig preserves custom entity schemas without code changes", () => {
   ]);
 });
 
+// ── Issue #518: direct-answer retrieval tier config ─────────────────────────
 
 test("parseConfig recallDirectAnswerEnabled defaults to false", () => {
   const result = parseConfig({});
@@ -1198,6 +1371,7 @@ test("parseConfig recallDirectAnswerEligibleTaxonomyBuckets non-array value fall
   ]);
 });
 
+// ── Issue #548: local LLM thinking-mode suppression ─────────────────────────
 
 test("parseConfig localLlmDisableThinking defaults to true (issue #548)", () => {
   const result = parseConfig({});
@@ -1210,6 +1384,8 @@ test("parseConfig localLlmDisableThinking=false preserves operator opt-out", () 
 });
 
 test('parseConfig localLlmDisableThinking="false" (CLI string) coerces to boolean false (rule 36)', () => {
+  // `--config localLlmDisableThinking=false` arrives as string; must
+  // coerce or the opt-out silently fails.
   const result = parseConfig({ localLlmDisableThinking: "false" });
   assert.equal(result.localLlmDisableThinking, false);
 });
@@ -1252,6 +1428,10 @@ test("parseConfig procedural numeric fields coerce from CLI-style strings (issue
 });
 
 test("parseConfig applies safer-by-default procedural thresholds (issue #567 PR 3/5)", () => {
+  // When the user does not override procedural thresholds, the defaults
+  // MUST match the safer floor committed in #567 PR 3. This test locks in
+  // the values so a future refactor cannot silently regress them.
+  // Slice 4 flips `enabled` to true — asserted in the next test.
   const result = parseConfig({ openaiApiKey: "sk-test" });
   assert.equal(result.procedural.minOccurrences, 3);
   assert.equal(result.procedural.successFloor, 0.75);
@@ -1261,6 +1441,11 @@ test("parseConfig applies safer-by-default procedural thresholds (issue #567 PR 
 });
 
 test("buildDefaultRecallPipeline enables procedure-recall when procedural default-on (issue #567 PR 4/5)", () => {
+  // Codex P2 on #609: the master gate defaulting to `true` must also flip
+  // the default recall pipeline to include the `procedure-recall` section.
+  // Previously the pipeline check required `cfg.procedural?.enabled === true`
+  // on raw config, so an omitted key left the section disabled even
+  // though `parseConfig` reported enabled:true.
   const cfg = parseConfig({ openaiApiKey: "sk-test" });
   assert.equal(cfg.procedural.enabled, true);
   const procSection = cfg.recallPipeline.find(
@@ -1273,6 +1458,7 @@ test("buildDefaultRecallPipeline enables procedure-recall when procedural defaul
     "procedure-recall must be enabled when procedural default-on",
   );
 
+  // Explicit opt-out disables both the master gate and the recall section.
   const optOut = parseConfig({
     openaiApiKey: "sk-test",
     procedural: { enabled: false },
@@ -1285,6 +1471,9 @@ test("buildDefaultRecallPipeline enables procedure-recall when procedural defaul
 });
 
 test("parseConfig rejects non-object procedural shapes (Codex P2 on #609)", () => {
+  // `procedural: false` or `procedural: null` would previously normalize
+  // to `{}` and then the omitted-key branch would silently enable the
+  // feature — the opposite of the user's shorthand intent. Reject loudly.
   for (const v of [false, true, null, 42, "disabled", []] as unknown[]) {
     assert.throws(
       () =>
@@ -1296,17 +1485,23 @@ test("parseConfig rejects non-object procedural shapes (Codex P2 on #609)", () =
       `invalid procedural shape ${JSON.stringify(v)} should throw`,
     );
   }
+  // Valid empty object still parses (means "use defaults").
   const blank = parseConfig({ openaiApiKey: "sk-test", procedural: {} });
   assert.equal(blank.procedural.enabled, true);
 });
 
 test("conservative memoryOsPreset keeps procedural.enabled off after default flip (issue #567 PR 4/5)", () => {
+  // Cursor Medium on #609: the `conservative` preset disables many
+  // features; the default flip must not silently opt it into procedural
+  // memory.
   const cfg = parseConfig({
     openaiApiKey: "sk-test",
     memoryOsPreset: "conservative",
   });
   assert.equal(cfg.procedural.enabled, false);
 
+  // A user can still opt back in by setting the key explicitly — the
+  // preset is a default, not a ceiling.
   const optedIn = parseConfig({
     openaiApiKey: "sk-test",
     memoryOsPreset: "conservative",
@@ -1314,6 +1509,11 @@ test("conservative memoryOsPreset keeps procedural.enabled off after default fli
   });
   assert.equal(optedIn.procedural.enabled, true);
 
+  // Codex P1 on #609: a user-provided `procedural` block that does NOT
+  // set `enabled` must not clobber the preset's `enabled: false`. The
+  // preset's procedural object is deep-merged with the baseCfg's
+  // procedural object so partial overrides (minOccurrences, lookbackDays)
+  // preserve the opt-out.
   const nestedOverride = parseConfig({
     openaiApiKey: "sk-test",
     memoryOsPreset: "conservative",
@@ -1328,27 +1528,35 @@ test("conservative memoryOsPreset keeps procedural.enabled off after default fli
 });
 
 test("parseConfig defaults procedural.enabled to true when omitted (issue #567 PR 4/5)", () => {
+  // Omitting `procedural.enabled` ships the feature ON. Users who were
+  // previously on the default-off branch get the new default automatically.
   const omitted = parseConfig({ openaiApiKey: "sk-test" });
   assert.equal(omitted.procedural.enabled, true);
 
+  // Omitting the `procedural` object entirely is equivalent — covers the
+  // "no procedural key at all" path which is distinct from
+  // `procedural: {}` as a runtime shape.
   const bareConfig = parseConfig({
     openaiApiKey: "sk-test",
     procedural: {},
   });
   assert.equal(bareConfig.procedural.enabled, true);
 
+  // Explicit `false` (boolean) still honors opt-out.
   const optOutBool = parseConfig({
     openaiApiKey: "sk-test",
     procedural: { enabled: false },
   });
   assert.equal(optOutBool.procedural.enabled, false);
 
+  // CLI-style `"false"` string must also coerce to off (CLAUDE.md rule 36).
   const optOutFalseStr = parseConfig({
     openaiApiKey: "sk-test",
     procedural: { enabled: "false" },
   });
   assert.equal(optOutFalseStr.procedural.enabled, false);
 
+  // Other falsy-ish strings also opt out.
   for (const v of ["0", "no", "off"]) {
     const cfg = parseConfig({
       openaiApiKey: "sk-test",
@@ -1361,12 +1569,16 @@ test("parseConfig defaults procedural.enabled to true when omitted (issue #567 P
     );
   }
 
+  // Explicit `true` keeps the feature on (idempotent with the new default).
   const explicitOn = parseConfig({
     openaiApiKey: "sk-test",
     procedural: { enabled: true },
   });
   assert.equal(explicitOn.procedural.enabled, true);
 
+  // CLAUDE.md rule 51: when the key IS present but the value can't be
+  // understood, reject loudly instead of silently flipping the default.
+  // (Codex P1 review on #609.)
   for (const v of ["maybe", "fales", "TRUE-ish", "", " "]) {
     assert.throws(
       () =>
@@ -1378,6 +1590,8 @@ test("parseConfig defaults procedural.enabled to true when omitted (issue #567 P
       `invalid string ${JSON.stringify(v)} should throw`,
     );
   }
+  // Numeric 0/1 are not valid either — they silently became false/true via
+  // a truthiness check in earlier drafts. Reject with the same message.
   for (const v of [0, 1, 2, null]) {
     assert.throws(
       () =>
@@ -1398,6 +1612,7 @@ test("parseConfig codingMode: defaults projectScope=true, branchScope=false (iss
 });
 
 test("parseConfig codingMode: accepts explicit booleans and CLI-style strings (issue #569)", () => {
+  // CLAUDE.md #36: string "false" must coerce to boolean false.
   const result = parseConfig({
     openaiApiKey: "sk-test",
     codingMode: { projectScope: "false", branchScope: "true" },
@@ -1412,6 +1627,10 @@ test("parseConfig codingMode: unknown object shape falls back to defaults", () =
   assert.equal(result.codingMode.branchScope, false);
 });
 
+// Track A coding-knowledge surface (issue #1548 PR 1).
+// Defaults pinned here are the contract — any drift between these expectations,
+// `CodingKnowledgeConfig`, `CODING_KNOWLEDGE_DEFAULTS`, the JSON schema, and
+// `docs/config-reference.md` is a contract regression (rule 55).
 
 test("parseConfig codingKnowledge: defaults match the documented contract (issue #1548 Track A PR 1)", () => {
   const result = parseConfig({ openaiApiKey: "sk-test" });
@@ -1429,6 +1648,8 @@ test("parseConfig codingKnowledge: defaults match the documented contract (issue
 });
 
 test("parseConfig codingKnowledge: master gate defaults OFF so the pre-feature path is byte-identical", () => {
+  // The hard rule — rule 39 / rule 48. Every other switch is opt-in under
+  // the master gate, so the default must be `false` (least-privileged).
   assert.equal(parseConfig({ openaiApiKey: "sk-test" }).codingKnowledge.enabled, false);
 });
 
@@ -1510,6 +1731,7 @@ test("parseConfig codingKnowledge: rejects malformed master-gate boolean", () =>
 // The behavior is covered by the two preceding tests above.)
 
 test("parseConfig codingKnowledge: accepts the documented boolean-like strings (rule 36)", () => {
+  // Positive matrix — these MUST keep working after the strict-parse change.
   for (const value of ["true", "True", "TRUE", "1", "yes", "YES", "on"]) {
     const result = parseConfig({
       openaiApiKey: "sk-test",
@@ -1526,6 +1748,7 @@ test("parseConfig codingKnowledge: accepts the documented boolean-like strings (
   }
 });
 
+// Pattern reinforcement (issue #687 PR 2/4)
 
 test("parseConfig: pattern reinforcement defaults are off, weekly, minCount=3, std categories", () => {
   const result = parseConfig({ openaiApiKey: "sk-test" });
@@ -1664,6 +1887,7 @@ test("parseConfig: dependency propagation rejects invalid link types and shapes"
   );
 });
 
+// ── #683 PR 2/N: connectors.googleDrive parsing.
 
 test("parseConfig connectors defaults: googleDrive disabled with empty creds", () => {
   const result = parseConfig({ openaiApiKey: "sk-test" });
@@ -1783,6 +2007,8 @@ test("parseConfig rejects malformed folderIds", () => {
   );
 });
 
+// ── #683 PR 4/6: connectors.gmail.pollIntervalMs validation (Codex P2 PRRT_kwDORJXyws59se75)
+// Per CLAUDE.md gotcha #51: invalid values must throw, not silently default.
 
 test("parseConfig connectors.gmail accepts default pollIntervalMs when omitted", () => {
   const result = parseConfig({ openaiApiKey: "sk-test" });
@@ -1850,6 +2076,9 @@ test("parseConfig rejects connectors.gmail.pollIntervalMs above maximum (25h)", 
   );
 });
 
+// ── issue #1499 / CLAUDE.md rule #36: namespaceCatalogEnabled opt-out coercion.
+// A string "false"/"0"/"no"/"off" from CLI/env/JSON config must disable the
+// catalog, not stay truthy. Defaults to enabled when absent/unrecognized.
 test("parseConfig namespaceCatalogEnabled defaults to true when absent", () => {
   assert.equal(parseConfig({}).namespaceCatalogEnabled, true);
 });
@@ -1876,6 +2105,9 @@ test('parseConfig namespaceCatalogEnabled="true" (string) → true', () => {
 });
 
 test("parseConfig namespaceCatalogEnabled present-but-unrecognized → throws (rule #51, codex NI42R)", () => {
+  // A PRESENT but unrecognized value is rejected, not silently defaulted to
+  // enabled — mirrors resolveEmitLegacyTools (CLAUDE.md rule #51: reject invalid
+  // input instead of silently defaulting). Absent still defaults to true.
   assert.throws(
     () => parseConfig({ namespaceCatalogEnabled: "maybe" }),
     /namespaceCatalogEnabled must be a boolean-like value/,
@@ -1955,6 +2187,16 @@ test("parseConfig rejects invalid maintenance namespace fanout values", () => {
 
 
 test("parseConfig runtime-over-file precedence (PR #1593 review round 4)", () => {
+  // chatgpt-codex-connector P2: src/index.ts calls parseConfig with
+  // { ...fileConfig, ...api.pluginConfig } where the spread means runtime
+  // overrides file. The resolver must honor configValue (the merged
+  // object) as authoritative when both raw and configValue are present.
+  // raw is consulted only to detect "operator authored" vs "schema-default
+  // materialization" — NOT to override configValue.
+  //
+  // Scenario: file says emitLegacyTools: false, runtime says
+  // api.pluginConfig.emitLegacyTools: true. The merged configValue is
+  // true; the resolver must honor the runtime override, not the file.
   withIsolatedConnectorsDir(false, () => {
     assert.equal(
       parseConfig(
@@ -1964,6 +2206,7 @@ test("parseConfig runtime-over-file precedence (PR #1593 review round 4)", () =>
       true,
       "runtime true overrides file false (rawOperatorConfig has the key)",
     );
+    // Symmetric: file says true, runtime says false → merged false wins.
     assert.equal(
       parseConfig(
         { emitLegacyTools: false },
@@ -1972,6 +2215,7 @@ test("parseConfig runtime-over-file precedence (PR #1593 review round 4)", () =>
       false,
       "runtime false overrides file true",
     );
+    // Same precedence for namespaceCatalogEnabled.
     assert.equal(
       parseConfig(
         { namespaceCatalogEnabled: false }, // runtime override to false
@@ -1981,6 +2225,9 @@ test("parseConfig runtime-over-file precedence (PR #1593 review round 4)", () =>
       "runtime false overrides file true for namespaceCatalogEnabled",
     );
   });
+  // Sticky-legacy still works: merged false (schema default), raw empty
+  // → fall through to env / sticky-legacy. With legacy connector JSON on
+  // disk → returns true (the upgraded install scenario).
   withIsolatedConnectorsDir(true, () => {
     assert.equal(
       parseConfig(
@@ -1995,28 +2242,44 @@ test("parseConfig runtime-over-file precedence (PR #1593 review round 4)", () =>
 
 
 test("parseConfig null raw + runtime override honored (PR #1593 review round 5)", () => {
+  // Cursor Bugbot + chatgpt-codex-connector P2 (round 5, flagged against
+  // round-3 commit ee58f92f/34316d5e): when raw has the key with a
+  // null/undefined value, the previous resolver skipped the merged
+  // configValue entirely. The round-4 rewrite (6c3ca83e) fixed this via
+  // the `configValue !== SCHEMA_DEFAULT` check — the resolver honors
+  // configValue whenever it differs from the schema default, regardless
+  // of whether raw authored the key.
   //
+  // This test pins the contract so a future refactor cannot reintroduce
+  // the bug.
   withIsolatedConnectorsDir(false, () => {
+    // emitLegacyTools: file has null, runtime sets true → honored.
     assert.equal(
       parseConfig({ emitLegacyTools: true }, { emitLegacyTools: null }).emitLegacyTools,
       true,
       "null raw with runtime true overrides schema default false",
     );
+    // emitLegacyTools: file has undefined, runtime sets true → honored.
     assert.equal(
       parseConfig({ emitLegacyTools: true }, { emitLegacyTools: undefined }).emitLegacyTools,
       true,
       "undefined raw with runtime true overrides schema default false",
     );
+    // emitLegacyTools: file absent (key not in raw), runtime sets true → honored.
     assert.equal(
       parseConfig({ emitLegacyTools: true }, {}).emitLegacyTools,
       true,
       "absent raw with runtime true overrides schema default false",
     );
+    // namespaceCatalogEnabled: file has null, runtime sets false → honored
+    // (differs from schema default true).
     assert.equal(
       parseConfig({ namespaceCatalogEnabled: false }, { namespaceCatalogEnabled: null }).namespaceCatalogEnabled,
       false,
       "null raw with runtime false overrides schema default true",
     );
+    // Sticky-legacy still works: merged false (schema default), raw empty →
+    // fall through to sticky-legacy.
     assert.equal(
       parseConfig({ emitLegacyTools: false }, {}).emitLegacyTools,
       false,
@@ -2027,13 +2290,28 @@ test("parseConfig null raw + runtime override honored (PR #1593 review round 5)"
 
 
 test("parseConfig schema-default-detection round-4 contract (round 8: runtimeSet gate reverted)", () => {
+  // chatgpt-codex-connector P1 round 8 (PR #1593, src/index.ts:1348):
+  // the round-7 runtimeSet gate was reverted because OpenClaw's loader
+  // runs `applyDefaults: true` before exposing `api.pluginConfig`, so the
+  // set of keys present there cannot reliably distinguish operator-authored
+  // values from schema-default materialization. The resolver now relies
+  // solely on the `configValue !== SCHEMA_DEFAULT` comparison (round-4
+  // contract). This test pins that contract for both gates.
   //
+  // The third arg `runtimeSet` is kept in the parseConfig signature for
+  // API stability but no longer changes resolver behavior.
   withIsolatedConnectorsDir(true, () => {
+    // Schema-default false with empty raw: the resolver falls through to
+    // sticky-legacy (the round-4 contract). On an upgraded install, that
+    // means true.
     assert.equal(
       parseConfig({ emitLegacyTools: false }, {}, new Set()).emitLegacyTools,
       true,
       "schema-default false with empty raw falls through to sticky-legacy (round-4 contract)",
     );
+    // For namespaceCatalogEnabled: schema default is true. Runtime false
+    // differs from default → honored as runtime intent regardless of
+    // runtimeSet.
     assert.equal(
       parseConfig(
         { namespaceCatalogEnabled: false },
@@ -2045,11 +2323,13 @@ test("parseConfig schema-default-detection round-4 contract (round 8: runtimeSet
     );
   });
   withIsolatedConnectorsDir(false, () => {
+    // Fresh install: same precedence.
     assert.equal(
       parseConfig({ emitLegacyTools: false }, {}, new Set()).emitLegacyTools,
       false,
       "fresh install, schema-default false with empty raw returns false",
     );
+    // Runtime value differs from schema default: honored.
     assert.equal(
       parseConfig({ emitLegacyTools: true }, {}, new Set()).emitLegacyTools,
       true,
@@ -2059,7 +2339,12 @@ test("parseConfig schema-default-detection round-4 contract (round 8: runtimeSet
 });
 
 // ---------------------------------------------------------------------------
+// Issue #1575 PR 1 — provenance config block: defaults + coercion.
 //
+// The characterization test pins the documented defaults table from the issue
+// so a future edit to the parsing defaults is caught here rather than in a
+// downstream extraction test. Env-var reads are isolated so the REMNIC_/
+// ENGRAM_ override path is exercised deterministically.
 // ---------------------------------------------------------------------------
 
 test("parseConfig provenance defaults deep-equal the documented table (issue #1575)", () => {
@@ -2097,8 +2382,11 @@ test("parseConfig provenance.enabled coerces boolean-like strings and rejects ga
 
 test("parseConfig provenance.maxQuoteChars rejects present-but-invalid (issue #1575)", () => {
   assert.equal(parseConfig({ provenance: { maxQuoteChars: 500 } }).provenance.maxQuoteChars, 500);
+  // String coercion (CLI --config style).
   assert.equal(parseConfig({ provenance: { maxQuoteChars: "150" } }).provenance.maxQuoteChars, 150);
+  // Omitted key uses the documented default.
   assert.equal(parseConfig({}).provenance.maxQuoteChars, 300);
+  // Present-but-invalid values are rejected loudly (review thread 3 / AGENTS.md input-validation).
   for (const v of [0, -5, "garbage", 3.7, Infinity, null] as unknown[]) {
     assert.throws(
       () => parseConfig({ provenance: { maxQuoteChars: v } }),
@@ -2112,6 +2400,7 @@ test("parseConfig provenance.requireSpans defaults false and coerces (issue #157
   assert.equal(parseConfig({ provenance: { requireSpans: true } }).provenance.requireSpans, true);
   assert.equal(parseConfig({ provenance: { requireSpans: "true" } }).provenance.requireSpans, true);
   assert.equal(parseConfig({ provenance: { requireSpans: "no" } }).provenance.requireSpans, false);
+  // Present-but-invalid values are rejected loudly (review thread 2 / AGENTS.md input-validation).
   assert.throws(
     () => parseConfig({ provenance: { requireSpans: "treu" } }),
     /provenance\.requireSpans must be a boolean/,
@@ -2146,6 +2435,7 @@ test("parseConfig provenance.enabled honors REMNIC_/ENGRAM_ env fallback (issue 
     );
     delete process.env.REMNIC_PROVENANCE_ENABLED;
     delete process.env.ENGRAM_PROVENANCE_ENABLED;
+    // Explicit config wins over env.
     process.env.REMNIC_PROVENANCE_ENABLED = "off";
     assert.equal(
       parseConfig({ provenance: { enabled: true } }).provenance.enabled,
@@ -2172,10 +2462,14 @@ test("parseConfig rejects a present-but-non-string extractionFaithfulnessGate (s
       `present non-string ${JSON.stringify(bad)} must reject, not default to off`,
     );
   }
+  // A present-but-unknown string still rejects (pre-existing behavior preserved).
   assert.throws(() => parseConfig({ extractionFaithfulnessGate: "on" }), /extractionFaithfulnessGate must be one of/);
 });
 
 test("parseConfig extractionFaithfulnessContextChars rejects non-numeric and non-integer input (#1634)", () => {
+  // Issue #1634 (#1576 follow-up): migrate from coerce+clamp/default to the
+  // strict-integer validator used by qmdDaemonTimeoutMs / commitmentDecayDays.
+  // A malformed budget must reject, not silently default or round.
   assert.equal(parseConfig({}).extractionFaithfulnessContextChars, 400);
   assert.equal(parseConfig({ extractionFaithfulnessContextChars: null }).extractionFaithfulnessContextChars, 400);
   assert.equal(parseConfig({ extractionFaithfulnessContextChars: "2400" }).extractionFaithfulnessContextChars, 2400);
@@ -2190,6 +2484,7 @@ test("parseConfig extractionFaithfulnessContextChars rejects non-numeric and non
 });
 
 test("parseConfig extractionFaithfulnessTimeoutMs rejects non-numeric and non-integer input (#1634)", () => {
+  // Issue #1634: same strict-integer contract as extractionFaithfulnessContextChars.
   assert.equal(parseConfig({}).extractionFaithfulnessTimeoutMs, 8000);
   assert.equal(parseConfig({ extractionFaithfulnessTimeoutMs: null }).extractionFaithfulnessTimeoutMs, 8000);
   assert.equal(parseConfig({ extractionFaithfulnessTimeoutMs: "12000" }).extractionFaithfulnessTimeoutMs, 12_000);
@@ -2207,12 +2502,14 @@ test("parseConfig rejects invalid correction.enabled instead of silently enablin
   assert.throws(() => parseConfig({ correction: { enabled: "flase" } }), /Invalid correction\.enabled/);
   assert.throws(() => parseConfig({ correctionEnabled: "nope" }), /Invalid correction\.enabled/);
   assert.throws(() => parseConfig({ correction: { applyRequiresConfirm: "sure" } }), /Invalid correction\.applyRequiresConfirm/);
+  // Valid + absent still resolve correctly (no regression).
   assert.equal(parseConfig({ correction: { enabled: false } }).correctionEnabled, false);
   assert.equal(parseConfig({ correctionEnabled: "0" }).correctionEnabled, false);
   assert.equal(parseConfig({}).correctionEnabled, true);
 });
 
 test("parseConfig rejects invalid correction.planTtlHours instead of silently defaulting (#1678)", () => {
+  // Nested form: correction.planTtlHours.
   for (const value of [0, -1, 0.5, "0", "-5", "abc", true, null]) {
     assert.throws(
       () => parseConfig({ correction: { planTtlHours: value } } as Record<string, unknown>),
@@ -2220,6 +2517,7 @@ test("parseConfig rejects invalid correction.planTtlHours instead of silently de
       `nested planTtlHours=${JSON.stringify(value)} should throw`,
     );
   }
+  // Flat form: correctionPlanTtlHours.
   for (const value of [0, -3, "abc", true]) {
     assert.throws(
       () => parseConfig({ correctionPlanTtlHours: value } as Record<string, unknown>),
@@ -2227,6 +2525,7 @@ test("parseConfig rejects invalid correction.planTtlHours instead of silently de
       `flat correctionPlanTtlHours=${JSON.stringify(value)} should throw`,
     );
   }
+  // Valid values resolve (no regression on the happy path).
   assert.equal(parseConfig({ correction: { planTtlHours: 48 } }).correctionPlanTtlHours, 48);
   assert.equal(parseConfig({ correctionPlanTtlHours: 12 }).correctionPlanTtlHours, 12);
   assert.equal(parseConfig({}).correctionPlanTtlHours, 24, "absent → documented default");
@@ -2259,6 +2558,7 @@ test("parseConfig correction.classifyTimeoutMs defaults to 45000 and rejects inv
 });
 
 test("parseConfig correction.maxAffected rejects non-integers (Number.isInteger, #1678)", () => {
+  // The error message says "integer" — 3.7 must be rejected, not silently floored to 3.
   for (const value of [3.7, 2.5, "1.5", 0.99]) {
     assert.throws(
       () => parseConfig({ correction: { maxAffected: value } } as Record<string, unknown>),
@@ -2273,10 +2573,12 @@ test("parseConfig correction.maxAffected rejects non-integers (Number.isInteger,
       `maxAffected=${JSON.stringify(value)} should throw`,
     );
   }
+  // Flat form.
   assert.throws(
     () => parseConfig({ correctionMaxAffected: 4.2 } as Record<string, unknown>),
     /Invalid correction\.maxAffected/,
   );
+  // Valid integers resolve.
   assert.equal(parseConfig({ correction: { maxAffected: 5 } }).correctionMaxAffected, 5);
   assert.equal(parseConfig({ correctionMaxAffected: 20 }).correctionMaxAffected, 20);
   assert.equal(parseConfig({}).correctionMaxAffected, 10, "absent → documented default");
@@ -2302,23 +2604,28 @@ test("parseConfig rejects non-positive extraction retry/breaker numerics and fal
 });
 
 test("parseConfig namespace-catalog touch-path knobs: defaults, 0-accepting numerics, and validation (#1903)", () => {
+  // Documented defaults when absent.
   const d = parseConfig({});
   assert.equal(d.namespacesCatalogCompactBytes, 16 * 1024 * 1024, "compactBytes default 16 MB");
   assert.equal(d.namespacesCatalogReadTouchCoalesceMs, 60_000, "read coalesce default 60000ms");
   assert.equal(d.namespacesCatalogWriteTouchCoalesceMs, 1_000, "write coalesce default 1000ms");
   assert.equal(d.namespacesCatalogTouchStateWrites, false, "state-write touch default false");
 
+  // 0 is an accepted disable switch for every numeric (resolveNonNegativeIntegerConfig).
   assert.equal(parseConfig({ namespacesCatalogCompactBytes: 0 }).namespacesCatalogCompactBytes, 0);
   assert.equal(parseConfig({ namespacesCatalogReadTouchCoalesceMs: 0 }).namespacesCatalogReadTouchCoalesceMs, 0);
   assert.equal(parseConfig({ namespacesCatalogWriteTouchCoalesceMs: 0 }).namespacesCatalogWriteTouchCoalesceMs, 0);
 
+  // Positive integers pass through; CLI/env numeric strings coerce.
   assert.equal(parseConfig({ namespacesCatalogCompactBytes: 4096 }).namespacesCatalogCompactBytes, 4096);
   assert.equal(parseConfig({ namespacesCatalogReadTouchCoalesceMs: "30000" }).namespacesCatalogReadTouchCoalesceMs, 30_000);
 
+  // Boolean-like coercion for the state-write toggle (gotcha #36).
   assert.equal(parseConfig({ namespacesCatalogTouchStateWrites: true }).namespacesCatalogTouchStateWrites, true);
   assert.equal(parseConfig({ namespacesCatalogTouchStateWrites: "true" }).namespacesCatalogTouchStateWrites, true);
   assert.equal(parseConfig({ namespacesCatalogTouchStateWrites: "off" }).namespacesCatalogTouchStateWrites, false);
 
+  // Negative and non-integer numerics are rejected with the documented message.
   for (const key of [
     "namespacesCatalogCompactBytes",
     "namespacesCatalogReadTouchCoalesceMs",
@@ -2333,6 +2640,7 @@ test("parseConfig namespace-catalog touch-path knobs: defaults, 0-accepting nume
     }
   }
 
+  // A present-but-malformed boolean toggle fails fast (gotcha #51).
   assert.throws(
     () => parseConfig({ namespacesCatalogTouchStateWrites: "maybe" }),
     /namespacesCatalogTouchStateWrites must be a boolean-like value/,
@@ -2341,12 +2649,14 @@ test("parseConfig namespace-catalog touch-path knobs: defaults, 0-accepting nume
 
 test("parseConfig bounded-state knobs coerce valid strings, preserve 0, and reject malformed/fractional (#1910)", () =>
   withIsolatedConnectorsDir(false, () => {
+    // Defaults when absent.
     const defaults = parseConfig({});
     assert.equal(defaults.memoryLifecycleLedgerCompactBytes, 64 * 1024 * 1024);
     assert.equal(defaults.memoryLifecycleLedgerCompactMinIntervalMs, 6 * 60 * 60 * 1000);
     assert.equal(defaults.recallImpressionsRotateBytes, 32 * 1024 * 1024);
     assert.equal(defaults.recallImpressionsRotateKeep, 5);
 
+    // Valid string forms (CLI `--config x=…` arrives as strings, Gotcha #28) parse.
     const strings = parseConfig({
       memoryLifecycleLedgerCompactBytes: "2048",
       memoryLifecycleLedgerCompactMinIntervalMs: "120000",
@@ -2358,6 +2668,8 @@ test("parseConfig bounded-state knobs coerce valid strings, preserve 0, and reje
     assert.equal(strings.recallImpressionsRotateBytes, 4096);
     assert.equal(strings.recallImpressionsRotateKeep, 3);
 
+    // The documented `0` disable stays effective on the byte thresholds (min 0),
+    // as both a string and a real number, instead of being rejected.
     const disabledStr = parseConfig({
       memoryLifecycleLedgerCompactBytes: "0",
       recallImpressionsRotateBytes: "0",
@@ -2371,12 +2683,17 @@ test("parseConfig bounded-state knobs coerce valid strings, preserve 0, and reje
     assert.equal(disabledNum.memoryLifecycleLedgerCompactBytes, 0);
     assert.equal(disabledNum.recallImpressionsRotateBytes, 0);
 
+    // Present-but-malformed values are REJECTED (throw), not silently defaulted.
     assert.throws(() => parseConfig({ memoryLifecycleLedgerCompactBytes: "abc" }), /must be an integer/);
+    // Fractional present values are rejected on every surface (number and string).
     assert.throws(() => parseConfig({ recallImpressionsRotateBytes: 2.5 }), /must be an integer/);
     assert.throws(() => parseConfig({ recallImpressionsRotateKeep: "3.5" }), /must be an integer/);
+    // Below-min values are rejected rather than clamped up.
     assert.throws(() => parseConfig({ memoryLifecycleLedgerCompactMinIntervalMs: "1000" }), /greater than or equal to 60000/);
     assert.throws(() => parseConfig({ recallImpressionsRotateKeep: "0" }), /greater than or equal to 1/);
     assert.throws(() => parseConfig({ memoryLifecycleLedgerCompactBytes: -5 }), /greater than or equal to 0/);
+    // An accidentally huge keep count (a typo like 1000000) is REJECTED before it
+    // can drive a rename storm under the held impressions lock (#2033).
     assert.equal(parseConfig({ recallImpressionsRotateKeep: 1000 }).recallImpressionsRotateKeep, 1000);
     assert.throws(() => parseConfig({ recallImpressionsRotateKeep: 1001 }), /between 1 and 1000/);
     assert.throws(() => parseConfig({ recallImpressionsRotateKeep: "1000000" }), /between 1 and 1000/);
@@ -2384,14 +2701,21 @@ test("parseConfig bounded-state knobs coerce valid strings, preserve 0, and reje
 
 test("parseConfig projection-rebuild knobs: defaults, boolean coercion, numeric override, and 60s floor (#2119)", () => {
   const defaults = parseConfig({});
+  // Enabled by default — the projection must stay fresh without operator action,
+  // mirroring lifecycle-ledger auto-compaction's enabled-by-default posture.
   assert.equal(defaults.projectionRebuildEnabled, true);
   assert.equal(defaults.projectionRebuildIntervalMs, 6 * 60 * 60 * 1000);
 
+  // Boolean coerced via the shared helper (string "false" must disable, not read
+  // as truthy — gotcha #36).
   assert.equal(parseConfig({ projectionRebuildEnabled: "false" }).projectionRebuildEnabled, false);
   assert.equal(parseConfig({ projectionRebuildEnabled: false }).projectionRebuildEnabled, false);
 
+  // Numeric override is honored; a sub-floor value is clamped to the 60s floor.
   assert.equal(parseConfig({ projectionRebuildIntervalMs: 3600000 }).projectionRebuildIntervalMs, 3600000);
+  // String forms are coerced (CLI/--config inputs arrive as strings, gotcha #17)...
   assert.equal(parseConfig({ projectionRebuildIntervalMs: "3600000" }).projectionRebuildIntervalMs, 3600000);
+  // ...and invalid values are REJECTED, never silently reinterpreted (pattern #39):
   assert.throws(() => parseConfig({ projectionRebuildIntervalMs: 1000 }), /projectionRebuildIntervalMs/);
   assert.throws(() => parseConfig({ projectionRebuildIntervalMs: 3600000.5 }), /projectionRebuildIntervalMs/);
   assert.throws(() => parseConfig({ projectionRebuildIntervalMs: "abc" }), /projectionRebuildIntervalMs/);
@@ -2462,7 +2786,10 @@ test("parseConfig forwards bridgeMode as a raw passthrough (validation is in res
   assert.equal(parseConfig({}).bridgeMode, "embedded");
   assert.equal(parseConfig({ bridgeMode: "delegate" }).bridgeMode, "delegate");
   assert.equal(parseConfig({ bridgeMode: "embedded" }).bridgeMode, "embedded");
+  // Invalid values pass through unchanged — resolveBridgeMode rejects them.
   assert.equal(parseConfig({ bridgeMode: "daemon" }).bridgeMode, "daemon");
+  // Non-strings stringify so they REACH the downstream validator instead of
+  // silently defaulting to embedded.
   assert.equal(parseConfig({ bridgeMode: true }).bridgeMode, "true");
 });
 
@@ -2491,6 +2818,23 @@ test("parseConfig validates converge conflict policy and defaults to newest-wins
   assert.throws(
     () => parseConfig({ converge: { conflictPolciy: "manual" } }),
     /converge contains unknown key "conflictPolciy"/,
+  );
+});
+
+test("parseConfig enables consolidation by default and lets a replica opt out", () => {
+  // #3833: a failover replica must not run the retention pass, so the default
+  // stays on for every existing daemon and only an explicit false turns it off.
+  assert.equal(parseConfig({}).consolidationEnabled, true);
+  assert.equal(parseConfig({ consolidationEnabled: false }).consolidationEnabled, false);
+  assert.equal(parseConfig({ consolidationEnabled: true }).consolidationEnabled, true);
+  // A replica configured from JSON or env must not stay a primary because the
+  // value arrived as a string.
+  for (const value of ["false", "0", "no", "off"]) {
+    assert.equal(parseConfig({ consolidationEnabled: value }).consolidationEnabled, false, String(value));
+  }
+  assert.throws(
+    () => parseConfig({ consolidationEnabled: "maybe" }),
+    /consolidationEnabled must be a boolean-like value/
   );
 });
 test("parseConfig parses contradictionLocalization defaults, string booleans, and integer caps", () => {
@@ -2540,6 +2884,8 @@ test("parseConfig rejects array contradictionLocalization values", () => {
 });
 
 test("parseConfig coerces string-typed sharedContextAllowBindingAuthority from the CLI", () => {
+  // `--config sharedContextAllowBindingAuthority=true` arrives as a string, so a
+  // strict `=== true` silently left the feature off for anyone who enabled it.
   for (const enabled of ["true", "1", "yes", "on", true]) {
     assert.equal(
       parseConfig({ sharedContextAllowBindingAuthority: enabled }).sharedContextAllowBindingAuthority,
@@ -2556,6 +2902,12 @@ test("parseConfig coerces string-typed sharedContextAllowBindingAuthority from t
   }
 });
 test("parseConfig coerces string-typed sharedContextEnabled from the CLI", () => {
+  // `--config sharedContextEnabled=true` arrives as a string, so a strict
+  // `=== true` silently left the feature off for anyone who enabled it.
+  // Parity with sharedContextAllowBindingAuthority (issue #2918).
+  // The default recall-pipeline shared-context gate must use the same
+  // coerced boolean — string true with no custom pipeline enables the
+  // section; false/malformed stay off.
   for (const enabled of ["true", "1", "yes", "on", true]) {
     const parsed = parseConfig({ sharedContextEnabled: enabled });
     assert.equal(
@@ -2860,4 +3212,87 @@ test("parseConfig: extractionQueueConcurrency defaults to bounded-parallel 2 and
       `expected rejection for ${JSON.stringify(invalid)}`,
     );
   }
+});
+
+test("parseConfig: extractionQueueMaxDepth defaults to 256 and validates as a positive integer (#10689)", () => {
+  assert.equal(parseConfig({}).extractionQueueMaxDepth, 256);
+  assert.equal(parseConfig({ extractionQueueMaxDepth: 1 }).extractionQueueMaxDepth, 1);
+  assert.equal(parseConfig({ extractionQueueMaxDepth: 4096 }).extractionQueueMaxDepth, 4096);
+  for (const invalid of [0, -1, 1.5, "many"]) {
+    assert.throws(
+      () => parseConfig({ extractionQueueMaxDepth: invalid }),
+      /extractionQueueMaxDepth must be a positive integer/,
+      `expected rejection for ${JSON.stringify(invalid)}`,
+    );
+  }
+});
+
+test("parseConfig harmonicGraphCacheTtlMs defaults and validates (COS-825)", () => {
+  assert.equal(parseConfig({}).harmonicGraphCacheTtlMs, 300_000);
+  assert.equal(parseConfig({ harmonicGraphCacheTtlMs: 5_000 }).harmonicGraphCacheTtlMs, 5_000);
+  assert.equal(parseConfig({ harmonicGraphCacheTtlMs: 3_600_000 }).harmonicGraphCacheTtlMs, 3_600_000);
+  assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 999 }));
+  assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 3_600_001 }));
+  assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 2.5 }));
+});
+
+test("parseConfig pins the documented advanced-retrieval defaults (docs/advanced-retrieval.md)", () => {
+  const cfg = parseConfig({});
+  assert.equal(cfg.queryExpansionEnabled, false);
+  assert.equal(cfg.queryExpansionMaxQueries, 4);
+  assert.equal(cfg.queryExpansionMinTokenLen, 3);
+  assert.equal(cfg.rerankEnabled, false);
+  assert.equal(cfg.rerankProvider, "local");
+  assert.equal(cfg.rerankMaxCandidates, 20);
+  assert.equal(cfg.rerankTimeoutMs, 8000);
+  assert.equal(cfg.rerankCacheEnabled, true);
+  assert.equal(cfg.rerankCacheTtlMs, 3_600_000);
+  assert.equal(cfg.rerankCloudUrl, undefined);
+  assert.equal(cfg.rerankCloudModel, undefined);
+  assert.equal(cfg.rerankCloudApiKeyEnv, undefined);
+  // #3854 flipped the feedback loop on by default; the doc's table says so too.
+  assert.equal(cfg.feedbackEnabled, true);
+  assert.equal(cfg.negativeExamplesEnabled, false);
+  assert.equal(cfg.negativeExamplesPenaltyPerHit, 0.05);
+  assert.equal(cfg.negativeExamplesPenaltyCap, 0.25);
+  const optedOut = parseConfig({ feedbackEnabled: false });
+  assert.equal(optedOut.feedbackEnabled, false);
+});
+
+test("parseConfig falls back for non-finite maintenance-phase numerics", () => {
+  // A JSON literal like 1e999 parses to Infinity. Without the finite check
+  // an Infinity cadence silently disables the phase forever, a zero-clamped
+  // one runs every tick, and a threshold clamped to 0 consolidates the
+  // whole corpus into one cluster.
+  const rem = parseConfig({
+    dreams: { phases: { rem: { cadenceMs: Infinity, similarityThreshold: -Infinity, minIntervalMs: Infinity } } },
+  });
+  assert.equal(rem.dreamsPhases.rem.cadenceMs, 168 * 3_600_000);
+  assert.equal(rem.semanticConsolidationIntervalHours, 168);
+  assert.equal(rem.dreamsPhases.rem.similarityThreshold, 0.8);
+  assert.equal(rem.semanticConsolidationThreshold, 0.8);
+  assert.equal(rem.consolidationMinIntervalMs, 10 * 60_000);
+
+  const deep = parseConfig({
+    dreams: { phases: { deepSleep: { cadenceMs: -Infinity, versioningMaxPerPage: Infinity } } },
+  });
+  assert.equal(deep.dreamsPhases.deepSleep.cadenceMs, 24 * 3_600_000);
+  assert.equal(deep.versioningMaxPerPage, 50);
+
+  const legacy = parseConfig({
+    semanticConsolidationThreshold: Number.NaN,
+    consolidationMinIntervalMs: Infinity,
+    lifecycleArchiveDecayThreshold: -Infinity,
+    versioningMaxPerPage: Infinity,
+  });
+  assert.equal(legacy.semanticConsolidationThreshold, 0.8);
+  assert.equal(legacy.consolidationMinIntervalMs, 10 * 60_000);
+  assert.equal(legacy.lifecycleArchiveDecayThreshold, 0.85);
+  assert.equal(legacy.versioningMaxPerPage, 50);
+
+  const dreaming = parseConfig({ dreaming: { minIntervalMinutes: Infinity } });
+  assert.equal(dreaming.dreaming.minIntervalMinutes, 120);
+
+  const heartbeat = parseConfig({ heartbeat: { maxPreviousRuns: -Infinity } });
+  assert.equal(heartbeat.heartbeat.maxPreviousRuns, 5);
 });

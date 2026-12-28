@@ -1,0 +1,18 @@
+{
+  "pytest": [
+    {
+      "name": "packages/plugin-hermes",
+      "cwd": "packages/plugin-hermes",
+      "include": [
+        "tests/**/test_*.py",
+        "tests/**/*_test.py"
+      ],
+      "exclude": [
+        "**/__pypackages__/**"
+      ]
+    }
+  ],
+  "shared": {
+    "ref": "refs/squeal"
+  }
+}

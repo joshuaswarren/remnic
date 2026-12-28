@@ -1,3 +1,4 @@
+import { isValidNamespaceValue } from "./access-token-capabilities.js";
 import { EngramAccessInputError } from "./access-service.js";
 import { isNamespaceKind, type NamespaceKind } from "./namespaces/catalog.js";
 
@@ -34,4 +35,18 @@ export function optionalNamespaceKindQueryParam(value: string | null): Namespace
     );
   }
   return value;
+}
+
+/** Match MCP dispatch: an explicit argument, even a malformed one, prevents injection. */
+export function genericMcpNamespace(
+  header: string | string[],
+  hasArgument: boolean,
+  explicit: string | undefined,
+): string {
+  const target = hasArgument ? explicit : header;
+  // Node joins repeated custom headers with commas. Reject ambiguous defaults.
+  if (!isValidNamespaceValue(target) || (!hasArgument && target.includes(","))) {
+    throw new EngramAccessInputError("invalid MCP namespace");
+  }
+  return target;
 }

@@ -179,6 +179,67 @@ test("user-prompt-recall: short prompts are skipped", async () => {
   }
 });
 
+test("user-prompt-recall: context with count=0 is still injected", async () => {
+  // Fleet bug: `count === 0` used to short-circuit before the ctx check and
+  // dropped real context bytes whenever the recall returned count=0.
+  const home = mkHome();
+  const { server, port } = await startServer((req, res) => {
+    if (req.url === "/engram/v1/health") return res.writeHead(200).end("ok");
+    if (req.url === "/engram/v1/observe") {
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+    }
+    if (req.url === "/engram/v1/recall") {
+      return res
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ context: "verified rules and profile context", count: 0, mode: "auto" }));
+    }
+    res.writeHead(404).end();
+  });
+  try {
+    const { json } = await runHook(
+      "user-prompt-recall",
+      { session_id: "s1", prompt: "what did we decide about the deploy pipeline" },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    assert.match(
+      json.hookSpecificOutput.additionalContext,
+      /<remnic-memory count="1">\nverified rules and profile context\n<\/remnic-memory>/,
+    );
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("user-prompt-recall: whitespace-only context injects nothing", async () => {
+  const home = mkHome();
+  const { server, port } = await startServer((req, res) => {
+    if (req.url === "/engram/v1/health") return res.writeHead(200).end("ok");
+    if (req.url === "/engram/v1/observe") {
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: true }));
+    }
+    if (req.url === "/engram/v1/recall") {
+      return res
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ context: "   \n  ", count: 4, mode: "auto" }));
+    }
+    res.writeHead(404).end();
+  });
+  try {
+    const { json } = await runHook(
+      "user-prompt-recall",
+      { session_id: "s1", prompt: "what did we decide about the deploy pipeline" },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    assert.ok(!json.hookSpecificOutput, "blank context must not inject a wrapper");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 // ── post-tool-observe with ATIF transcript ─────────────────────────────────
 
 test("post-tool-observe: observes ATIF transcript delta resolved from session_id", async () => {

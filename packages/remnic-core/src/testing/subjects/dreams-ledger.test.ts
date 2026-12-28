@@ -9,6 +9,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runDreamsPhase, type DreamsPhase, type DreamsRunResultInternal } from "../../maintenance/dreams-ledger.js";
+import { runWeeklyDreamMissingLinkSynthesis } from "../../maintenance/dream-weekly-synthesis.js";
 import {
   type LifecycleSubject,
   runLifecycleMatrix,
@@ -19,6 +20,7 @@ interface DreamsLedgerState {
   phase: DreamsPhase;
   before: string | null;
   result: DreamsRunResultInternal | null;
+  weekly: { weekId: string; missingLinks: unknown[]; reportPath: string | null } | null;
 }
 
 const PHASES: readonly DreamsPhase[] = ["lightSleep", "rem", "deepSleep"];
@@ -27,7 +29,7 @@ const subject: LifecycleSubject<DreamsLedgerState> = {
   async setup(row): Promise<DreamsLedgerState> {
     const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-dreams-subject-"));
     const phase = PHASES[row.dimensions.flush === "compaction" ? 2 : 0] ?? "lightSleep";
-    return { memoryDir, phase, before: null, result: null };
+    return { memoryDir, phase, before: null, result: null, weekly: null };
   },
 
   async exercise(state): Promise<void> {
@@ -41,6 +43,11 @@ const subject: LifecycleSubject<DreamsLedgerState> = {
       memoryDir: state.memoryDir,
       phase: state.phase,
       dryRun: true,
+    });
+    // The coverage manifest also maps dream-weekly-synthesis.ts here: exercise
+    // the real weekly pass on this memoryDir (no graph files -> empty result).
+    state.weekly = await runWeeklyDreamMissingLinkSynthesis(state.memoryDir, {
+      weekId: "2026-W03",
     });
   },
 
@@ -57,6 +64,9 @@ const subject: LifecycleSubject<DreamsLedgerState> = {
       after = null;
     }
     assert.equal(after, state.before, "dry-run must not append a ledger entry");
+    assert.ok(state.weekly);
+    assert.equal(state.weekly.weekId, "2026-W03");
+    assert.deepEqual(state.weekly.missingLinks, []);
   },
 
   async teardown(state): Promise<void> {

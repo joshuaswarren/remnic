@@ -158,6 +158,11 @@ export class BufferIngressCounters {
     }
   }
 
+  /** Disk-only admissions have no resident entry or duplicate memo. */
+  noteSpilledTurn(turn: BufferTurn): void {
+    if (this.enabled) this.record("accepted", turn.content.length);
+  }
+
   /** Count a single capacity-refused turn; returns null for `return` sites. */
   refuseOne(turn: BufferTurn): null {
     if (!this.enabled) return null;

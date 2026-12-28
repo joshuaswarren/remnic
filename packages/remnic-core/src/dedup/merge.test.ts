@@ -1791,6 +1791,22 @@ test("applySemanticMergeAtPersist: a tool-scoped target keeps its stricter scope
 
 
 
+test("applySemanticMergeAtPersist: an unchecked fact never merges into a knowledge record", async () => {
+  for (const kind of ["know_fact", "know_fail"]) {
+    const h = await harness();
+    h.target.frontmatter.tags = [kind, "deploys"];
+    const outcome = await applySemanticMergeAtPersist(h.deps, {
+      storage: h.storage,
+      content: INCOMING,
+      category: "fact",
+      sources: [INCOMING_SOURCE],
+      judgeCall: (options) => acceptingJudge(options),
+    });
+    assert.deepEqual(outcome, { action: "created", reason: "metadata_unpreservable" }, kind);
+    assert.deepEqual(h.calls.contentUpdates, []);
+  }
+});
+
 test("applySemanticMergeAtPersist: a user-subject fact never merges into an agent-labeled target", async () => {
   const h = await harness({ targetSubject: "agent" });
   const outcome = await applySemanticMergeAtPersist(h.deps, {
@@ -2125,7 +2141,10 @@ test("applySemanticMergeAtPersist: shadow-mode create telemetry carries no fact 
     error: () => {},
     debug: () => {},
   };
-  initLogger(backend, true);
+  // Fixed clock: the token check below scans the timestamped log line, and a
+  // wall-clock ISO prefix can equal a fixture token (INCOMING embeds "09:00",
+  // which flakes during the 09:00 UTC minute — CI run 48023716047).
+  initLogger(backend, true, { clock: () => "2026-01-01T00:00:00.000Z" });
   try {
     const h = await harness({ config: { shadowMode: true } });
     const outcome = await applySemanticMergeAtPersist(h.deps, {

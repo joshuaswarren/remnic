@@ -443,9 +443,9 @@ Reliability / load:
   - Keep ingestion/integration script crons out of the allowlist unless they genuinely need memory context.
 - OpenClaw spawned-subagent sessions (keyed `agent:<agentId>:subagent:<runId>`; the hook exposes no per-spawn isolation discriminator, so every such session is skipped) never receive recall injection: memory is neither recalled into them nor configurable per-session (issue #3142).
 - QMD version:
-  - **QMD 2.8.3 is the current supported version string.** The binary is the pinned commit in [QMD 2.8.3](qmd-2.8.3.md), not `npm install -g @tobilu/qmd@2.8.3`. Remnic detects the installed version with `qmd --version` and gates 2.5 features such as `qmd doctor`, version-matched skills, scoped embed behavior, named index selection, model/GPU env controls, absolute snippet line numbers, and QMD 2.5.3's preferred `--format json` output selector for `qmd query`/`qmd search`. Leave `qmdAutoUpgradeEnabled` off.
+  - **QMD 2.9.0 is the current supported version string.** The binary is the v2.9.0 tag plus patches in [QMD 2.9.0](qmd-2.9.0.md), not `npm install -g @tobilu/qmd@2.9.0`. Remnic detects the installed version with `qmd --version`, verifies the patch markers in `dist/`, and gates 2.5 features such as `qmd doctor`, version-matched skills, scoped embed behavior, named index selection, model/GPU env controls, absolute snippet line numbers, and QMD 2.5.3's preferred `--format json` output selector for `qmd query`/`qmd search`. Leave `qmdAutoUpgradeEnabled` off.
   - **QMD 2.0+ is the minimum practical baseline.** All 1.x patches (PRs #166, #112, #117) are resolved natively in 2.0. QMD 1.x still works but requires manual patches.
-  - Set `qmdAutoUpgradeEnabled: true` to let Remnic upgrade PATH/fallback installs to `qmdSupportedVersion`; explicit `qmdPath` installs must be upgraded manually.
+  - Set `qmdAutoUpgradeEnabled: true` to let Remnic upgrade PATH/fallback installs to `qmdSupportedVersion` via the autopatcher (pinned tag + patches, never stock npm; a patch set ships for 2.9.0 only — other patch-floor targets report needs-manual). Explicit `qmdPath` installs are not auto-upgraded; install the pinned build for that path by hand — `openclaw engram qmd patch` probes the PATH `qmd`, not a custom `qmdPath`.
   - The QMD daemon keeps models warm — queries drop from ~13s to ~30ms after the first call.
   - See [Getting Started](getting-started.md#upgrading-qmd) for upgrade steps.
 - Local LLM failure damping:
@@ -459,6 +459,7 @@ Reliability / load:
   - `extractionRetryMaxBackoffMs: 21600000` — 6h cap on any backoff interval.
   - `extractionRetryJitterRatio: 0.2` — ±20% jitter so retries don't synchronize.
   - `extractionParseEmptyMaxAttempts: 3` — after 3 unparseable responses a fingerprint is long-parked (never marked processed).
+  - `extractionProviderPermanentMaxAttempts: 3` — after 3 terminal input-refusals (400/413/422) a fingerprint is dead-lettered: recovery copy saved, marked processed, never retried again.
   - `extractionBreakerFailureThreshold: 5` — consecutive provider failures before the process-level breaker opens and short-circuits extraction for all sessions. A 401/403/"no models configured" opens it immediately.
   - `extractionBreakerCooldownMs: 300000` / `extractionBreakerAuthCooldownMs: 1800000` — breaker open cooldown for transient (5m) vs auth/config (30m) failures. After cooldown a half-open probe closes the breaker on one success and clears retry state. Watch `openclaw remnic doctor` (the `extraction-resilience` check) for a breaker stuck `open` or `auth_config` errors.
 - Trigger-drain stall protection (oversized buffer windows):

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { abortError as sharedAbortError, throwIfAborted as sharedThrowIfAborted } from "../abort-error.js";
+import { abortError as sharedAbortError, raceAbort as sharedRaceAbort, throwIfAborted as sharedThrowIfAborted } from "../abort-error.js";
 import type { CapabilitySet } from "../capabilities.js";
 import { buildCompressionGuidelinesMarkdown as buildCompressionGuidelinesMarkdownV2 } from "../compression-optimizer.js";
 import { FallbackLlmClient } from "../fallback-llm.js";
@@ -10,10 +10,10 @@ import { resolveLifecycleState } from "../lifecycle.js";
 import { log } from "../logger.js";
 import type { GraphRecallRankedResult, GraphRecallShadowComparison } from "./graph-recall-coordinator.js";
 import { parseQmdExplain } from "../qmd.js";
-import type { GraphRecallExpandedEntry } from "../recall-state.js";
+import type { GraphRecallExpandedEntry, LastRecallSnapshot } from "../recall-state.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { RecallXrayServedBy } from "../recall-xray.js";
-import type { RecallContextComposition } from "../recall-context-composition.js";
+import type { RecallCompositionObserver } from "../recall-rendered-memories.js";
 import { type BufferTurn, type MemoryActionEvent, type MemoryFile, type MemoryFrontmatter, type MemoryIntent, type PluginConfig, type QmdSearchResult, type RecallPlanMode, confidenceTier } from "../types.js";
 import { categoryDirName } from "../utils/category-dir.js";
 import { parseFlexibleIsoTimestamp } from "../utils/iso-timestamp.js";
@@ -158,9 +158,12 @@ export function mapRecallSourceToXrayServedBy(
 }
 
 export interface RecallInvocationOptions {
+  /** HTTP opts in explicitly. A client deadline alone must not change recall semantics. */
+  interactiveRecall?: boolean;
   namespace?: string;
   topK?: number;
   mode?: RecallPlanMode;
+  ensureMinimumRetrieval?: boolean;
   onRecallPlanResolved?: (mode: RecallPlanMode, readNamespaces: readonly string[]) => void | Promise<void>;
   abortSignal?: AbortSignal;
   sourceConnector?: string;
@@ -211,6 +214,15 @@ export interface RecallInvocationOptions {
    */
   asOf?: string;
   /**
+   * Ingestion-rewind anchor.  When set, the orchestrator drops every
+   * memory whose `created` is after this timestamp — the corpus view a
+   * checkpoint-replay eval needs, independent of the `asOf` validity
+   * pin: a fact written after the anchor never surfaces even when its
+   * `valid_at` predates it.  ISO 8601 string; same boundary-validation
+   * contract as `asOf`.
+   */
+  asOfTs?: string;
+  /**
    * Issue #681 — when `true`, bypasses `graphTraversalConfidenceFloor`
    * and includes edges below the floor in graph traversal.  Useful for
    * diagnostic recall queries that need to surface results that would
@@ -230,24 +242,21 @@ export interface RecallInvocationOptions {
    * against the caller's real context.
    */
   currentContextScopes?: readonly unknown[];
-  /**
-   * Wall-clock ms the caller waited to begin execution — per-principal
-   * semaphore queue + single-flight wait (issue #1906). Folded into
-   * recall-timings additively as `queueWaitMs`; omitted phases are simply
-   * absent, so existing timing consumers are unaffected.
-   */
+  /** Per-principal queue and single-flight latency (#1906), omitted when uncontended. */
   queueWaitMs?: number;
   /**
    * Client's own deadline for this recall (issue #3499).  Epoch-sized
    * values are absolute; smaller values read as a budget from now — the
    * force-flush convention (issue #3140).  Caps the request's outer
    * deadline at `min(configured, client)` so a client whose own budget is
-   * tighter than `recallOuterTimeoutMs` gets a degraded recall inside what
-   * remains instead of an answer it can no longer use.  Never a rejection:
+   * tighter than `recallOuterTimeoutMs` gets a degraded recall. Never a rejection:
    * an already-passed deadline behaves like a 0-remaining budget.
    */
   deadlineMs?: number;
-  onContextComposition?: (composition: RecallContextComposition) => void | PromiseLike<void>;
+  /** Caller-known trace ID (issue #3499); replaces the derived snapshot `traceId`. */
+  traceId?: string;
+  onContextComposition?: RecallCompositionObserver;
+  onSnapshot?: (snapshot: LastRecallSnapshot) => void;
 }
 
 export type QueryAwarePrefilter = {
@@ -273,28 +282,16 @@ export async function raceRecallAbort<T>(
   signal?: AbortSignal,
   message = "recall aborted",
 ): Promise<T> {
-  throwIfRecallAborted(signal, message);
-  if (!signal) return promise;
-
-  let onAbort: (() => void) | null = null;
-  const abortPromise = new Promise<T>((_resolve, reject) => {
-    onAbort = () => reject(abortRecallError(message));
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-
-  try {
-    return await Promise.race([promise, abortPromise]);
-  } finally {
-    if (onAbort) {
-      signal.removeEventListener("abort", onAbort);
-    }
-  }
+  // Shared implementation (abort-error.ts raceAbort): also attaches a handler
+  // to the already-started `promise` when `signal` is already aborted, so its
+  // later abort rejection cannot become an unhandledRejection.
+  return sharedRaceAbort(promise, signal, message);
 }
 
 /** Maximum age (ms) before a compaction-reset signal file is considered stale and removed. */
 export const COMPACTION_SIGNAL_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
 
-export const DEFAULT_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = 10_000;
+export const DEFAULT_QMD_STARTUP_COLLECTION_CHECK_TIMEOUT_MS = 30_000;
 
 export type DaySummaryGatherOptions = {
   timeZone?: string;

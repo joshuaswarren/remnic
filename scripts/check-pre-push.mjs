@@ -94,6 +94,19 @@ const CHECKS = [
     hint: "A changed line adds a ReDoS-shaped regex. Use bounded quantifiers such as \\s{0,8}, or scan with indexOf.",
   },
   {
+    name: "scoped anti-slop",
+    argv: ["node", "scripts/check-anti-slop.mjs"],
+    // CI's lint job runs this gate; without it here a type assertion on an
+    // added line passed check:pre-push and failed CI (#3616). The merge-base,
+    // not the base ref tip, so commits that landed on main after the branch
+    // point do not count as changed lines.
+    env: {
+      REMNIC_ANTI_SLOP_BASE_REF:
+        process.env.REMNIC_ANTI_SLOP_BASE_REF || resolvedBase?.mergeBase || "origin/main",
+    },
+    hint: "An added line trips an anti-slop rule (for example a type assertion without a SAFETY: comment). Fix the line, or justify it the way the rule message asks.",
+  },
+  {
     name: "envelope belt",
     argv: ["node", "scripts/check-envelope-belt.mjs"],
     hint: "A memory write bypasses composeMemoryEnvelope / storage.writeSealedMemory.",
@@ -129,6 +142,11 @@ const CHECKS = [
     hint: "openclaw.plugin.json minified is over the 250,000 fail-at. Shrink before the next config addition lands.",
   },
   {
+    name: "install tag agreement",
+    argv: ["node", "scripts/process-gates/install-tag-agreement.mjs"],
+    hint: "A documented `npm install @remnic/<pkg>` has no explicit tag and resolves npm `latest`, which can trail the published line. Name a tag (e.g. @alpha) or version (issue #3439).",
+  },
+  {
     name: "branch shape",
     argv: ["node", "scripts/process-gates/branch-shape.mjs"],
     hint: "Branch name does not match an expected pattern (b<n>/<issue>, b<n>/process-..., fix/<issue>-...).",
@@ -157,8 +175,11 @@ function runCheck(check) {
   return ok;
 }
 
+// Test seam: REMNIC_PRE_PUSH_ONLY=<check name> runs that one check.
+const only = process.env.REMNIC_PRE_PUSH_ONLY;
 const failures = [];
 for (const check of CHECKS) {
+  if (only && check.name !== only) continue;
   if (check.optional && !existsSync(join(repoRoot, check.argv[1]))) {
     console.log(`[pre-push] SKIP ${check.name} (script absent)`);
     continue;

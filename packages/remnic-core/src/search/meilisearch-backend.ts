@@ -62,6 +62,10 @@ export class MeilisearchBackend implements SearchBackend {
     return this.available;
   }
 
+  markUnavailable(): void {
+    this.available = false;
+  }
+
   debugStatus(): string {
     return `backend=meilisearch available=${this.available} host=${this.host}`;
   }

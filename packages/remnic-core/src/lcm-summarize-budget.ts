@@ -3,6 +3,9 @@ import { estimateTokenCount } from "./token-estimate.js";
 /** User payload char cap in orchestrator LCM summarize closure (issue #3407). */
 export const LCM_SUMMARIZE_PROMPT_MAX_CHARS = 12_000;
 
+/** Completion budget multiplier paired with {@link scaleLcmSummarizeBudget} and context-summary acceptance (issue #14751). */
+export const LCM_SUMMARIZE_OUTPUT_TOKEN_MULTIPLIER = 2;
+
 const MIN_LCM_SUMMARIZE_TARGET_TOKENS = 64;
 
 export interface LcmSummarizeBudget {
@@ -29,6 +32,6 @@ export function scaleLcmSummarizeBudget(
   return {
     promptText,
     effectiveTargetTokens,
-    maxCompletionTokens: effectiveTargetTokens * 2,
+    maxCompletionTokens: effectiveTargetTokens * LCM_SUMMARIZE_OUTPUT_TOKEN_MULTIPLIER,
   };
 }

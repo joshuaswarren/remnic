@@ -19,6 +19,7 @@ import {
   SecureStoreLockedError,
   type ScryptParams,
 } from "@remnic/core/secure-store/index";
+import type { LastRecallSnapshot } from "@remnic/core/recall-state";
 import { StorageManager } from "@remnic/core/storage";
 import { recordTrustZoneRecord } from "@remnic/core/trust-zones";
 import { exportCapsule } from "@remnic/core/transfer/capsule-export";
@@ -39,10 +40,11 @@ function staticPassphraseReader(...sequence: string[]) {
 }
 
 function recallOptionsWithoutComposition(options: unknown): Record<string, unknown> {
-  const { onContextComposition, onRecallPlanResolved, ...rest } =
+  const { onContextComposition, onRecallPlanResolved, onSnapshot, ...rest } =
     options as Record<string, unknown>;
   assert.equal(typeof onContextComposition, "function");
   assert.equal(typeof onRecallPlanResolved, "function");
+  assert.ok(onSnapshot instanceof Function, "expected the recall double to receive onSnapshot");
   return rest;
 }
 
@@ -1230,8 +1232,9 @@ test("access service recall forwards overrides and returns explainable metadata"
       },
       latencyMs: 42,
       resultPaths: [memoryPath],
-    };
+    } satisfies LastRecallSnapshot;
 
+    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
         memoryDir,
@@ -1250,8 +1253,9 @@ test("access service recall forwards overrides and returns explainable metadata"
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async (_query: string, _sessionKey?: string, options?: unknown) => {
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
         capturedOptions = options;
+        options?.onSnapshot?.(snapshot);
         return "ctx";
       },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
@@ -1332,7 +1336,7 @@ test("access service recall carries per-section timings from the snapshot", asyn
       sourcesUsed: ["hot_qmd"],
       latencyMs: 4956,
       timings,
-    };
+    } satisfies LastRecallSnapshot;
     // SAFETY: partial service double; recall() touches only the deps stubbed below.
     const service = new EngramAccessService({
       config: {
@@ -1352,7 +1356,10 @@ test("access service recall carries per-section timings from the snapshot", asyn
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
       getStorage: async () => storage,
       recallIntrospection: {
@@ -1382,6 +1389,25 @@ test("access service recall reports the effective snapshot namespace in response
     let intentNamespace = "";
     let graphNamespace = "";
     // SAFETY: partial service double; recall() touches only the deps stubbed below.
+        const snapshot = {
+      sessionKey: "user:alpha:job",
+      namespace: "team-alpha",
+      memoryIds: [],
+      resultPaths: [],
+      plannerMode: "minimal",
+      fallbackUsed: false,
+      sourcesUsed: ["memories"],
+      // See the snapshot gate note above — recorded inside this request.
+      recordedAt: new Date(Date.now() + 60_000).toISOString(),
+      queryHash: createHash("sha256")
+        .update("What is in my namespace?")
+        .digest("hex"),
+      traceId: "trace-effective-ns",
+      budgetsApplied: undefined,
+      latencyMs: 12,
+      queryLen: 24,
+    } satisfies LastRecallSnapshot;
+    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
         memoryDir,
@@ -1400,25 +1426,12 @@ test("access service recall reports the effective snapshot namespace in response
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: {
-        get: () => ({
-          sessionKey: "user:alpha:job",
-          namespace: "team-alpha",
-          memoryIds: [],
-          resultPaths: [],
-          plannerMode: "minimal",
-          fallbackUsed: false,
-          sourcesUsed: ["memories"],
-          // See the snapshot gate note above — recorded inside this request.
-          recordedAt: new Date(Date.now() + 60_000).toISOString(),
-          queryHash: createHash("sha256")
-            .update("What is in my namespace?")
-            .digest("hex"),
-          traceId: "trace-effective-ns",
-          budgetsApplied: undefined,
-          latencyMs: 12,
-        }),
+        get: () => snapshot,
         getMostRecent: () => null,
       },
       getStorage: async () => storage,
@@ -1432,6 +1445,7 @@ test("access service recall reports the effective snapshot namespace in response
         return null;
       },
       },
+
     } as any);
 
     const response = await service.recall({
@@ -1485,8 +1499,9 @@ test("access service serializes result paths from the snapshot namespace", async
       },
       latencyMs: 12,
       resultPaths: [namespacedPath],
-    };
+    } satisfies LastRecallSnapshot;
 
+    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
         memoryDir,
@@ -1505,13 +1520,17 @@ test("access service serializes result paths from the snapshot namespace", async
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
       getStorage: async (namespace?: string) => (namespace === "project-x" ? namespaceStorage : globalStorage),
       recallIntrospection: {
       getLastIntentSnapshot: async () => null,
       getLastGraphRecallSnapshot: async () => null,
       },
+
     } as any);
 
     const response = await service.recall({
@@ -1530,7 +1549,7 @@ test("access service serializes result paths from the snapshot namespace", async
   }
 });
 
-test("access service recall count stays aligned with snapshot memory ids when some memories cannot be serialized", async () => {
+test("access service recall count describes serialized results when some memories cannot be serialized", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-access-service-recall-count-"));
   try {
     const memoryPath = path.join(memoryDir, "facts/2026-03-08/fact-present.md");
@@ -1556,8 +1575,9 @@ test("access service recall count stays aligned with snapshot memory ids when so
       budgetsApplied: undefined,
       latencyMs: 9,
       resultPaths: [memoryPath, path.join(memoryDir, "facts/2026-03-08/fact-missing.md")],
-    };
+    } satisfies LastRecallSnapshot;
 
+    // SAFETY: partial service double; the exercised recall path touches only the stubbed deps below.
     const service = new EngramAccessService({
       config: {
         memoryDir,
@@ -1567,13 +1587,17 @@ test("access service recall count stays aligned with snapshot memory ids when so
         qmdEnabled: true,
         nativeKnowledge: undefined,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
       getStorage: async () => storage,
       recallIntrospection: {
       getLastIntentSnapshot: async () => null,
       getLastGraphRecallSnapshot: async () => null,
       },
+
     } as any);
 
     const response = await service.recall({
@@ -1581,8 +1605,8 @@ test("access service recall count stays aligned with snapshot memory ids when so
       sessionKey: "sess-count",
     });
 
-    assert.equal(response.count, 2);
-    assert.deepEqual(response.memoryIds, ["fact-present", "fact-missing"]);
+    assert.equal(response.count, 1);
+    assert.deepEqual(response.memoryIds, ["fact-present"]);
     assert.equal(response.results.length, 1);
     assert.equal(response.results[0]?.id, "fact-present");
   } finally {
@@ -5313,6 +5337,8 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
       sourcesUsed: ["memories"],
       budgetsApplied: {
         appliedTopK: 1,
+        recallBudgetChars: 8000,
+        maxMemoryTokens: 2000,
         includedMemoryPaths: [includedAbs],
         includedMemoryNamespaces: [undefined],
       },
@@ -5326,8 +5352,9 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
         latencyMs: 3,
         sourceAnchors: [{ path: includedAbs, lineRange: [1, 2] }],
       },
-    };
-    const service = new EngramAccessService({
+    } satisfies LastRecallSnapshot;
+    // SAFETY: partial orchestrator double; the exercised recall path touches only the stubbed members below.
+    const orchestratorDouble = {
       config: {
         memoryDir,
         namespacesEnabled: true,
@@ -5340,14 +5367,19 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
         searchBackend: "qmd",
         qmdEnabled: true,
       },
-      recall: async () => "ctx",
+      recall: async (_query: string, _sessionKey?: string, options?: { onSnapshot?: (value: LastRecallSnapshot) => void }) => {
+        options?.onSnapshot?.(snapshot);
+        return "ctx";
+      },
       lastRecall: { get: () => snapshot, getMostRecent: () => snapshot },
       getStorage: async () => storage,
       recallIntrospection: {
         getLastIntentSnapshot: async () => null,
         getLastGraphRecallSnapshot: async () => null,
       },
-    } as unknown as ConstructorParameters<typeof EngramAccessService>[0]);
+
+    } as never;
+    const service = new EngramAccessService(orchestratorDouble);
 
     const response = await service.recall({
       query: "hello",
@@ -5373,6 +5405,61 @@ test("recall debug snapshot relativizes absolute internal paths (#2077)", async 
     assert.deepEqual(snapshot.resultPaths, [includedAbs]);
     assert.deepEqual(snapshot.budgetsApplied.includedMemoryPaths, [includedAbs]);
     assert.deepEqual(snapshot.tierExplain.sourceAnchors, [{ path: includedAbs, lineRange: [1, 2] }]);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("reviewDisposition clears the untrusted-source sweep marker (#3870)", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-access-service-sweep-tag-"));
+  try {
+    await writeText(
+      memoryDir,
+      "facts/2026-12-20/swept-1.md",
+      [
+        "---",
+        "id: swept-1",
+        "category: fact",
+        "created: 2026-12-20T00:00:00.000Z",
+        "updated: 2026-12-20T00:00:00.000Z",
+        "source: test",
+        "confidence: 0.9",
+        "confidenceTier: explicit",
+        "status: quarantined",
+        'tags: ["ops", "quarantine:untrusted-source"]',
+        "origin: import:documents",
+        "---",
+        "",
+        "Swept memory under an operator disposition.",
+        "",
+      ].join("\n"),
+    );
+
+    const storage = new StorageManager(memoryDir);
+    // SAFETY: partial service double; reviewDisposition touches only the stubbed deps below.
+    const service = new EngramAccessService({
+      config: {
+        memoryDir,
+        namespacesEnabled: false,
+        defaultNamespace: "global",
+        searchBackend: "qmd",
+        qmdEnabled: true,
+        nativeKnowledge: undefined,
+      },
+      recall: async () => "ctx",
+      lastRecall: { get: () => null, getMostRecent: () => null },
+      getStorage: async () => storage,
+    } as any);
+
+    const disposition = await service.reviewDisposition({
+      memoryId: "swept-1",
+      status: "active",
+      reasonCode: "operator_confirmed",
+    });
+    assert.equal(disposition.ok, true);
+    const updated = await storage.getMemoryById("swept-1");
+    assert.equal(updated?.frontmatter.status, "active");
+    assert.deepEqual(updated?.frontmatter.tags, ["ops"]);
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }

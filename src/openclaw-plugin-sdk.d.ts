@@ -24,12 +24,12 @@ declare module "openclaw/plugin-sdk" {
 
   export interface PluginHookBeforePromptBuildEvent {
     prompt?: string;
-    messages?: Array<Record<string, unknown>>;
+    messages?: unknown[];
   }
 
 
   export interface PluginHookAgentEndEvent {
-    messages?: Array<Record<string, unknown>>;
+    messages?: unknown[];
     success?: boolean;
     error?: unknown;
     durationMs?: number;

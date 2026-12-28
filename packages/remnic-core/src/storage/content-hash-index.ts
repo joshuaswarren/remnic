@@ -19,6 +19,7 @@ import { withHeldFileLock } from "../utils/serialize-mutations.js";
  * without breaking a legitimately in-progress publish.
  */
 const CONTENT_HASH_INDEX_LOCK_STALE_MS = 30_000;
+/** Version marker for the normalized Unicode hash index format. */
 const CONTENT_HASH_INDEX_FORMAT_HEADER = "# remnic-content-hash-index:v2";
 
 function parseHashIndex(raw: string): { versioned: boolean; hashes: Set<string> } {
@@ -36,6 +37,19 @@ function serializeHashIndex(hashes: Set<string>): string {
   return `${CONTENT_HASH_INDEX_FORMAT_HEADER}\n${[...hashes].join("\n")}\n`;
 }
 
+/**
+ * Durable-retry policy for a deferred content-hash reconcile save whose
+ * cross-process lock acquire timed out (issue #1909 / PR #2016). When the lock
+ * is contended past `withHeldFileLock`'s bounded wait, the added hashes are held
+ * only in this process's memory; relying on "some later batch save" is not
+ * durable (the run may be the last before idle/shutdown), and a long-lived peer
+ * that already built its authoritative in-memory index will not see the write.
+ * So we schedule a bounded, exponentially-backed-off background retry that keeps
+ * re-attempting the locked publish until it lands. Bounded because the durable
+ * fact `.md` is already on disk and a process restart rebuilds the index from
+ * the corpus regardless — exhausting retries degrades to that rebuild safety
+ * net, never to data loss or a fatal append failure.
+ */
 const CONTENT_HASH_INDEX_RETRY_MAX_ATTEMPTS = 5;
 /** Base backoff (ms) before the first deferred reconcile-save retry; doubles each attempt. */
 const CONTENT_HASH_INDEX_RETRY_BASE_MS = 500;
@@ -108,6 +122,24 @@ export interface ContentHashPathEntry {
 }
 
 /**
+ * The changes other callers made to a {@link ContentHashIndex} while a scan of
+ * the corpus was paused. For each hash only its latest change is kept: a hash
+ * is in at most one of `added` and `removed`, and in at most one of
+ * `factAdded` and `factRemoved`. Changes the scan itself makes through
+ * `addFromCorpusScan` are not recorded.
+ */
+export class ContentHashDeltaWatch {
+  /** Shared-index hashes whose latest change is an add. */
+  readonly added = new Set<string>();
+  /** Shared-index hashes whose latest change is a removal. */
+  readonly removed = new Set<string>();
+  /** Fact-only hashes whose latest change is an add. */
+  readonly factAdded = new Set<string>();
+  /** Fact-only hashes whose latest change is a removal. */
+  readonly factRemoved = new Set<string>();
+}
+
+/**
  * Content-hash dedup index for facts.
  * Normalizes content (lowercase, strip punctuation, collapse whitespace),
  * computes SHA-256, and stores hashes in a line-delimited file.
@@ -129,6 +161,12 @@ export class ContentHashIndex {
    * must not evict an active fact's fact-only membership).
    */
   private factHashes: Set<string> = new Set();
+  /** Scans that are running now and want to know what changes under them. */
+  private readonly deltaWatches = new Set<ContentHashDeltaWatch>();
+  /** How often `clear()` ran, which is once per rebuild from the corpus. */
+  private rebuilds = 0;
+  /** How many hashes callers added or removed. What a rebuild reads from the corpus does not count. */
+  private changes = 0;
   private dirty = false;
   /** True when load() found the pre-Unicode, markerless on-disk format. */
   private formatMigrationRequired = false;
@@ -199,6 +237,8 @@ export class ContentHashIndex {
       const parsed = parseHashIndex(raw);
       this.formatMigrationRequired = !parsed.versioned;
       if (!parsed.versioned) {
+        // Hashes from the pre-NFC format are unsafe after normalization changes.
+        // Ignore them until an authoritative corpus rebuild publishes v2.
         this.hashes.clear();
         log.warn(`content-hash index: ignored legacy unversioned index at ${this.filePath}`);
       } else {
@@ -210,7 +250,24 @@ export class ContentHashIndex {
       if (!isErrnoCode(err, "ENOENT")) throw err;
       log.debug("content-hash index: no existing index — starting fresh");
     }
+    // The loaded set now reflects the on-disk file — baseline the fingerprint so
+    // a later peer write is detectable (PR #2016 review).
     await this.captureSyncedFingerprint();
+  }
+
+  /**
+   * Fill this new index with what `other`, an index of the same file, holds, as if both had read it from
+   * the same corpus. False, and nothing is copied, when `other` has changes that are not on disk yet.
+   *
+   * @internal Only called from fact-hash-index-handover.ts, which checks that `other` is current.
+   */
+  copyFrom(other: ContentHashIndex): boolean {
+    if (other.filePath !== this.filePath || other.dirty) return false;
+    this.hashes = new Set(other.hashes);
+    this.factHashes = new Set(other.factHashes);
+    this.formatMigrationRequired = other.formatMigrationRequired;
+    this.lastSyncedFingerprint = other.lastSyncedFingerprint;
+    return true;
   }
 
   /** Cheap `stat` of the durable index file; null when it does not exist yet. */
@@ -231,10 +288,13 @@ export class ContentHashIndex {
     }
   }
 
+  /** Record the current on-disk fingerprint as this instance's synced baseline. */
   private async captureSyncedFingerprint(): Promise<void> {
     try {
       this.lastSyncedFingerprint = await this.statIndexFile();
     } catch (err) {
+      // A stat failure other than ENOENT leaves no baseline; the next freshness
+      // check reports non-current and the caller confirms against the corpus.
       this.lastSyncedFingerprint = null;
       log.debug(`content-hash index: could not fingerprint ${this.filePath}: ${err}`);
     }
@@ -289,13 +349,25 @@ export class ContentHashIndex {
     }
   }
 
+  /** Check if content already exists in the index. */
   has(content: string): boolean {
     return this.hashes.has(ContentHashIndex.computeHash(content));
   }
 
+  /** Add content hash to the index. */
   add(content: string): void {
     const hash = ContentHashIndex.computeHash(content);
+    this.noteSharedChange(hash, true);
+    // A re-add supersedes a pending removal of the same hash (round 8 thread 3).
     this.removed.delete(hash);
+    // Record OUR durable delta even when the local snapshot already holds the
+    // hash (PR #2016 thread SD-nG): local membership can be STALE — a peer
+    // removed this hash on disk while this instance kept it in memory. Skipping
+    // `added`/`dirty` on that path let the reconciling save compute
+    // (on-disk \ removed) ∪ added and silently drop the reintroduced hash, so
+    // the peer never saw it again. Set semantics keep this idempotent (no
+    // duplicate entries) and the `removed.delete` above preserves remove/add
+    // ordering.
     this.hashes.add(hash);
     this.added.add(hash);
     this.dirty = true;
@@ -305,12 +377,36 @@ export class ContentHashIndex {
     return this.hashes.size;
   }
 
+  /**
+   * Changes when a rebuild from the corpus starts. A scan that pauses compares
+   * it before and after: a rebuild in between worked from a newer list of
+   * memories than the scan did.
+   */
+  get rebuildGeneration(): number {
+    return this.rebuilds;
+  }
+
+  /**
+   * Moves with every hash that a caller adds or removes, saved or not. While it stands still, the index
+   * holds what its last rebuild read from the corpus and nothing else.
+   */
+  get changeCount(): number {
+    return this.changes;
+  }
+
   /** Clear all loaded hashes so the next save rewrites the index from scratch. */
   clear(): void {
+    this.rebuilds += 1;
     if (this.hashes.size > 0) {
       this.hashes.clear();
     }
+    // The fact-only partition is rebuilt with the shared set on every
+    // authoritative corpus rebuild, so it clears here too (issue #2474).
     this.factHashes.clear();
+    // A full clear is always paired with a plain overwrite save() (rebuild);
+    // pending per-hash add/remove deltas are subsumed by writing the rebuilt set.
+    // Cancel any armed deferred-reconcile retry (PR #2016) so it cannot fire in
+    // the clear→rebuild→save window and union the pre-clear on-disk rows back.
     this.added.clear();
     this.removed.clear();
     this.cancelReconcileRetry();
@@ -321,18 +417,35 @@ export class ContentHashIndex {
   async save(): Promise<void> {
     if (!this.dirty) return;
     await mkdir(path.dirname(this.filePath), { recursive: true });
+    // Snapshot the deltas + overwrite body THIS save publishes BEFORE the write
+    // yields the event loop. `writeMaybeEncryptedFile` materializes `serialized`
+    // eagerly, then the disk await lets a concurrent same-process add()/remove()
+    // land a late delta (PR #2016 thread PRRT_kwDORJXyws6SEBri). Clearing the
+    // LIVE added/removed sets afterward — as the previous unconditional
+    // clear()+`dirty = false` did — would drop that late hash from the index AND
+    // leave no retry, so peers never see it until a corpus rebuild. Consume only
+    // what we published; late deltas stay pending. Mirrors saveMergingWithDisk.
     const publishedAdded = new Set<string>(this.added);
     const publishedRemoved = new Set<string>(this.removed);
     const serialized = serializeHashIndex(this.hashes);
     await writeMaybeEncryptedFile(this.filePath, serialized, this.secureStoreWriteKeyProvider(), {}, this.memoryDir);
     this.formatMigrationRequired = false;
+    // Consume ONLY the deltas this overwrite published; anything that arrived
+    // during the awaits above remains pending for the next save.
     for (const h of publishedAdded) this.added.delete(h);
     for (const h of publishedRemoved) this.removed.delete(h);
+    // Honest dirty state: true iff late deltas remain unpersisted.
     this.dirty = this.added.size > 0 || this.removed.size > 0;
+    // This overwrite is now the on-disk state — re-baseline the freshness
+    // fingerprint so our own write is not later mistaken for a peer's (PR #2016).
     await this.captureSyncedFingerprint();
     if (this.dirty) {
+      // Late deltas landed mid-save: arm a bounded durable retry so they reach
+      // disk even without a further batch save — never a silent in-memory-only
+      // hash. The locked reconcile republishes only OUR delta onto the overwrite.
       this.scheduleReconcileRetry();
     } else {
+      // Clean overwrite supersedes any pending deferred reconcile work.
       this.cancelReconcileRetry();
     }
     log.debug(`content-hash index: saved ${this.hashes.size} hashes`);
@@ -363,8 +476,16 @@ export class ContentHashIndex {
    */
   async saveMergingWithDisk(): Promise<void> {
     if (!this.dirty) return;
+    // The advisory lock file lives beside the index — ensure the dir exists
+    // before acquiring it (the index dir may not exist on a first write).
     await mkdir(path.dirname(this.filePath), { recursive: true });
     const publish = async (): Promise<void> => {
+      // Snapshot the deltas this publish is responsible for. The read+rewrite
+      // below yields the event loop, so a concurrent add()/remove() can land
+      // new deltas while we await disk (PR #2016 thread SD7Tj). Consuming the
+      // LIVE sets afterward would drop those late deltas AND clear `dirty`,
+      // stranding them in no save at all. We consume only what we published;
+      // anything that arrived meanwhile stays pending for the next save.
       const publishedAdded = new Set<string>(this.added);
       const publishedRemoved = new Set<string>(this.removed);
       const merged = new Set<string>(publishedAdded);
@@ -373,9 +494,11 @@ export class ContentHashIndex {
         const parsed = parseHashIndex(raw);
         if (parsed.versioned) {
           for (const hash of parsed.hashes) {
+            // Keep prior/concurrent on-disk hashes EXCEPT the ones we removed.
             if (!publishedRemoved.has(hash)) merged.add(hash);
           }
         } else {
+          // Do not carry hashes from the pre-NFC format into a v2 write.
           log.warn(`content-hash index: discarded legacy unversioned entries from ${this.filePath}`);
         }
       } catch (err) {
@@ -392,12 +515,21 @@ export class ContentHashIndex {
         this.memoryDir
       );
       this.formatMigrationRequired = false;
+      // Consume ONLY the deltas we just published; deltas that arrived during
+      // the awaits above remain pending.
       for (const h of publishedAdded) this.added.delete(h);
       for (const h of publishedRemoved) this.removed.delete(h);
+      // Fold any still-pending deltas onto the reconciled set so the in-memory
+      // view stays consistent with what the next save will publish.
       for (const h of this.added) merged.add(h);
       for (const h of this.removed) merged.delete(h);
       this.hashes = merged;
+      // Honest dirty state: true iff late deltas remain to be persisted. A
+      // subsequent batch save or the shutdown flush drains them.
       this.dirty = this.added.size > 0 || this.removed.size > 0;
+      // The reconciled set is now the on-disk state — re-baseline the freshness
+      // fingerprint (captured under the held lock) so our own publish is not
+      // later mistaken for a peer's advance (PR #2016 review).
       await this.captureSyncedFingerprint();
     };
     await withHeldFileLock(
@@ -409,6 +541,11 @@ export class ContentHashIndex {
       },
       async (acquired) => {
         if (!acquired) {
+          // Never publish unlocked (round 9 finding 2): keep dirty AND schedule a
+          // durable background retry (PR #2016). Relying on an unguaranteed later
+          // batch save silently left the addition in this process's memory only;
+          // the retry keeps re-attempting the locked publish until the addition
+          // lands on disk.
           log.warn(
             `content-hash index: lock not acquired for ${this.filePath}; deferring reconcile save (dirty retained, scheduling durable retry)`
           );
@@ -423,8 +560,13 @@ export class ContentHashIndex {
           throw err;
         }
         if (this.dirty) {
+          // A concurrent add()/remove() landed during publish's disk awaits, so
+          // deltas remain unpersisted (PR #2016 thread SD7Tj). Arm a bounded
+          // durable retry so they reach disk even if no further batch save comes
+          // — never leave a settled barrier over pending work.
           this.scheduleReconcileRetry();
         } else {
+          // Published cleanly: any pending deferred retry is now satisfied.
           this.cancelReconcileRetry();
         }
       }
@@ -458,6 +600,8 @@ export class ContentHashIndex {
    * fired retry) simply yields `acquired=false` after the bounded wait.
    */
   async rebuildUnderLock(populate: () => Promise<void>): Promise<boolean> {
+    // The advisory lock file lives beside the index — ensure the dir exists
+    // before acquiring it (the index dir may not exist on a first rebuild).
     await mkdir(path.dirname(this.filePath), { recursive: true });
     let published = false;
     await withHeldFileLock(
@@ -469,12 +613,17 @@ export class ContentHashIndex {
       },
       async (acquired) => {
         if (!acquired) {
+          // Never publish unlocked: a concurrent locked writer holds the lock,
+          // so overwriting now could clobber its addition. Leave the index as-is
+          // and let the caller retry the authoritative rebuild on next use.
           log.warn(
             `content-hash index: lock not acquired for ${this.filePath}; deferring authoritative rebuild (index left non-authoritative, retried on next use)`
           );
           return;
         }
         await populate();
+        // Publish under the held lock. save() takes no lock (no re-entrancy) and
+        // is a full overwrite that supersedes any pending add/remove deltas.
         await this.save();
         published = true;
       }
@@ -525,6 +674,7 @@ export class ContentHashIndex {
     const maxAttempts = this.lockOptions.retryMaxAttempts ?? CONTENT_HASH_INDEX_RETRY_MAX_ATTEMPTS;
     const baseMs = this.lockOptions.retryBaseMs ?? CONTENT_HASH_INDEX_RETRY_BASE_MS;
     for (let attempt = 0; this.dirty && attempt < maxAttempts; attempt += 1) {
+      // Cancel the unref'd background timer — we drive the locked publish inline.
       if (this.reconcileRetryTimer) {
         clearTimeout(this.reconcileRetryTimer);
         this.reconcileRetryTimer = null;
@@ -536,6 +686,8 @@ export class ContentHashIndex {
         await new Promise<void>((resolve) => setTimeout(resolve, wait));
       }
     }
+    // Clear any timer the final saveMergingWithDisk armed and settle the barrier
+    // so awaiters unblock — the bounded inline drain has done its best.
     if (this.reconcileRetryTimer) {
       clearTimeout(this.reconcileRetryTimer);
       this.reconcileRetryTimer = null;
@@ -577,9 +729,13 @@ export class ContentHashIndex {
       this.reconcileRetryAttempts = attempt;
       void this.saveMergingWithDisk()
         .catch((err) => {
+          // A publish-time I/O/encryption error (not a lock timeout) is best-effort:
+          // log and let the corpus-rebuild safety net cover it rather than loop.
           log.warn(`content-hash index: deferred reconcile-save retry failed for ${this.filePath}: ${err}`);
         })
         .finally(() => {
+          // If the attempt neither published (dirty cleared → cancelReconcileRetry)
+          // nor re-armed a further retry, the chain has ended — settle the barrier.
           if (this.dirty && !this.reconcileRetryTimer) this.settleReconcileRetry();
         });
     }, delay);
@@ -596,6 +752,7 @@ export class ContentHashIndex {
     this.settleReconcileRetry();
   }
 
+  /** Resolve and clear the retry barrier if one is outstanding. */
   private settleReconcileRetry(): void {
     const resolve = this.reconcileRetryResolve;
     this.reconcileRetryBarrier = null;
@@ -603,8 +760,66 @@ export class ContentHashIndex {
     resolve?.();
   }
 
+  /**
+   * Start recording what other callers change. A scan of the corpus that
+   * pauses between memories works from a list read earlier, so a change that
+   * lands in a pause is newer than that list. The scan reads the watch to let
+   * such a change win, as it did when the scan ran without a pause and the
+   * change could only land after it. Pass the watch to `unwatchDeltas` when
+   * the scan ends, also when it throws.
+   */
+  watchDeltas(): ContentHashDeltaWatch {
+    const watch = new ContentHashDeltaWatch();
+    this.deltaWatches.add(watch);
+    return watch;
+  }
+
+  /** Stop recording into `watch`. */
+  unwatchDeltas(watch: ContentHashDeltaWatch): void {
+    this.deltaWatches.delete(watch);
+  }
+
+  private noteSharedChange(hash: string, added: boolean): void {
+    this.changes += 1;
+    for (const watch of this.deltaWatches) {
+      (added ? watch.removed : watch.added).delete(hash);
+      (added ? watch.added : watch.removed).add(hash);
+    }
+  }
+
+  private noteFactChange(hash: string, added: boolean): void {
+    this.changes += 1;
+    for (const watch of this.deltaWatches) {
+      (added ? watch.factRemoved : watch.factAdded).delete(hash);
+      (added ? watch.factAdded : watch.factRemoved).add(hash);
+    }
+  }
+
+  /**
+   * Register a hash found by a corpus rebuild that pauses between memories.
+   * `fact` also registers it in the fact-only partition. A hash that another
+   * caller removed since `watch` began stays removed, in the shared index and
+   * in the fact-only partition separately.
+   *
+   * @internal Only called from `addCorpusHashesToIndex` in fact-hash-corpus-scan.ts.
+   */
+  addFromCorpusScan(hash: string, fact: boolean, watch: ContentHashDeltaWatch): void {
+    if (!watch.removed.has(hash)) {
+      this.removed.delete(hash);
+      this.hashes.add(hash);
+      this.added.add(hash);
+      this.dirty = true;
+    }
+    if (fact && !watch.factRemoved.has(hash)) this.factHashes.add(hash);
+  }
+
+  /** Remove a hash from the index (used when archiving/deleting). */
   remove(content: string): void {
     const hash = ContentHashIndex.computeHash(content);
+    this.noteSharedChange(hash, false);
+    // Record the removal (round 8 thread 3) even when the hash is not in our
+    // in-memory set — a reconciling save must still drop it from the latest
+    // on-disk state. A removal supersedes a pending add. Always mark dirty.
     this.added.delete(hash);
     this.removed.add(hash);
     this.hashes.delete(hash);
@@ -619,6 +834,7 @@ export class ContentHashIndex {
    * entry.
    */
   removeByHash(hash: string): void {
+    this.noteSharedChange(hash, false);
     this.added.delete(hash);
     this.removed.add(hash);
     this.hashes.delete(hash);
@@ -635,13 +851,28 @@ export class ContentHashIndex {
    * Not part of the public API — prefer `add(content)` for external callers.
    */
   addByHash(hash: string): void {
+    this.noteSharedChange(hash, true);
     // A re-add supersedes a pending removal of the same hash.
     this.removed.delete(hash);
+    // Record OUR durable delta even when the local snapshot already holds the
+    // hash (PR #2016 thread PRRT_kwDORJXyws6SEHve). Outside a rebuild
+    // (StorageManager.addActiveFactContentHash on reactivation) local
+    // membership can be STALE: a peer removed this hash on disk while this
+    // instance kept it in memory. Skipping added/dirty on that path let the
+    // reconciling save compute (on-disk \ removed) ∪ added and silently drop
+    // the reintroduced hash, so the peer never saw it again. Set semantics keep
+    // this idempotent (no duplicate entries) and the removed.delete above
+    // preserves remove/add ordering. Mirrors add().
     this.hashes.add(hash);
     this.added.add(hash);
     this.dirty = true;
   }
 
+  // ── Fact-only partition (issue #2474) ─────────────────────────────────
+  // Folded here from StorageManager's parallel `factOnlyHashes` set, which had
+  // to be kept in lockstep by hand on every add/remove/rebuild site. The
+  // partition lives on the index instance, so every path that mutates the
+  // shared set and needs fact-only truth mutates it in the same breath.
 
   /** Register fact content in BOTH the shared index and the fact-only partition. */
   addFact(content: string): void {
@@ -651,6 +882,7 @@ export class ContentHashIndex {
   /** Register a pre-computed fact hash in both the shared index and the fact-only partition. */
   addFactByHash(hash: string): void {
     this.addByHash(hash);
+    this.noteFactChange(hash, true);
     this.factHashes.add(hash);
   }
 
@@ -671,6 +903,7 @@ export class ContentHashIndex {
    * fact's own lifecycle (supersede/archive/promotion).
    */
   removeFactByHash(hash: string): void {
+    this.noteFactChange(hash, false);
     this.factHashes.delete(hash);
   }
 
@@ -692,10 +925,12 @@ export class ContentHashIndex {
     return canonicalPath;
   }
 
+  /** Normalize content (delegates to content-hash.ts for a single source of truth). */
   static normalizeContent(content: string): string {
     return normalizeContent(content);
   }
 
+  /** Compute SHA-256 hash (delegates to content-hash.ts for a single source of truth). */
   static computeHash(content: string): string {
     return computeContentHash(content);
   }

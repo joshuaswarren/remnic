@@ -24,11 +24,16 @@ import {
   listAdminNamespaces,
   promoteMemory,
   REDACTED,
+  redactConfigText,
   redactSensitive,
   type PromotionStorageProvider,
 } from "./admin-surfaces.js";
 
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
 
+/** Minimal namespace-enabled config for admin-surface tests. */
 function makeConfig(overrides: Record<string, unknown> = {}) {
   return parseConfig({
     namespacesEnabled: true,
@@ -41,18 +46,27 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
 const makeTempDir = (): Promise<string> => managedMakeTempDir("remnic-admin-test-");
 
 // ---------------------------------------------------------------------------
+// redactSensitive
 // ---------------------------------------------------------------------------
 
 test("redactSensitive redacts bearer-token-shaped values and sensitive keys", () => {
   const redacted = redactSensitive({
     namespace: "default",
+    // The KEY name triggers redaction (contains "token"); value is an inert fixture.
     authToken: "test-auth-token-fixture",
     nested: {
+      // The KEY name triggers redaction (matches "bearer"); value is inert.
       bearer: "test-bearer-fixture",
       safe: "keep me",
+      // The KEY name triggers redaction (matches "password"); value is inert.
       password: "test-password-fixture",
     },
+    // A value matching BEARER_VALUE_RE under a non-sensitive key exercises the
+    // value-based branch independently. "bearer-test" is obviously not a real
+    // credential — it just matches the prefix regex.
     description: "bearer-test-fixture",
+    // A ≥40-char opaque string under a non-sensitive key exercises the long-
+    // opaque branch. All-a's has zero entropy so it won't trip secret scanners.
     opaqueField: "a".repeat(46),
     array: ["bearer-test-array-value", "normal value"],
     identityToken: "ns-test-routing-token", // routing token — NOT redacted (exempt key)
@@ -71,8 +85,12 @@ test("redactSensitive redacts bearer-token-shaped values and sensitive keys", ()
     ((redacted as Record<string, unknown>).nested as Record<string, unknown>).password,
     REDACTED,
   );
+  // Value-based branch: "bearer-test-fixture" matches BEARER_VALUE_RE even under
+  // a non-sensitive key.
   assert.equal((redacted as Record<string, unknown>).description, REDACTED);
+  // Long-opaque branch: 46-char alphanumeric string under a non-sensitive key.
   assert.equal((redacted as Record<string, unknown>).opaqueField, REDACTED);
+  // The 16-hex identity token must survive (it's a routing token, not a credential).
   assert.equal((redacted as Record<string, unknown>).identityToken, "ns-test-routing-token");
 });
 
@@ -84,6 +102,177 @@ test("redactSensitive leaves primitives untouched", () => {
 });
 
 // ---------------------------------------------------------------------------
+// redactConfigText (COS-825: nested secrets leaked through config dumps)
+// ---------------------------------------------------------------------------
+
+test("redactConfigText redacts nested secret keys in parsed config text", () => {
+  const raw = JSON.stringify({
+    memoryDir: "/tmp/synthetic-memory",
+    qmdEnabled: true,
+    consolidateEveryN: 10,
+    server: { authToken: "synthetic-server-token", port: 4318 },
+    replicaPeers: {
+      peers: [{ url: "http://peer-one.invalid:9100", token: "synthetic-peer-token" }],
+    },
+    providers: { openai: { apiKey: "synthetic-openai-key" } },
+    database: { password: "synthetic-db-password" },
+    authorName: "kept-author",
+  });
+  const out = redactConfigText(raw);
+  const parsed: {
+    server: { authToken: string; port: number };
+    replicaPeers: { peers: Array<{ url: string; token: string }> };
+    providers: { openai: { apiKey: string } };
+    database: { password: string };
+    memoryDir: string;
+    authorName: string;
+    qmdEnabled: boolean;
+    consolidateEveryN: number;
+  } = JSON.parse(out);
+  assert.equal(parsed.server.authToken, REDACTED);
+  assert.equal(parsed.replicaPeers.peers[0].token, REDACTED);
+  assert.equal(parsed.providers.openai.apiKey, REDACTED);
+  assert.equal(parsed.database.password, REDACTED);
+  assert.equal(parsed.memoryDir, "/tmp/synthetic-memory");
+  assert.equal(parsed.replicaPeers.peers[0].url, "http://peer-one.invalid:9100");
+  assert.equal(parsed.authorName, "kept-author");
+  assert.equal(parsed.qmdEnabled, true);
+  assert.equal(parsed.consolidateEveryN, 10);
+  for (const secret of [
+    "synthetic-server-token",
+    "synthetic-peer-token",
+    "synthetic-openai-key",
+    "synthetic-db-password",
+  ]) {
+    assert.equal(out.includes(secret), false, `expected "${secret}" to be redacted from the dump`);
+  }
+});
+
+test("redactConfigText falls back to conservative regex redaction for unparsable files", () => {
+  const raw = [
+    "{",
+    '  "memoryDir": "/tmp/synthetic-memory", // humans keep comments in this file',
+    '  "server": { "authToken": "synthetic-server-token" },',
+    '  "replicaPeers": { "peers": [{ "url": "http://peer-one.invalid:9100", "token": "synthetic-peer-token" }] },',
+    '  "authorName": "kept-author"',
+    "}",
+  ].join("\n");
+  const out = redactConfigText(raw);
+  assert.equal(out.includes("synthetic-server-token"), false, "expected authToken redacted by fallback");
+  assert.equal(out.includes("synthetic-peer-token"), false, "expected nested token redacted by fallback");
+  assert.match(out, /<redacted>/);
+  assert.match(out, /kept-author/);
+  assert.match(out, /peer-one\.invalid:9100/);
+});
+
+test("redactConfigText redacts JSONC comments between a sensitive key and its value", () => {
+  const raw = '{ "server": { "authToken" /* lagging note */ : "synthetic-server-token" } }';
+  const out = redactConfigText(raw);
+  assert.equal(out.includes("synthetic-server-token"), false, "expected comment-gap authToken redacted");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText takes the structured path for JSONC files and keeps non-secret fields", () => {
+  const raw = [
+    "{",
+    '  // operator note',
+    '  "server": { "authToken": "synthetic-server-token", "port": 4318 },',
+    '  "authorName": "kept-author", /* trailing note */',
+    '  "url": "http://peer-one.invalid:9100/x" // comment with a URL must not break strings',
+    "}",
+  ].join("\n");
+  const out = redactConfigText(raw);
+  const parsed: {
+    server: { authToken: string; port: number };
+    authorName: string;
+    url: string;
+  } = JSON.parse(out);
+  assert.equal(parsed.server.authToken, REDACTED);
+  assert.equal(parsed.server.port, 4318);
+  assert.equal(parsed.authorName, "kept-author");
+  assert.equal(parsed.url, "http://peer-one.invalid:9100/x");
+});
+
+test("redactConfigText survives an unterminated comment via the regex fallback", () => {
+  const raw = [
+    "{",
+    '  "server": { "authToken": "synthetic-server-token" },',
+    '  "authorName": "kept-author" /* never closed',
+    "}",
+  ].join("\n");
+  const out = redactConfigText(raw);
+  assert.equal(out.includes("synthetic-server-token"), false, "expected adjacent authToken redacted");
+  assert.match(out, /kept-author/);
+});
+
+test("redactSensitive redacts the whole value of a sensitive key regardless of type", () => {
+  const record = redactSensitive({
+    apiKeys: ["synthetic-short-key", "synthetic-second-key"],
+    credentials: { user: "kept-inside-credential-block", note: 42 },
+    memoryDir: "/tmp/synthetic-memory",
+    port: 4318,
+  });
+  assert.equal(record.apiKeys, REDACTED);
+  assert.equal(record.credentials, REDACTED);
+  assert.equal(record.memoryDir, "/tmp/synthetic-memory");
+  assert.equal(record.port, 4318);
+});
+
+test("redactConfigText redacts trailing-comma JSONC via the structured path", () => {
+  const out = redactConfigText('{"apiKeys": ["synthetic-short-key",], "memoryDir": "/tmp/keep"}');
+  const parsed: { apiKeys: unknown; memoryDir: string } = JSON.parse(out);
+  assert.equal(parsed.apiKeys, REDACTED);
+  assert.equal(parsed.memoryDir, "/tmp/keep");
+});
+
+test("redactConfigText redacts an EOF line comment config through the structured path", () => {
+  const out = redactConfigText('{"authToken": "synthetic-server-token", "authorName": "kept-author"} // trailing note');
+  const parsed: { authToken: string; authorName: string } = JSON.parse(out);
+  assert.equal(parsed.authToken, REDACTED);
+  assert.equal(parsed.authorName, "kept-author");
+});
+
+test("redactConfigText decodes escaped key names in the fallback", () => {
+  const out = redactConfigText('{"auth\\u0054oken": "synthetic-server-token" oops');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected escaped-key value redacted");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the property after a missing comma between scalars", () => {
+  const out = redactConfigText('{"port": 4318 "authToken": "synthetic-server-token"}');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected authToken redacted after bare scalar");
+  assert.match(out, /4318/);
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the property after a missing comma following true", () => {
+  const out = redactConfigText('{"qmdEnabled": true "openaiApiKey": "synthetic-openai-key"}');
+  assert.equal(out.includes("synthetic-openai-key"), false, "expected apiKey redacted after true scalar");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the credential after a line-broken unfinished string", () => {
+  const out = redactConfigText('{"label": "unfinished\n"authToken": "synthetic-server-token"}');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected credential redacted across line break");
+  assert.match(out, /<redacted>/);
+});
+
+test("redactConfigText redacts the credential after a line-broken property name", () => {
+  const out = redactConfigText('{"a\n": 1, "authToken": "synthetic-server-token"}');
+  // The broken key suppresses the unpairable rest of its line: the credential
+  // never appears and no <redacted> marker is needed.
+  assert.equal(out.includes("synthetic-server-token"), false, "expected credential redacted after broken key");
+  assert.equal(out.includes("authToken"), false, "expected the detached pair suppressed");
+});
+
+test("redactConfigText redacts everything after a line-break-split sensitive value", () => {
+  const out = redactConfigText('{"authToken": "synthetic-server-token\nmore-secret-value"}');
+  assert.equal(out.includes("synthetic-server-token"), false, "expected first secret segment redacted");
+  assert.equal(out.includes("more-secret-value"), false, "expected post-break secret text redacted");
+});
+
+// ---------------------------------------------------------------------------
+// inspectScope — single-user (namespaces disabled)
 // ---------------------------------------------------------------------------
 
 test("inspectScope returns a self-layer plan in single-user mode", () => {
@@ -100,6 +289,7 @@ test("inspectScope returns a self-layer plan in single-user mode", () => {
 });
 
 // ---------------------------------------------------------------------------
+// inspectScope — namespace-aware: principal derived from session key
 // ---------------------------------------------------------------------------
 
 test("inspectScope resolves a principal-scoped write namespace when namespaces are enabled", () => {
@@ -115,6 +305,8 @@ test("inspectScope resolves a principal-scoped write namespace when namespaces a
     inspection.readNamespaces.includes("alice"),
     "read namespaces must include the principal self namespace",
   );
+  // The plan field MUST be present so the "same plan as runtime resolver"
+  // acceptance test holds — the dashboard displays this verbatim.
   assert.ok(inspection.plan, "plan must be present");
   assert.equal(inspection.plan.baseNamespace, inspection.writeNamespace);
 });
@@ -139,6 +331,7 @@ test("inspectScope flags an ignored namespace override that is not readable", ()
     sessionKey: "alice:bot:x:1",
     namespace: "protected",
   });
+  // The override is not readable by alice → warning + plan falls through.
   assert.equal(inspection.namespaceOverride, undefined);
   assert.ok(
     inspection.warnings.some((w) => w.includes("not readable")),
@@ -147,6 +340,7 @@ test("inspectScope flags an ignored namespace override that is not readable", ()
 });
 
 // ---------------------------------------------------------------------------
+// listAdminNamespaces
 // ---------------------------------------------------------------------------
 
 test("listAdminNamespaces returns disabled payload when the catalog is off", async () => {
@@ -165,9 +359,12 @@ test("listAdminNamespaces lists configured + discovered namespaces and marks sta
     await catalog.registerConfiguredNamespaces();
     const result = await listAdminNamespaces({ catalog, staleThresholdDays: 0 });
     assert.equal(result.enabled, true);
+    // default + shared should both be present.
     const names = result.entries.map((entry) => entry.namespace);
     assert.ok(names.includes("default"), "default namespace must be listed");
     assert.ok(names.includes("shared"), "shared namespace must be listed");
+    // staleThresholdDays: 0 → every entry written > 0 days ago is stale.
+    // freshly-registered namespaces have no lastWriteAt, so they are stale.
     assert.ok(result.entries.every((entry) => entry.stale), "fresh entries should be stale");
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
@@ -189,6 +386,7 @@ test("listAdminNamespaces filters by kind", async () => {
 });
 
 // ---------------------------------------------------------------------------
+// gatherMaintenanceHealth
 // ---------------------------------------------------------------------------
 
 test("gatherMaintenanceHealth reports degraded mode when QMD probe fails", async () => {
@@ -243,11 +441,13 @@ test("gatherMaintenanceHealth reports healthy when QMD probe returns available",
 });
 
 // ---------------------------------------------------------------------------
+// auditTranscripts
 // ---------------------------------------------------------------------------
 
 test("auditTranscripts detects mixed other/default data and stays dry-run", async () => {
   const memoryDir = await makeTempDir();
   try {
+    // Seed a shared other/default file holding two distinct sessions.
     const transcriptsDir = path.join(memoryDir, "transcripts", "other", "default");
     await mkdir(transcriptsDir, { recursive: true });
     const today = new Date().toISOString().slice(0, 10);
@@ -283,8 +483,10 @@ test("auditTranscripts reports clean when no legacy data exists", async () => {
 });
 
 // ---------------------------------------------------------------------------
+// promoteMemory — reason + authorization enforcement
 // ---------------------------------------------------------------------------
 
+/** In-memory storage provider for promotion tests. */
 function makeMemoryStorageProvider(): PromotionStorageProvider & {
   written: Array<{ namespace: string; memoryId: string; tags: string[]; lineage: string[] }>;
 } {
@@ -422,8 +624,10 @@ test("promoteMemory throws source_not_found when the source memory is absent", a
 });
 
 // ---------------------------------------------------------------------------
+// gatherMaintenanceHealth — honest QMD state classification (issue #1658 thread 1)
 // ---------------------------------------------------------------------------
 
+/** Build a QMD health snapshot fixture for the provider. */
 function qmdFixture(namespace: string, overrides: Partial<Record<string, unknown>> = {}) {
   return {
     namespace,
@@ -471,6 +675,9 @@ test("gatherMaintenanceHealth classifies an unknown collection state distinctly 
       catalog,
       qmdHealthProvider: async (ns) => qmdFixture(ns, { collectionState: "unknown" }),
     });
+    // "unknown" is still counted degraded (matches the router health path) so
+    // aggregate alerting is unchanged, but it is now RENDERED honestly as a
+    // distinct state rather than collapsed into "missing".
     assert.equal(report.degradedMode, true);
     const entry = report.perNamespace.find((e) => e.namespace === "default");
     assert.ok(entry);
@@ -538,6 +745,7 @@ test("gatherMaintenanceHealth reports not_probed when no provider is supplied (i
 });
 
 // ---------------------------------------------------------------------------
+// promoteMemory — honest project-context promotion reasons (issue #1658 thread 2)
 // ---------------------------------------------------------------------------
 
 test("promoteMemory reports an honest 'no active scope profile' reason for a project target without a profile (issue #1658 thread 2)", async () => {
@@ -579,6 +787,7 @@ test("promoteMemory reports an honest 'no active scope profile' reason for a non
   assert.equal(result.ok, false);
   const target = result.targets[0]!;
   assert.match(target.reason, /no active scope profile/);
+  // Non-project targets must NOT mention coding context.
   assert.doesNotMatch(target.reason, /coding context/i);
 });
 
@@ -597,6 +806,7 @@ test("promoteMemory surfaces the profile layer's 'missing project context' reaso
     principalFromSessionKeyRules: [{ match: "alice:", principal: "alice" }],
     namespacePolicies: [{ name: "alice", readPrincipals: ["alice"], writePrincipals: ["alice"] }],
   });
+  // No coding context → the userProject layer resolves "missing project context".
   const scopeProfilePlan = resolveScopeProfilePlan({
     config,
     principal: "alice",
@@ -623,6 +833,7 @@ test("promoteMemory surfaces the profile layer's 'missing project context' reaso
 });
 
 // ---------------------------------------------------------------------------
+// inspectScope — read-only override honest warning (issue #1658 thread 6)
 // ---------------------------------------------------------------------------
 
 test("inspectScope warns when an explicit override is readable but not writable (issue #1658 thread 6)", () => {
@@ -630,6 +841,7 @@ test("inspectScope warns when an explicit override is readable but not writable 
     principalFromSessionKeyMode: "prefix",
     principalFromSessionKeyRules: [{ match: "alice:", principal: "alice" }],
     namespacePolicies: [
+      // alice can READ "audit-log" but cannot WRITE it.
       { name: "audit-log", readPrincipals: ["alice", "bob"], writePrincipals: ["bob"] },
       { name: "alice", readPrincipals: ["alice"], writePrincipals: ["alice"] },
     ],
@@ -639,8 +851,10 @@ test("inspectScope warns when an explicit override is readable but not writable 
     sessionKey: "alice:bot:x:1",
     namespace: "audit-log",
   });
+  // The override is readable → it becomes the effective write namespace...
   assert.equal(inspection.namespaceOverride, "audit-log");
   assert.equal(inspection.writeNamespace, "audit-log");
+  // ...but alice cannot write it → an honest warning must surface the mismatch.
   assert.ok(
     inspection.warnings.some(
       (w) => w.includes("audit-log") && w.includes("not writable") && w.includes("writes will be rejected"),
@@ -671,6 +885,11 @@ test("inspectScope does not warn when an explicit override is writable (issue #1
 });
 
 test("gatherMaintenanceHealth preserves the original qmdDegraded invariant for an unrecognized collectionState (issue #1658 thread 1)", async () => {
+  // The original degraded formula was: !available || "missing" || "unknown".
+  // An available backend with any OTHER collectionState (present/skipped/and any
+  // unrecognized value) was NOT degraded. The classified qmdState surfaces the
+  // unrecognized value honestly, but the degraded bit must stay false so the
+  // aggregate alerting invariant is byte-for-byte unchanged.
   const memoryDir = await makeTempDir();
   try {
     const config = makeConfig({ memoryDir });

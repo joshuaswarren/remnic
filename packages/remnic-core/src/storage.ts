@@ -11,7 +11,7 @@ import {
   appendFile,
   open,
 } from "node:fs/promises";
-import { appendFileSync, createReadStream, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { computeLegacyContentHash, normalizeContent } from "./content-hash.js";
 import { parseDriftProvenance, serializeDriftProvenance } from "./preferences/drift-types.js";
@@ -25,7 +25,7 @@ import { log } from "./logger.js";
 import { createMemorySnapshot, loadTimeStamps } from "./memory-snapshot.js";
 import { assertMemoryFrontmatterId, warnProjectionFallback } from "./storage-guards.js";
 import { createTombstoneMigrationSourceContents } from "./storage/tombstone-migration-sources.js";
-import { MemoryReadStore, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
+import { MemoryReadStore, applyQuestionRecordToIndex, clearQuestionsCacheAndRefreshes, invalidateQuestionsCacheEntry, removeQuestionRecordFromIndex, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
 import { runCommittedInvalidation } from "./storage/committed-invalidation.js";
 import { renderProfileWithLastUpdated, stripOkfProfileFrontmatter, withOkfProfileFrontmatter } from "./storage/profile-header.js";
 import { appendToProfileSerialized, commitConsolidatedProfileSerialized, type ProfileMutationPorts } from "./storage/profile-mutation.js";
@@ -64,28 +64,46 @@ import {
 } from "./storage/entity-canonical-id-migration-adapter.js";
 import { EntityCanonicalIdMigrationRunner } from "./storage/entity-canonical-id-migration-runner.js";
 import { readRawMemoryDocument, rememberRawFrontmatter } from "./storage/memory-frontmatter-metadata.js";
+import { internFrontmatterValues } from "./frontmatter-intern.js";
 import { createMemoryEntityRefSerializer } from "./storage/memory-migration-serialization.js";
 import { readEntityAliasConfigSync } from "./storage/entity-alias-config.js";
 import { assertSafeEntityId } from "./storage/entity-id-safety.js";
 export { normalizeEntityName } from "./entity-id-normalization.js";
 import { isErrnoCode } from "./utils/errno.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
+import { collectFirstMemoryMatches, findActiveMemoriesByIds, findActiveMemoryById } from "./storage/memory-by-id.js";
 import { getCategoryDir, categoryDirName } from "./utils/category-dir.js";
-import { decodeYamlScalar } from "./utils/yaml-scalar.js";
+import { decodeTimestampScalar, decodeYamlScalar } from "./utils/yaml-scalar.js";
 import { qmdCollectionPathParts, qmdResultPathCandidates } from "./orchestration/qmd-result-resolver.js";
+import { beginScanSnapshot, resetHotReuse, setHotReuseAllowed } from "./hot-cache-retention.js";
 import {
   clearMemoryCache,
-  getCachedEntities,
+  forgetAllForDir,
   getCachedMemories,
+  getHotCacheEntry,
   invalidateAllForDir,
   invalidateDerivedAndGlobalForDir,
+  layersKeptAfterAccessFlush,
+  withFlushedAccess,
+  invalidateForChangedFile,
   invalidateForScope,
   invalidateForScopeExceptHot,
-  setCachedEntities,
   setCachedMemories,
+  unvouchHotPath,
   updateCacheOnDelete,
   updateCacheOnWrite,
+  type HotCacheStatsSnapshot,
 } from "./memory-cache.js";
+import { announceRuleCacheWrite, patchRuleCacheAfterSingleFileWrite } from "./storage/rule-cache-on-write.js";
+import {
+  publishCorpusAfterScan,
+  readWithStableStat,
+  reuseUnchangedMemory,
+  serveHotMemoriesValidated,
+  type HotCacheReuseSource,
+} from "./storage/hot-cache-validation.js";
+import { TimeSlice } from "./time-slice.js";
+import { unchangedMemory } from "./unchanged-memory-reads.js";
 import {
   attachInFlightReader,
   beginCoalescedScan,
@@ -93,9 +111,11 @@ import {
   deleteInFlightReadsForDir,
   clearInFlightReads,
 } from "./in-flight-reads.js";
+
 import { entityMentionEpoch } from "./entity-mention-epoch.js";
 import { holdMentionNeutralFrontmatter } from "./storage/entity-mention-frontmatter-hold.js";
 import * as archive from "./archive-mutation-version.js";
+import { bumpCorpusMembershipVersion } from "./projected-path-cache.js";
 import { rotateMarkdownFileToArchive } from "./hygiene.js";
 import { sanitizeMemoryContent } from "./sanitize.js";
 import { withholdToolScopedFromSharedNamespace } from "./tool-scoped-memory.js";
@@ -146,8 +166,9 @@ import {
   type TombstoneStats,
 } from "./lifecycle/tombstones.js";
 import { supersessionKeysForFact } from "./temporal-supersession.js";
-import { BufferSessionFiles } from "./storage/buffer-session-files.js";
+import { createBufferSessionStore, type BufferSessionStore } from "./storage/buffer-session-store.js";
 import { BufferDrainClaims, type BufferSessionSaveOutcome } from "./storage/buffer-drain-claims.js";
+import type { BufferEntryCounts } from "./buffer-turn-helpers.js";
 import { runSupersessionSideEffects, type SupersessionAuditOptions } from "./storage/supersession-side-effects.js";
 import { saveDroppedExtractionChunk as saveDroppedChunk } from "./storage/dropped-extraction-chunk.js";
 import type {
@@ -194,16 +215,14 @@ import type {
   ProvenanceSource,
 } from "./types.js";
 import { confidenceTier, SPECULATIVE_TTL_DAYS } from "./types.js";
+import { listStaleEntitySynthesisNames } from "./storage/entity-synthesis-queue.js";
 import {
   collectStructuredSectionFacts,
-  compareEntityTimestamps,
   compileEntityFacts,
   ENTITY_TIMELINE_METADATA_MARKER,
   escapeEntityTimelineMetadataValue,
   escapeEntityTimelineText,
-  isEntitySynthesisStale,
   isEntitySynthesisTimelinePromotionBullet,
-  latestEntityTimelineTimestamp,
   normalizeEntitySectionFact,
   normalizeStructuredSectionFacts,
   normalizeStructuredSectionFactsWithOrigins,
@@ -218,6 +237,11 @@ import {
   type ContentHashIndexLockOptions,
   type ContentHashLookup,
 } from "./storage/content-hash-index.js";
+import {
+  addCorpusHashesToIndex,
+  corpusHasActiveFactHash,
+  removeFactHashesNoActiveFactHolds,
+} from "./storage/fact-hash-corpus-scan.js";
 import {
   TombstoneBlockedCaptureIndexHost,
   buildExplicitCaptureDedupKey,
@@ -254,6 +278,8 @@ import { inferMemoryStatus, isArchivedMemoryPath, toMemoryPathRel } from "./memo
 import { normalizeProjectionPreview, normalizeProjectionTags } from "./memory-projection-format.js";
 import { isSupportPassportPrivateMemory } from "./support-passport/card-projection.js";
 import { parseFlexibleIsoTimestamp } from "./utils/iso-timestamp.js";
+import { fillFromOffer, findFactHashIndexOffer, offerFactHashIndex, withdrawFactHashIndex } from "./storage/fact-hash-index-handover.js";
+import { type CorpusIdentity, readIdentifiedCorpus, type ServedCorpus, servedHotRead } from "./storage/served-corpus.js";
 import { parseOriginClass } from "./security/origin-authority.js";
 import { detectLanguageHint } from "./cross-lingual-recall.js";
 import {
@@ -263,7 +289,7 @@ import {
   type SealedMemoryEnvelope,
 } from "./write-envelope.js";
 import { isDirectorySidecarsEnabledForDir, refreshDirectorySidecarsAfterWrite } from "./directory-sidecars.js";
-type SharedVersionKind = "memory-status" | "artifact-write" | "cold-write" | "memory-corpus" | "entity-mutation";
+type SharedVersionKind = "memory-status" | "entity-status" | "artifact-write" | "cold-write" | "memory-corpus" | "entity-mutation";
 
 export interface ReextractJobRequest {
   memoryId: string;
@@ -279,6 +305,13 @@ export interface MemoryLifecycleEventWriteOptions {
   relatedMemoryIds?: string[];
   correlationId?: string;
 }
+/**
+ * Validate a Memory Worth counter (`mw_success` / `mw_fail`) before we persist
+ * it. Rejects non-finite, non-integer, and negative values rather than silently
+ * clamping — a silent clamp would mask miscounts in the feedback pipeline
+ * (issue #560 PR 3). Callers should pass only explicit user/pipeline values;
+ * `undefined` is checked at the callsite and skipped entirely.
+ */
 function assertMemoryWorthCounter(field: "mw_success" | "mw_fail", value: number): void {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new Error(`${field} must be a finite number, got ${String(value)}`);
@@ -310,19 +343,23 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
     "---",
     `id: ${fm.id}`,
     `category: ${fm.category}`,
-    `created: ${fm.created}`,
     `updated: ${fm.updated}`,
     `source: ${fm.source}`,
     `confidence: ${fm.confidence}`,
     `confidenceTier: ${fm.confidenceTier}`,
     `tags: [${fm.tags.map((t) => `"${t}"`).join(", ")}]`,
   ];
+  // A synthesized `created` (stored file was undated) must not be persisted —
+  // writing the parse-time "now" would fabricate a creation timestamp.
+  if (fm.createdSynthesized !== true) lines.splice(3, 0, `created: ${fm.created}`);
+  // OKF v0.1 interop (issue #1946): inert presentation metadata; `category` stays canonical.
   if (fm.language) lines.push(`language: ${fm.language}`);
   if (fm.type !== undefined) lines.push(`type: ${fm.type}`);
   if (fm.origin) lines.push(`origin: ${/^[A-Za-z0-9:_.*-]+$/.test(fm.origin) ? fm.origin : JSON.stringify(fm.origin)}`);
   if (fm.subject) lines.push(`subject: ${fm.subject}`);
   if (fm.entityRef) lines.push(`entityRef: ${fm.entityRef}`);
   if (fm.sourceConnector) {
+    // YAML-injection guard (review thread QMPsP): emit unquoted for
     // safe connector IDs (matching the connectors/index.ts validator),
     // or JSON.stringify for values with special characters so newlines,
     // colons, and spaces cannot inject extra frontmatter lines.
@@ -335,7 +372,9 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
   if (fm.lineage && fm.lineage.length > 0) {
     lines.push(`lineage: [${fm.lineage.map((l) => `"${l}"`).join(", ")}]`);
   }
+  // Status management
   if (fm.status && fm.status !== "active") lines.push(`status: ${fm.status}`);
+  // Tombstone block visibility (issue #1579). Emit only when present so legacy
   // memories round-trip unchanged; the review queue reads these to drive the
   // automatic revocation on approval.
   if (fm.blockedBy) lines.push(`blockedBy: ${fm.blockedBy}`);
@@ -352,9 +391,11 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
   }
   if (fm.invalidatedBy) lines.push(`invalidatedBy: ${fm.invalidatedBy}`);
   if (fm.archivedAt) lines.push(`archivedAt: ${fm.archivedAt}`);
+  // Issue #680 — explicit fact lifecycle.  Emit only when present so legacy
   // memories round-trip unchanged; readers default `valid_at` to `created`.
   if (fm.valid_at) lines.push(`validAt: ${fm.valid_at}`);
   if (fm.invalid_at) lines.push(`invalidAt: ${fm.invalid_at}`);
+  // Issue #1578 — bi-temporal ingestion provenance.  Validate on write so a
   // corrupt `observedAt` (non-ISO / overflowed) cannot leak onto disk; reads
   // are permissive, mirroring the `valid_at` precedent.  `eventTimeSource` is
   // a closed enum — reject anything outside it rather than persisting garbage.
@@ -372,16 +413,19 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
   }
   if (fm.forgottenAt) lines.push(`forgottenAt: ${fm.forgottenAt}`);
   if (fm.forgottenReason) lines.push(`forgottenReason: ${JSON.stringify(fm.forgottenReason)}`);
+  // Lifecycle policy fields
   if (fm.lifecycleState) lines.push(`lifecycleState: ${fm.lifecycleState}`);
   if (fm.verificationState) lines.push(`verificationState: ${fm.verificationState}`);
   if (fm.policyClass) lines.push(`policyClass: ${fm.policyClass}`);
   if (fm.lastValidatedAt) lines.push(`lastValidatedAt: ${fm.lastValidatedAt}`);
   if (fm.decayScore !== undefined) lines.push(`decayScore: ${fm.decayScore}`);
   if (fm.heatScore !== undefined) lines.push(`heatScore: ${fm.heatScore}`);
+  // Access tracking
   if (fm.accessCount !== undefined && fm.accessCount > 0) {
     lines.push(`accessCount: ${fm.accessCount}`);
   }
   if (fm.lastAccessed) lines.push(`lastAccessed: ${fm.lastAccessed}`);
+  // Memory Worth counters (issue #560). Emit verbatim when present — including
   // explicit zeros — so consumers can distinguish "never observed" (absent)
   // from "observed with zero successes" (present, value 0). Validation below
   // rejects negatives and non-integers so we never persist a corrupt counter.
@@ -394,6 +438,7 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
     lines.push(`mw_fail: ${fm.mw_fail}`);
   }
   lines.push(...serializeDriftProvenance(fm));
+  // Importance scoring
   if (fm.importance) {
     lines.push(`importanceScore: ${fm.importance.score}`);
     lines.push(`importanceLevel: ${fm.importance.level}`);
@@ -408,9 +453,11 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
       lines.push(`importanceKeywords: [${fm.importance.keywords.map((k) => `"${k}"`).join(", ")}]`);
     }
   }
+  // Chunking (Phase 2A)
   if (fm.parentId) lines.push(`parentId: ${fm.parentId}`);
   if (fm.chunkIndex !== undefined) lines.push(`chunkIndex: ${fm.chunkIndex}`);
   if (fm.chunkTotal !== undefined) lines.push(`chunkTotal: ${fm.chunkTotal}`);
+  // Memory Linking (Phase 3A)
   if (fm.links && fm.links.length > 0) {
     lines.push("links:");
     for (const link of fm.links) {
@@ -430,10 +477,13 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
   if (fm.sourceTurnId) lines.push(`sourceTurnId: ${fm.sourceTurnId}`);
   // v8.0 Phase 2B: HiMem episode/note classification
   if (fm.memoryKind) lines.push(`memoryKind: ${fm.memoryKind}`);
+  // Structured attributes (stored as JSON on a single line)
   if (fm.structuredAttributes && Object.keys(fm.structuredAttributes).length > 0) {
     lines.push(`structuredAttributes: ${JSON.stringify(fm.structuredAttributes)}`);
   }
+  // Raw-content dedup hash — format-agnostic archive/consolidation cleanup
   if (fm.contentHash) lines.push(`contentHash: ${fm.contentHash}`);
+  // Consolidation provenance (issue #561).  Validate on write so malformed
   // entries cannot leak into the on-disk format.  Read-through parsing is
   // permissive; only writes go through the validator.
   if (fm.derived_from !== undefined) {
@@ -461,6 +511,7 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
     }
     lines.push(`derived_via: ${fm.derived_via}`);
   }
+  // Pattern-reinforcement metadata (issue #687 PR 2/4).  Emit only when
   // present so memories never touched by reinforcement round-trip
   // unchanged; matches the `archivedAt` / `forgottenAt` precedent.
   if (fm.reinforcement_count !== undefined) {
@@ -532,6 +583,12 @@ export function parseFrontmatterStringValue(rawValue: string | undefined): strin
   return trimmed;
 }
 
+/**
+ * Parse a Memory Worth counter from its raw YAML string form. Returns
+ * `undefined` for missing, blank, negative, or non-integer values so a
+ * corrupt stored counter fails safely rather than poisoning downstream
+ * scoring. Pair with `assertMemoryWorthCounter` on the write path.
+ */
 function bracketListInner(raw: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return undefined;
@@ -569,6 +626,13 @@ function parseMemoryWorthCounterField(raw: string | undefined): number | undefin
   return n;
 }
 
+/**
+ * Parse the pattern-reinforcement counter (issue #687 PR 2/4) from its
+ * raw YAML string form.  Returns `undefined` for missing, blank,
+ * non-positive, or non-integer values so a corrupt stored counter
+ * fails safely.  Pair with the `reinforcement_count > 0 && integer`
+ * assertion on the write path in `serializeFrontmatter`.
+ */
 function parseReinforcementCountField(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
@@ -586,16 +650,15 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
   const content = match[2].trim();
   const fm: Record<string, string> = {};
 
+  // Collapse YAML block-sequence style into inline flow style so the
   // downstream per-key parsers (derived_from, tags, lineage, etc.) keep
   // working.  A key like
   //     derived_from:
   //       - facts/a.md:2
-  //       - facts/b.md:5
   // becomes
-  //     derived_from: ["facts/a.md:2", "facts/b.md:5"]
-  // before the line-split.  Only applies when the key's own line has an
-  // empty scalar — any inline value or explicit flow sequence short-circuits
-  // this and is parsed as-is.
+  //     derived_from: ["facts/a.md:2"]
+  // before the line-split; only applies when the key's own line has an
+  // empty scalar — inline values and flow sequences short-circuit this.
   const rawLines = fmBlock.split("\n");
   const lines: string[] = [];
   let i = 0;
@@ -610,6 +673,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
         const next = rawLines[j];
         const m = next.match(/^(\s+)- (.*)$/);
         if (!m || m[1].length <= baseIndent) break;
+        // Strip matching surrounding quotes and apply YAML unescape rules
         // so block-style entries round-trip identically to flow-style ones.
         //   double-quoted: `\"` → `"`, `\\` → `\`
         //   single-quoted: `''` → `'` (YAML's native escape)
@@ -663,6 +727,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
 
   const conf = parseFloat(fm.confidence ?? "0.8");
 
+  // Parse lineage array if present
   let lineage: string[] | undefined;
   const lineageStr = fm.lineage ?? "";
   const lineageInner = bracketListInner(lineageStr);
@@ -673,10 +738,12 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       .filter(Boolean);
   }
 
+  // Parse consolidation provenance (issue #561).  `derived_from` is an
   // array of `"<path>:<version>"` strings; parsing is permissive so legacy
   // / malformed entries survive a read, but serialization validates on
   // write (see serializeFrontmatter).  `derived_via` is a single operator
   // string; unknown values become `undefined` on read rather than raising.
+  // Tokenization handles every inline-YAML flavor we may encounter from
   // external editors and older builds:
   //   - our canonical escape:   ["facts/a.md:2", "facts/b.md:5"]
   //   - single-quoted:          ['facts/a.md:2', 'facts/b.md:5']
@@ -688,6 +755,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
   if (derivedFromStr.startsWith("[") && derivedFromStr.endsWith("]")) {
     const inner = derivedFromStr.slice(1, -1);
     const entries: string[] = [];
+    // Hand-rolled tokenizer: walk the inner characters, honoring
     // double-quote escapes (`\"`, `\\`) and YAML single-quote doubling
     // (`''` in a `'...'` string means a literal `'`).  This avoids the
     // `'...'` regex footgun where `''` is parsed as two empty strings.
@@ -732,6 +800,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
         while (i < inner.length) {
           const c = inner[i];
           if (c === "'") {
+            // YAML single-quote escape: `''` means a literal `'`.
             if (i + 1 < inner.length && inner[i + 1] === "'") {
               buf += "'";
               i += 2;
@@ -745,8 +814,10 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
         }
         if (buf.length > 0) entries.push(buf);
       } else if (ch === "," || /\s/.test(ch)) {
+        // Separator between entries — skip.
         i++;
       } else {
+        // Bare token — read until next comma or whitespace.  Supports
         // mixed-style YAML sequences like `["facts/a.md:1", facts/b.md:2]`
         // where some entries are quoted and others are bare.
         let buf = "";
@@ -761,6 +832,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
     }
     if (entries.length > 0) derived_from = entries;
   }
+  // `derived_via` may arrive quoted from external YAML emitters
   // (`derived_via: "merge"` or `'merge'`).  Strip a single surrounding
   // quote pair before operator validation so semantically valid entries
   // aren't silently downgraded to `undefined`.
@@ -772,21 +844,25 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       : derivedViaRaw;
   const derived_via = isConsolidationOperator(derivedViaUnquoted) ? derivedViaUnquoted : undefined;
 
+  // Parse accessCount
   const accessCount = fm.accessCount ? parseInt(fm.accessCount, 10) : undefined;
   const decayScore = fm.decayScore !== undefined ? parseFloat(fm.decayScore) : undefined;
   const heatScore = fm.heatScore !== undefined ? parseFloat(fm.heatScore) : undefined;
 
+  // Parse Memory Worth counters (issue #560). We preserve explicit zeros so
   // callers can distinguish "observed with zero successes" from "never
   // observed". Invalid (non-integer / negative) stored values round-trip to
   // `undefined` — better to drop corrupt counters than to poison scoring.
   const mw_success = parseMemoryWorthCounterField(fm.mw_success);
   const mw_fail = parseMemoryWorthCounterField(fm.mw_fail);
 
+  // Parse importance
   let importance: ImportanceScore | undefined;
   if (fm.importanceScore) {
     const score = parseFloat(fm.importanceScore);
     const level = (fm.importanceLevel as ImportanceLevel) || "normal";
 
+    // Parse importance reasons array
     let reasons: string[] = [];
     const reasonsStr = fm.importanceReasons ?? "";
     if (reasonsStr.trim().startsWith("[") && reasonsStr.trim().endsWith("]")) {
@@ -796,6 +872,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       }
     }
 
+    // Parse importance keywords array
     let keywords: string[] = [];
     const keywordsStr = fm.importanceKeywords ?? "";
     const keywordsInner = bracketListInner(keywordsStr);
@@ -809,17 +886,24 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
     importance = { score, level, reasons, keywords };
   }
 
-  const result: { frontmatter: MemoryFrontmatter; content: string } = {
+  const result = {
     frontmatter: {
       id: fm.id ?? "",
       category: (fm.category ?? "fact") as MemoryCategory,
       created: fm.created ?? new Date().toISOString(),
       language: fm.language || undefined,
       type: parseFrontmatterStringValue(fm.type),
-      updated: fm.updated ?? new Date().toISOString(),
+      // #4080: no `updated` line falls back to `created` so the file keeps its real age; both may arrive YAML-quoted, so decode first.
+      updated: decodeTimestampScalar(fm.updated) ?? decodeTimestampScalar(fm.created) ?? new Date().toISOString(),
       source: fm.source ?? "unknown",
       confidence: conf,
-      confidenceTier: (fm.confidenceTier as ConfidenceTier) || confidenceTier(conf),
+      // A non-finite confidence (NaN, unparseable) derives the default tier, as an absent one does:
+      // confidenceTier(NaN) is "speculative" since every threshold comparison fails.
+      // SAFETY: an explicit frontmatter tier is a self-declared label stored verbatim; a stray value
+      // only mislabels its own row, and an absent key falls through to derivation.
+      confidenceTier:
+        (fm.confidenceTier as ConfidenceTier) ||
+        confidenceTier(Number.isFinite(conf) ? conf : 0.8),
       tags,
       entityRef: fm.entityRef || undefined,
       origin: fm.origin !== undefined ? parseOriginClass(decodeYamlScalar(fm.origin)) : undefined,
@@ -829,7 +913,9 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       supersedes: fm.supersedes || undefined,
       expiresAt: fm.expiresAt || undefined,
       lineage: lineage && lineage.length > 0 ? lineage : undefined,
+      // Status management
       status: (fm.status as MemoryStatus) || "active",
+      // Tombstone block visibility (issue #1579) — read-through.
       blockedBy: fm.blockedBy || undefined,
       tombstoneBlockTier:
         fm.tombstoneBlockTier === "exact" ||
@@ -846,8 +932,10 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
           ? fm.supersessionCause
           : undefined,
       invalidatedBy: fm.invalidatedBy || undefined,
+      // Issue #680 — explicit fact lifecycle round-trip.
       valid_at: fm.validAt || undefined,
       invalid_at: fm.invalidAt || undefined,
+      // Issue #1578 — bi-temporal ingestion provenance round-trip.
       observedAt: fm.observedAt || undefined,
       eventTimeSource:
         fm.eventTimeSource === "extracted" || fm.eventTimeSource === "assumed" ? fm.eventTimeSource : undefined,
@@ -859,15 +947,20 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       lastValidatedAt: fm.lastValidatedAt || undefined,
       decayScore: Number.isFinite(decayScore) ? decayScore : undefined,
       heatScore: Number.isFinite(heatScore) ? heatScore : undefined,
+      // Access tracking
       accessCount: accessCount && accessCount > 0 ? accessCount : undefined,
       lastAccessed: fm.lastAccessed || undefined,
+      // Memory Worth counters (issue #560)
       mw_success,
       mw_fail,
       ...parseDriftProvenance(fm),
+      // Importance scoring
       importance,
+      // Chunking
       parentId: fm.parentId || undefined,
       chunkIndex: fm.chunkIndex ? parseInt(fm.chunkIndex, 10) : undefined,
       chunkTotal: fm.chunkTotal ? parseInt(fm.chunkTotal, 10) : undefined,
+      // Links are parsed separately below
       intentGoal: fm.intentGoal || undefined,
       intentActionType: fm.intentActionType || undefined,
       intentEntityTypes: intentEntityTypes && intentEntityTypes.length > 0 ? intentEntityTypes : undefined,
@@ -876,25 +969,30 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       sourceTurnId: fm.sourceTurnId || undefined,
       // v8.0 Phase 2B: HiMem episode/note classification
       memoryKind: (fm.memoryKind as MemoryFrontmatter["memoryKind"]) || undefined,
+      // Structured attributes (JSON on a single line)
       structuredAttributes: parseStructuredAttributes(fm.structuredAttributes),
+      // Raw-content dedup hash (format-agnostic archive/consolidation cleanup)
       contentHash: fm.contentHash || undefined,
+      // Consolidation provenance (issue #561) — read-through only in this
       // PR; no code produces these fields yet.
       derived_from,
       derived_via,
+      // Pattern-reinforcement metadata (issue #687 PR 2/4) — drop corrupt values on read (rule 34).
       reinforcement_count: parseReinforcementCountField(fm.reinforcement_count),
       last_reinforced_at: fm.last_reinforced_at || undefined,
       sources: parseProvenanceSources(fm.sources),
       provenance: reconcileProvenanceRead(parseProvenanceTag(fm.provenance), parseProvenanceSources(fm.sources)),
       faithfulness: parseFaithfulnessField(fm.faithfulness),
+      links: parseFrontmatterLinks(fmBlock, parseLinkReasonValue) ?? undefined,
     },
     content,
-  };
+  } satisfies { frontmatter: MemoryFrontmatter; content: string };
 
-  const links = parseFrontmatterLinks(fmBlock, parseLinkReasonValue);
-  if (links) {
-    result.frontmatter.links = links;
-  }
+  // Undated stored file — mark parse-time synthesized `created` so rewind checks fail closed (own-key only when synthesized: deepStrictEqual parity for dated files).
+  if (fm.created === undefined) /* SAFETY: createdSynthesized is an optional MemoryFrontmatter marker field. */ (result.frontmatter as MemoryFrontmatter).createdSynthesized = true;
 
+  // Enum-like values repeat across nearly every record; share one instance each.
+  internFrontmatterValues(result.frontmatter);
   return result;
 }
 
@@ -961,6 +1059,9 @@ function inferCurrentStateStatus(
   return inferMemoryStatus(frontmatter, pathRel, fallbackStatus);
 }
 
+/**
+ * Simple Levenshtein distance between two strings.
+ */
 function levenshtein(a: string, b: string): number {
   const m = a.length;
   const n = b.length;
@@ -979,23 +1080,28 @@ function levenshtein(a: string, b: string): number {
   return dp[m][n];
 }
 
+/** Strip hyphens from a string for loose comparison */
 function dehyphenate(s: string): string {
   return s.replace(/-/g, "");
 }
 
 /** Bounded attempts to acquire the rebuild lock before ensureFactHashIndexAuthoritative surrenders authority (PR #2016). */
 const FACT_HASH_INDEX_REBUILD_MAX_ATTEMPTS = 3;
+/** Base backoff (ms) between rebuild-lock attempts; doubles each attempt, capped at CONTENT_HASH_INDEX_RETRY_MAX_DELAY_MS. */
 const FACT_HASH_INDEX_REBUILD_RETRY_BASE_MS = 50;
 
+// ---------------------------------------------------------------------------
 // Attribute normalization helper
 // ---------------------------------------------------------------------------
 
+// `stripAttributesSuffix` now lives in ./structured-attributes.ts (shared with
 // the coding surfaces + wearable service). Imported here so internal callers
 // (snapshotBeforeWrite, snapshotForProvenance) resolve, and re-exported to
 // keep the public storage API stable for existing callers (wearables, dist).
 import { assemblePersistedBody, storedContentIdentityCandidates, stripAttributesSuffix } from "./structured-attributes.js";
 export { stripAttributesSuffix };
 
+// `normalizeAttributePairs` moved to ./structured-attributes.ts (issue #1989
 // PR2) beside `assemblePersistedBody` so the write path and the sealed
 // envelope composer share ONE assembly definition. Re-exported to keep the
 // public storage API stable for existing callers.
@@ -1164,6 +1270,7 @@ export function parseEntityFile(content: string, entitySchemas?: PluginConfig["e
     "aliases",
   ]);
 
+  // Header
   let name = "";
   let type = "other";
   let created = frontmatter.created ?? "";
@@ -1175,12 +1282,15 @@ export function parseEntityFile(content: string, entitySchemas?: PluginConfig["e
   const timeline: EntityTimelineEntry[] = [];
   const extraSections: Array<{ title: string; lines: string[] }> = [];
 
+  // Parse name from first heading
   const headingLine = lines.find((l) => l.startsWith("# "));
   if (headingLine) name = headingLine.slice(2).trim();
 
+  // Parse type
   const typeLine = lines.find((l) => l.startsWith("**Type:**"));
   if (typeLine) type = typeLine.replace("**Type:**", "").trim();
 
+  // Parse updated
   const updatedLine = lines.find((l) => l.startsWith("**Updated:**"));
   if (updatedLine) updated = updatedLine.replace("**Updated:**", "").trim();
   if (!updated) updated = frontmatter.updated ?? frontmatter.created ?? "";
@@ -1204,6 +1314,7 @@ export function parseEntityFile(content: string, entitySchemas?: PluginConfig["e
 
   const fallbackTimestamp = updated || created || "";
 
+  // Detect which section we're in
   let section = "";
   let currentExtraSection: { title: string; lines: string[] } | null = null;
   for (const line of lines) {
@@ -1244,6 +1355,7 @@ export function parseEntityFile(content: string, entitySchemas?: PluginConfig["e
         // Summary/synthesis is typically a paragraph after the heading, not a bullet.
         break;
       case "connected to": {
+        // Format: [[target-entity]] — relationship label
         // Drop the \s* after the dash and let (.+) capture the rest (trimmed
         // below). This removes the \s*/(.+) overlap that backtracks polynomially
         // (CodeQL js/polynomial-redos) while staying exactly equivalent to the
@@ -1256,6 +1368,7 @@ export function parseEntityFile(content: string, entitySchemas?: PluginConfig["e
         break;
       }
       case "activity": {
+        // Format: YYYY-MM-DD: note
         // Drop the \s* after the colon and let (.+) capture the rest (trimmed
         // below): removes the \s*/(.+) overlap (CodeQL js/polynomial-redos) and
         // stays exactly equivalent to the original, including whitespace-only
@@ -1430,6 +1543,7 @@ export function serializeEntityFile(
     }
     lines.push("");
   }
+  // Connected to (optional)
   if (entity.relationships.length > 0) {
     lines.push("## Connected to", "");
     for (const rel of entity.relationships) {
@@ -1437,6 +1551,7 @@ export function serializeEntityFile(
     }
     lines.push("");
   }
+  // Activity (optional)
   if (entity.activity.length > 0) {
     lines.push("## Activity", "");
     for (const act of entity.activity) {
@@ -1445,6 +1560,7 @@ export function serializeEntityFile(
     lines.push("");
   }
 
+  // Aliases (optional)
   if (entity.aliases.length > 0) {
     lines.push("## Aliases", "");
     for (const alias of entity.aliases) {
@@ -1507,6 +1623,7 @@ export function isValidBufferSurpriseEvent(value: unknown): value is BufferSurpr
   if (typeof v.surpriseScore !== "number" || !Number.isFinite(v.surpriseScore)) {
     return false;
   }
+  // Surprise is documented as a value in [0, 1] — reject out-of-range
   // rows at read time so they do not consume the caller's `limit`.
   if (v.surpriseScore < 0 || v.surpriseScore > 1) return false;
   if (typeof v.threshold !== "number" || !Number.isFinite(v.threshold)) return false;
@@ -1535,9 +1652,8 @@ export interface MemoryWriteResult {
 
 /**
  * Defensively parse the persisted per-fingerprint extraction retry state from
- * meta.json. Mirrors the tolerance of the `processedExtractionFingerprints`
- * loader: unknown/legacy shapes are dropped, never thrown on. Uses `in`/typeof
- * narrowing (no inline casts) so a malformed entry can't slip through typed.
+ * meta.json — unknown/legacy shapes are dropped, never thrown on. Uses
+ * `in`/typeof narrowing (no inline casts) so a malformed entry can't slip through.
  */
 function parseExtractionRetryStateEntries(raw: unknown): NonNullable<MetaState["extractionRetryState"]> {
   if (!Array.isArray(raw)) return [];
@@ -1550,14 +1666,16 @@ function parseExtractionRetryStateEntries(raw: unknown): NonNullable<MetaState["
     if (!("firstFailedAt" in entry) || typeof entry.firstFailedAt !== "string") continue;
     if (!("lastFailureClass" in entry)) continue;
     const cls = entry.lastFailureClass;
-    if (cls !== "provider_retryable" && cls !== "parse_empty" && cls !== "output_truncated" && cls !== "auth_config") continue;
+    if (cls !== "provider_retryable" && cls !== "parse_empty" && cls !== "output_truncated" && cls !== "auth_config" && cls !== "provider_permanent" && cls !== "local_llm_parse_rejected") continue;
     const lastFailureClass: ExtractionFailureClass = cls;
+    const pa = "permanentAttempts" in entry ? entry.permanentAttempts : undefined;
     valid.push({
       fingerprint: entry.fingerprint,
       attempts: entry.attempts,
       nextEligibleAt: entry.nextEligibleAt,
       firstFailedAt: entry.firstFailedAt,
       lastFailureClass,
+      permanentAttempts: Number.isFinite(pa) ? pa : undefined,
     });
   }
   return valid;
@@ -1588,6 +1706,7 @@ export interface WriteMemoryOptions {
   memoryKind?: MemoryFrontmatter["memoryKind"];
   expiresAt?: string;
   validAt?: string;
+  // Issue #1578 — bi-temporal ingestion provenance.  `observedAt` is the
   // ingestion time (when Remnic learned the fact); `eventTimeSource`
   // records whether `validAt` was resolved from an extracted expression
   // or assumed from the ingestion anchor.  Both validate on serialize.
@@ -1658,7 +1777,7 @@ export type SealedWriteExtras = Omit<
 >;
 
 export class StorageManager extends TombstoneBlockedCaptureIndexHost {
-  private knowledgeIndexCache: { result: string; builtAt: number } | null = null;
+  private knowledgeIndexCache: { scored: import("./types.js").ScoredEntity[]; builtAt: number; revision: number; keyId: string } | null = null;
   private readonly deletionRevisionStore: DeletionRevisionStore;
   private readonly casRevisions: CasRevisionHost;
   private artifactIndexCache: { memories: MemoryFile[]; loadedAtMs: number; writeVersion: number } | null = null;
@@ -1669,6 +1788,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   static readonly ARTIFACT_INDEX_CACHE_TTL_MS = 60_000; // 1 minute
   private static readonly artifactWriteVersionByDir = new Map<string, number>();
   private static readonly memoryStatusVersionByDir = new Map<string, number>();
+  private static readonly entityStatusVersionByDir = new Map<string, number>();
+  // Corpus version sentinel (issue #1902): bumped on every memory-FILE mutation
   // so the version-keyed hot-memories cache stays coherent across processes,
   // without touching memory-status (which would invalidate the entity cache on
   // every plain create). In-process fallback when the on-disk sentinel is
@@ -1678,6 +1799,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private static readonly entityMutationVersionByDir = new Map<string, number>();
   private static readonly secureStoreEntityCacheKeyIds = new WeakMap<Buffer, number>();
   private static nextSecureStoreEntityCacheKeyId = 1;
+  // In-process fallback for the cold-write sentinel (used when the disk file
   // is not accessible).  The canonical source of truth is state/cold-write.log.
   private static readonly coldWriteVersionByDir = new Map<string, number>();
 
@@ -1743,9 +1865,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    */
   private static readonly scopedCacheInvalidationByDir = new Map<string, boolean>();
 
+  // Module-level maps for readAllMemories() keyed by base directory, shared
   // across all StorageManager instances (static) so concurrent callers over
   // the same dir cooperate.
 
+  // Cache for readAllColdMemories() — keyed by cold root directory path.
   // Prevents an uncached full-tree directory scan on every structured-attribute
   // write (Finding UOGi, PR #402 round-6). Invalidated when cold-tier content
   // changes (via invalidateColdMemoriesCache) and expires after COLD_SCAN_CACHE_TTL_MS.
@@ -1761,6 +1885,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     { memories: MemoryFile[]; loadedAt: number; coldVersion: number; keyId: string }
   >();
 
+  // Cache for readQuestions() — avoids serially re-reading tens of thousands of
   // question files on every recall.  60-second TTL is intentionally short so that
   // newly written questions surface quickly.
   /** Read by storage/memory-read-store.ts (decomposition). */
@@ -1785,9 +1910,32 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private factHashIndexLoadPromise: Promise<ContentHashIndex> | null = null;
   private factHashIndexAuthoritative: boolean | null = null;
   private factHashIndexAuthoritativePromise: Promise<boolean> | null = null;
+  /** Counts `markFactHashIndexNotAuthoritative()` calls, so a rebuild that one of them overtook is not trusted. */
+  private factHashIndexInvalidations = 0;
+  /**
+   * Fact-ONLY hash membership (PR #2016 / issue #2474) lives on the shared
+   * `ContentHashIndex` fact-only partition (`addFact*` / `hasFact*` /
+   * `removeFactByHash`), not a parallel set here. The partition carries only
+   * `category === "fact"` hashes and is the sole source for
+   * `hasFactContentHash`, so an over-included non-fact body can never
+   * suppress a real fact candidate. In-memory only; never persisted — every
+   * authoritative corpus rebuild repopulates it via
+   * `ContentHashIndex.clear()` + `addFactByHash`.
+   */
   /** Optional lock/retry tuning for the fact-hash index cross-process lock (PR #2016; tests inject tight budgets). */
   factHashIndexLockOptions: ContentHashIndexLockOptions = {};
   private readonly secureAppendChains = new Map<string, Promise<void>>();
+  /**
+   * Cache of "is this file encrypted?" keyed by absolute path, VALIDATED by file
+   * identity (size + mtimeMs) — issue #1909 review round 10 finding 1. A prior
+   * design cached only a boolean and relied on this instance's own writes to
+   * invalidate it; a PEER process encrypting the file would not invalidate,
+   * leaving a stale `false` that made the append path write RAW bytes into an
+   * encrypted file (corruption). Now each entry records the (size, mtime) the
+   * classification was read at; `isEncryptedFileHeader` re-sniffs (header-only)
+   * whenever the on-disk identity no longer matches, so a foreign rewrite is
+   * detected. The whole-file read is still never performed.
+   */
   private readonly secureFileEncryptionSniffCache = new Map<
     string,
     { identity: { size: number; mtimeMs: number }; encrypted: boolean }
@@ -1835,7 +1983,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * OUTSIDE `stateDir`, so a data write always touches; a write under `stateDir`
    * is a pure state write and is skipped unless `touchStateWrites` is enabled.
    */
-  protected notifyCatalogWriteForPath(filePath: string): void {
+  notifyCatalogWriteForPath(filePath: string): void {
     if (!this.touchStateWrites && this.isStateFilePath(filePath)) return;
     this.notifyCatalogWrite();
   }
@@ -1846,6 +1994,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
   }
 
+  // ── Tombstone store (issue #1579) ───────────────────────────────────────
   // Instance-scoped (rule 11) + namespace-scoped (rule 42) tombstone index.
   // Lazily loaded from <stateDir>/tombstones.jsonl; invalidated together with
   // every other cache layer via invalidateAllMemoriesCache (rule 25).
@@ -1876,7 +2025,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * Set by the orchestrator after init/unlock; cleared on lock.
    * The key buffer is NEVER logged or serialized.
    */
-  private _secureStoreKey: Buffer | null = null;
+  _secureStoreKey: Buffer | null = null;
 
   /**
    * When true (and `_secureStoreKey` is non-null), new writes are
@@ -1923,7 +2072,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
     this._secureStoreKey = key;
     this._secureStoreEncryptOnWrite = encryptOnWrite;
-    invalidateAllForDir(this.baseDir);
+    forgetAllForDir(this.baseDir);
     this.invalidateKnowledgeIndexCache();
     this.secureFileEncryptionSniffCache.clear();
     this.behaviorSignalsKeyCache = null;
@@ -1950,6 +2099,19 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    */
   hotCacheKeyId(): string {
     return this._secureStoreKey === null ? "" : this.getEntityCacheSecureStoreKey();
+  }
+
+  /**
+   * Content-stable counterpart of `hotCacheKeyId()`: a sha256 fingerprint of
+   * the key bytes, so a persisted artifact can tell two keys apart across a
+   * restart — the `secure-store:key:N` id is a process-local sequence that a
+   * different key re-claims in a new process. Plaintext and locked stores
+   * share the "" namespace, same as `hotCacheKeyId()`.
+   */
+  secureStoreKeyFingerprint(): string {
+    return this._secureStoreKey === null
+      ? ""
+      : `secure-store:sha256:${createHash("sha256").update(this._secureStoreKey).digest("hex").slice(0, 24)}`;
   }
 
   /**
@@ -2019,7 +2181,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * (optional) or throws (required), so a keyless caller can never fabricate an
    * encrypted write.
    */
-  private resolveWriteKey(forceEncrypt = false): Buffer | null {
+  resolveWriteKey(forceEncrypt = false): Buffer | null {
     if (!forceEncrypt && !this._secureStoreEncryptOnWrite) return null;
     if (this._secureStoreKey !== null) return this._secureStoreKey;
     if (this._secureStoreRequired) {
@@ -2038,6 +2200,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private async snapshotBeforeWrite(filePath: string, trigger: VersionTrigger): Promise<void> {
     if (!this._versioningConfig || !this._versioningConfig.enabled) return;
     try {
+      // Use the secure-fs read path so the snapshot captures plaintext
       // regardless of whether the file is currently encrypted on disk.
       const existing = await readMaybeEncryptedFile(filePath, this._secureStoreKey, this.baseDir);
       await createPageVersion(filePath, existing, trigger, this._versioningConfig, log, undefined, this.baseDir);
@@ -2091,7 +2254,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private readonly hotMemoriesCacheEnabled: boolean;
 
   constructor(
-    private readonly baseDir: string,
+    readonly baseDir: string,
     private readonly entitySchemas?: PluginConfig["entitySchemas"],
     /**
      * Hot-memories result cache gate (issue #1902). When omitted, resolves to
@@ -2114,6 +2277,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       hotMemoriesCacheEnabledOverride ??
       StorageManager.hotMemoriesCacheDefaultByDir.get(baseDir) ??
       StorageManager.hotMemoriesCacheDefault;
+    // Load this store's alias table at construction (#1534): StorageManager
     // is created in a dozen places (namespace router, operator toolkit,
     // compounding engine, cold storage, ...) and most never call
     // loadAliases() explicitly — every creation path must still get the
@@ -2128,15 +2292,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    *  explicit `false` disables; `undefined` (e.g. a cast test config missing
    *  the field) leaves the cache on. */
   static setHotMemoriesCacheDefault(memoryDir: string, enabled: boolean | undefined, ttlMs?: number): void {
+    // Register per-dir so each orchestrator's config reaches every
     // StorageManager built over its own memory dir (Codex P2). The per-dir map
     // is authoritative for every registered dir.
     StorageManager.hotMemoriesCacheDefaultByDir.set(memoryDir, enabled !== false);
+    // TTL safety net: a finite, non-negative override wins (0 honored = disable).
     // Registered per-dir (Codex P2) so concurrent orchestrators with different
     // TTLs don't clobber each other.
     const ttlValid = typeof ttlMs === "number" && Number.isFinite(ttlMs) && ttlMs >= 0;
     if (ttlValid) {
       StorageManager.hotMemoriesCacheTtlByDir.set(memoryDir, ttlMs as number);
     }
+    // Seed the process-wide fallbacks (for UNregistered dirs) ONCE, from the
     // first registration only (issue #1902, Cursor Low). A later orchestrator
     // with a divergent config must not flip the fallback out from under the
     // first — that was a last-writer-wins race. First-writer is deterministic
@@ -2155,6 +2322,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    *  instances. Only an explicit `false` disables; `undefined` leaves it on. */
   static setScopedCacheInvalidationDefault(memoryDir: string, enabled: boolean | undefined): void {
     StorageManager.scopedCacheInvalidationByDir.set(memoryDir, enabled !== false);
+    setHotReuseAllowed(memoryDir, enabled !== false);
   }
 
   /** OKF `type` emission gate registrations per memory dir (issue #1946). */
@@ -2175,6 +2343,15 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
   }
 
+  /**
+   * The LIVE class object of this instance (issue #1809 review of the
+   * storage decomposition): extracted store modules must read/write the
+   * shared static caches (questionsCache, coldMemoriesCache, ...) through
+   * the SAME class binding the host methods use. Referencing the imported
+   * `StorageManager` symbol from a split bundle chunk can yield a second
+   * class copy with its own statics, split-braining the caches
+   * (resolveQuestion clears copy A while readQuestions reads copy B).
+   */
   get storageManagerClass(): typeof StorageManager {
     return this.constructor as typeof StorageManager;
   }
@@ -2209,9 +2386,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return this._identityContinuityStore;
   }
 
-  get dir(): string {
-    return this.baseDir;
-  }
+  get dir(): string { return this.baseDir; }
 
   private identityFilePath(workspaceDir: string, namespace?: string): string {
     const rawNamespace = typeof namespace === "string" ? namespace.trim() : "";
@@ -2220,9 +2395,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return path.join(workspaceDir, `IDENTITY.${safeNamespace}.md`);
   }
 
-  private versionFilePath(kind: SharedVersionKind): string {
-    return path.join(this.stateDir, `.${kind}-version.log`);
-  }
+  private versionFilePath(kind: SharedVersionKind): string { return path.join(this.stateDir, `.${kind}-version.log`); }
 
   private bumpSharedVersion(kind: SharedVersionKind, fallbackMap: Map<string, number>): number {
     const filePath = this.versionFilePath(kind);
@@ -2248,19 +2421,34 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
   }
 
-  protected bumpMemoryStatusVersion(): void {
+  protected bumpMemoryStatusVersion(changedPath?: string): void {
     this.bumpSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
-    // after status/lifecycle/bulk mutations (#1902); invalidateAllForDir
-    // below drops the hot layer locally.
+    // Corpus sentinel too: peers rescan after status/lifecycle/bulk mutations
+    // (#1902); invalidateAllForDir below stops serving the hot layer locally.
     this.bumpSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
-    // (supersede, archiveMemories, writeEntity, commitment cleanup) never
-    // call invalidateAllMemoriesCache; the TTL-based QMD caches need this
-    // eager clear.
-    invalidateAllForDir(this.baseDir);
+    // Invalidation chokepoint (#1535): several status mutations (supersede,
+    // archiveMemories, commitment cleanup) never call invalidateAllMemoriesCache;
+    // the TTL-based QMD caches need this eager clear.
+    invalidateForChangedFile(this.baseDir, changedPath, invalidateAllForDir);
   }
 
-  getMemoryStatusVersion(): number {
-    return this.readSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
+  /** An entity file changed. Memory-status moves for the entity views keyed on it, but no memory file did. */
+  protected bumpEntityStatusVersion(): void {
+    if (StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) === false) return this.bumpMemoryStatusVersion();
+    this.bumpSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
+    this.bumpSharedVersion("entity-status", StorageManager.entityStatusVersionByDir);
+    invalidateForScope(this.baseDir, "entity-write");
+  }
+
+  getMemoryStatusVersion(): number { return this.readSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir); }
+
+  /**
+   * Memory-status bumps that entity writes did not cause. A process that does not
+   * record entity bumps, or a read between the two, can only make this look newer.
+   */
+  getMemoryLifecycleVersion(): number {
+    const entityBumps = this.readSharedVersion("entity-status", StorageManager.entityStatusVersionByDir);
+    return this.getMemoryStatusVersion() - entityBumps;
   }
 
   /**
@@ -2281,9 +2469,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * version-keyed hot cache stays coherent across processes, WITHOUT
    * invalidating the version-keyed entity cache on every plain fact create.
    */
-  getMemoryCorpusVersion(): number {
-    return this.readSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
-  }
+  getMemoryCorpusVersion(): number { return this.readSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir); }
 
   /**
    * Bump only — NOT invalidateAllForDir (that would drop the very hot
@@ -2316,6 +2502,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       const produced = statSync(filePath).size;
       StorageManager.memoryCorpusVersionByDir.set(this.baseDir, produced);
       if (opts?.indexedText !== false && !entityMentionEpoch.suppressed()) entityMentionEpoch.bump(this.baseDir);
+      // Exclusive iff exactly our single byte landed between the two stats.
       return { produced, exclusive: produced === before + 1 };
     } catch {
       const next = (StorageManager.memoryCorpusVersionByDir.get(this.baseDir) ?? 0) + 1;
@@ -2366,6 +2553,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   async writeWearableDayTranscript(sourceId: string, date: string, serialized: string): Promise<void> {
     const targetPath = this.wearableTranscriptPath(sourceId, date);
+    // writeMaybeEncryptedFile handles mkdir + atomic temp→rename.
     await this.writeStorageSecureFile(targetPath, serialized);
   }
 
@@ -2455,8 +2643,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     attributeUpdates: Record<string, string>,
     confidence?: number
   ): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((entry) => entry.frontmatter.id === id);
+    const memory = await this.getMemoryById(id);
     if (!memory) return false;
     if (memory.frontmatter.status !== "pending_review") return false;
     if (memory.frontmatter.verificationState === "disputed") return false;
@@ -2483,8 +2670,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * supersession own active-row retirement).
    */
   async demoteWearableMemory(id: string, attributeUpdates: Record<string, string>): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((entry) => entry.frontmatter.id === id);
+    const memory = await this.getMemoryById(id);
     if (!memory) return false;
     if (memory.frontmatter.status !== "pending_review") return false;
     return this.writeMemoryFrontmatter(memory, {
@@ -2520,7 +2706,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
     return filePath;
   }
-  private readStorageSecureFile(filePath: string): Promise<string> {
+  public readStorageSecureFile(filePath: string): Promise<string> {
     return readMaybeEncryptedFile(filePath, this._secureStoreKey, this.baseDir);
   }
   async readDependencyPropagationQueueFile(filePath: string): Promise<string> {
@@ -2543,7 +2729,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     );
     return this.writeStorageSecureFile(target, content);
   }
-  protected writeStorageSecureFile(
+  public writeStorageSecureFile(
     filePath: string,
     content: string | Buffer,
     forceEncrypt = false,
@@ -2552,6 +2738,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     assertNotOkfReservedBasename(filePath);
     const writeKey = this.resolveWriteKey(forceEncrypt);
     return writeMaybeEncryptedFile(filePath, content, writeKey, secureOptions ?? {}, this.baseDir).then(() => {
+      // No manual sniff-cache update needed (issue #1909 round 10): this rewrite
       // changes the file's (size, mtime), so isEncryptedFileHeader re-sniffs on
       // the next append when its identity check misses. Identity validation also
       // covers PEER rewrites that this hook never sees.
@@ -2760,7 +2947,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     );
   }
 
-  private async appendStorageSecureFile(filePath: string, content: string): Promise<void> {
+  async appendStorageSecureFile(filePath: string, content: string): Promise<void> {
     const previous = this.secureAppendChains.get(filePath) ?? Promise.resolve();
     const current = previous.catch(() => undefined).then(() => this.appendStorageSecureFileUnlocked(filePath, content));
     const next = current.catch(() => undefined);
@@ -2822,6 +3009,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     await mkdir(path.dirname(filePath), { recursive: true });
     if (writeKey === null) {
       try {
+        // Header-only sniff (issue #1909): reads at most MAGIC_HEADER_SIZE bytes
         // instead of the whole target file (a lifecycle ledger can grow to
         // hundreds of MB on a large corpus) to decide "is this encrypted?". A
         // plaintext append below cannot flip the classification, so a cached
@@ -2835,19 +3023,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       } catch (err) {
         if (!isErrnoCode(err, "ENOENT")) throw err;
       }
-      // (size, mtime)-identity-validated (issue #1909 round 10), so a PEER
-      // process that encrypted this file since our last sniff is detected on the
-      // stat above and re-sniffed — we will NOT append raw bytes into an
-      // encrypted body. A residual sub-call TOCTOU (a peer encrypts between this
-      // stat and the appendFile below) is inherent to any check-then-act and is
-      // out of scope; the identity check closes the long-lived stale-cache hole.
+      // Plaintext append does not touch the header. isEncryptedFileHeader is now
+      // (size, mtime)-identity-validated (issue #1909 round 10): a PEER process that
+      // encrypted this file since our last sniff is detected on the stat above and
+      // re-sniffed — we will NOT append raw bytes into an encrypted body. A residual
+      // sub-call TOCTOU (a peer encrypts between the stat and the appendFile) is
+      // inherent to check-then-act; the identity check closes the stale-cache hole.
       await appendFile(filePath, content, "utf-8");
       this.notifyCatalogWriteForPath(filePath);
       return;
     }
 
-    // has no append primitive, so this inherently decrypts + concatenates +
-    // rewrites the whole file. Only the plaintext-path sniff read was wasteful.
+    // Encrypted-store branch (issue #1909, known limitation): appends decrypt + concatenate + rewrite the whole file; only the sniff read was wasteful.
     let existing = "";
     try {
       existing = await this.readStorageSecureFile(filePath);
@@ -2857,7 +3044,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     await writeMaybeEncryptedFile(filePath, `${existing}${content}`, writeKey, {}, this.baseDir);
     this.notifyCatalogWriteForPath(filePath);
   }
-  private get stateDir(): string {
+  get stateDir(): string {
     return path.join(this.baseDir, "state");
   }
   private get offlineSyncDigestCachePath(): string {
@@ -2866,6 +3053,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private get entitySynthesisQueuePath(): string {
     return path.join(this.stateDir, "entity-synthesis-queue.json");
   }
+  // ── Tombstone store access (issue #1579) ─────────────────────────────────
   /**
    * The on-disk tombstone log path. Lives under `<stateDir>/tombstones.jsonl`
    * so it is co-located with the fact-hash index and encrypted at rest when
@@ -2890,6 +3078,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     namespace: string;
   }): void {
     this.tombstonesConfig = { ...config };
+    // Reset the store so the next access rebuilds with the new options.
     if (this.tombstoneStore) {
       this.tombstoneStore.invalidate();
       this.tombstoneStore = null;
@@ -2904,6 +3093,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       semanticThreshold: this.tombstonesConfig.semanticThreshold,
       hashContent: ContentHashIndex.computeHash,
       normalizeText: ContentHashIndex.normalizeContent,
+      // Corpus-path + source-content caches are scoped to one ledger revision
       // so a peer-appended legacy row is verified on the next staleness reload
       // (issue #2367). Implementation lives in storage/tombstone-migration-sources.ts.
       sourceContentsForMemoryIds: createTombstoneMigrationSourceContents({
@@ -2936,6 +3126,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    */
   getTombstoneStore(): Promise<TombstoneStore> {
     if (this.tombstoneStore) {
+      // The store owns the staleness probe + reload (#1579): on a cached hit it
       // stats its own file and, if a peer process appended, invalidates + reloads
       // in place. We await it so the chokepoint's lookup always sees a fresh index.
       const cached = this.tombstoneStore;
@@ -2987,10 +3178,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (!this.tombstonesConfig.enabled) return null;
     try {
       const store = await this.getTombstoneStore();
+      // Chokepoint citation strip (#1579 review): both the exact-tier hash
       // and the normalized-text tier must match re-extraction, which hashes
       // the citation-stripped contentHashSource. Idempotent on pre-stripped
       // text (e.g. recordSupersession).
       const strippedRawContent = stripCitationForTemplate(input.rawContent, this.citationTemplate, this.citationTemplateHistory);
+      // Canonicalization + post-append recheck (#2213) live in the helper.
       return await entityRefs.appendCanonicalizedTombstone(
         this.stateDir,
         input,
@@ -3057,6 +3250,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (!this.tombstonesConfig.enabled) return 0;
     const store = await this.getTombstoneStore();
     const all = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
+    // Pure projection (lifecycle/tombstones.ts) keeps this method thin (#1520).
     const retired = collectRetiredMemoriesForRebuild(all, {
       stripCitation: (text) => stripCitationForTemplate(text, this.citationTemplate, this.citationTemplateHistory),
       supersessionKeysForFact,
@@ -3065,6 +3259,33 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
   protected markFactHashIndexNotAuthoritative(): void {
     this.factHashIndexAuthoritative = false;
+    this.factHashIndexInvalidations += 1;
+    withdrawFactHashIndex(this.baseDir);
+  }
+  /** The state of the store and the settings a rebuild of the fact-hash index depends on; null without a version to go by. */
+  private factHashIndexBasis(): string | null {
+    if (this.getMemoryCorpusVersion() === 0) return null;
+    return JSON.stringify([this.getCorpusScanVersion(), this.hotCacheKeyId(), this.citationTemplate, this.citationTemplateHistory]);
+  }
+  /** What `readAllColdMemories` would serve from its cache now. */
+  private servedColdRead(): ServedCorpus["cold"] {
+    const cold = StorageManager.coldMemoriesCache.get(this.resolveTierRootDir("cold"));
+    if (cold?.keyId !== this.hotCacheKeyId() || cold.coldVersion !== this.readColdWriteVersion()) return null;
+    return Date.now() - cold.loadedAt < StorageManager.COLD_SCAN_CACHE_TTL_MS ? cold.memories : null;
+  }
+  /** On the first use: take the index another storage object of this store has rebuilt, if a rebuild would end with the same. */
+  private async takeOverFactHashIndex(): Promise<boolean> {
+    if (this.factHashIndex || this.factHashIndexLoadPromise) return false;
+    const offer = await findFactHashIndexOffer(this.baseDir);
+    // No pause from here on: what is checked now still holds when the index is in use.
+    // Meanwhile a lookup may have started to load an index of its own, which others then hold.
+    if (!offer || this.factHashIndex || this.factHashIndexLoadPromise) return false;
+    const index = this.createContentHashIndex();
+    const served = { hot: servedHotRead(this), cold: this.servedColdRead() };
+    if (!fillFromOffer(this.baseDir, offer, this.factHashIndexBasis(), served, index)) return false;
+    this.factHashIndex = index;
+    this.factHashIndexAuthoritative = true;
+    return true;
   }
   protected tombstoneBlockedCaptureIndexOptions(): TombstoneBlockedCaptureIndexOptions {
     return {
@@ -3148,6 +3369,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
   private async ensureFactHashIndexAuthoritative(): Promise<boolean> {
     if (this.factHashIndexAuthoritative === true) {
+      // PR #2016 review: authority is NOT permanent. A peer process can advance
       // the durable fact-hash index after our rebuild, leaving our in-memory
       // snapshot stale but still flagged authoritative — so a dedup MISS is
       // wrongly trusted and a duplicate active memory is written. Gate the fast
@@ -3166,6 +3388,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
     this.factHashIndexAuthoritative = false;
     this.factHashIndexAuthoritativePromise = (async () => {
+      // ALWAYS rebuild the index from the durable corpus on first use per
       // process, preserving the #2016 crash/restart invariant. Markerless
       // legacy indexes additionally require body-derived hashes because their
       // frontmatter.contentHash values may use the old normalizer.
@@ -3174,6 +3397,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // used by reconcile saves, so migration cannot overwrite a peer's newer
       // additions with an unlocked write.
       //
+      // PR #2016 (findings 1-2): bounded-retry the LOCKED rebuild so transient
       // contention (a peer mid reconcile-save) clears within a short budget
       // instead of surrendering authority on the first miss. Each attempt uses
       // the same non-reentrant, bounded-wait file lock, so it can never deadlock
@@ -3181,22 +3405,34 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // non-authoritative: getAuthoritativeFactHashIndex() fails explicitly and
       // hasFactContentHash()/isFactContentHashAuthoritative() fall back to the
       // durable corpus so a stale loaded snapshot never answers as current.
+      if (await this.takeOverFactHashIndex()) return true;
       const factHashIndex = await this.getFactHashIndex();
       const maxAttempts = this.factHashIndexLockOptions.retryMaxAttempts ?? FACT_HASH_INDEX_REBUILD_MAX_ATTEMPTS;
       const baseMs = this.factHashIndexLockOptions.retryBaseMs ?? FACT_HASH_INDEX_REBUILD_RETRY_BASE_MS;
       let published = false;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        published = await factHashIndex.rebuildUnderLock(() =>
-          this.rebuildFactHashIndexFromCorpus(factHashIndex)
-        );
+        const invalidations = this.factHashIndexInvalidations;
+        const [basis, changeCount] = [this.factHashIndexBasis(), factHashIndex.changeCount];
+        let corpus: CorpusIdentity | null = null;
+        const rebuilt = await factHashIndex.rebuildUnderLock(async () => {
+          corpus = await this.rebuildFactHashIndexFromCorpus(factHashIndex);
+        });
+        // The memory behind an invalidation that ran during the rebuild may be
+        // missing from the list the rebuild read, so that rebuild is not trusted.
+        published = rebuilt && invalidations === this.factHashIndexInvalidations;
+        if (published && basis !== null && corpus !== null) {
+          offerFactHashIndex(this.baseDir, { index: new WeakRef(factHashIndex), basis, corpus, changeCount });
+        }
         if (published || attempt === maxAttempts - 1) break;
+        if (rebuilt) continue;
         const wait = Math.min(baseMs * 2 ** attempt, CONTENT_HASH_INDEX_RETRY_MAX_DELAY_MS);
         await new Promise<void>((resolve) => setTimeout(resolve, wait));
       }
       this.factHashIndexAuthoritative = published;
       if (!published) {
         log.warn(
-          `ensureFactHashIndexAuthoritative: fact-hash index lock unavailable after ${maxAttempts} attempt(s); ` +
+          `ensureFactHashIndexAuthoritative: no trusted rebuild of the fact-hash index in ${maxAttempts} attempt(s), ` +
+            `the lock was unavailable or the index was invalidated during the rebuild; ` +
             `index left non-authoritative (reads verify against the durable corpus; next use retries the locked rebuild)`
         );
       }
@@ -3210,10 +3446,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * Repopulate `factHashIndex` in memory from the durable HOT+COLD corpus. Runs
    * WHILE the per-index cross-process lock is held (see
    * ContentHashIndex.rebuildUnderLock, which publishes the rebuilt set); this
-   * method itself never writes to disk.
+   * method itself never writes to disk. Returns which records it has indexed.
    */
-  private async rebuildFactHashIndexFromCorpus(factHashIndex: ContentHashIndex): Promise<void> {
+  private async rebuildFactHashIndexFromCorpus(factHashIndex: ContentHashIndex): Promise<CorpusIdentity | null> {
     factHashIndex.clear();
+    // Fact-ONLY membership is rebuilt in lockstep (PR #2016 / issue #2474):
     // hasFactContentHash reads the index's fact-only partition, never the
     // category-agnostic shared set, so an over-included non-fact body can
     // never satisfy a fact-hash check. `factHashIndex.clear()` above cleared
@@ -3221,49 +3458,21 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // in-process writeMemory that adds a fact hash during the corpus-read
     // awaits survives publication (PR #2016 thread SDzOT), exactly as the
     // shared index preserves by mutating its `hashes` set in place.
+    // #1909 review round 14: index the HOT and COLD tiers together. A fact or
     // procedure demoted to cold/ is still active and its content-hash must
     // survive the corpus rebuild, or a restart would drop the hash and let the
     // next extraction re-create the demoted memory. Matches the hot+cold union
     // that removeFactContentHashesForMemories already reconciles against.
-    const existing = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    let legacyRecovered = 0;
-    for (const memory of existing) {
-      // SHARED across EVERY registered write category. persistExtraction calls
-      // addContentHashDedup for every writeCategory it persists — fact,
-      // procedure, preference, decision, commitment, correction, and any other
-      // extracted category — into THIS one index. A rebuild restricted to
-      // fact+procedure dropped every other category's hash on restart, so the
-      // next extraction re-created identical active preference/decision/
-      // commitment memories (the retired fact-hashes.txt load used to preserve
-      // them). Index every active memory regardless of category so the corpus
-      // rebuild covers the full registration surface. Over-inclusion is safe:
-      // the dedup consumers (hasContentHashDedup in persistExtraction, the
-      // explicit-capture negative pre-filter) confirm a hash hit with a
-      // same-category corpus scan before dropping anything, so a surplus hash
-      // only costs a scan — it can never wrongly suppress a write. Procedures
-      // keep their round-13 behaviour: they carry no frontmatter contentHash
-      // (writeMemory sets it only for facts), so they fall through to the
-      // citation-strip reconstruction below, hashing the stored persist body
-      // (title + steps) exactly as buildProcedurePersistBody registered it.
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      const hashes = this.corpusRegisteredHashes(memory);
-      if (hashes.length === 0) {
-        legacyRecovered++;
-        continue;
-      }
-      for (const hash of hashes) {
-        if (memory.frontmatter.category === "fact") {
-          factHashIndex.addFactByHash(hash);
-        } else {
-          factHashIndex.addByHash(hash);
-        }
-      }
-    }
+    const { memories: existing, identity } = await readIdentifiedCorpus(this, () => this.servedColdRead());
+    const legacyRecovered = await addCorpusHashesToIndex(factHashIndex, existing, (memory) =>
+      this.corpusRegisteredHashes(memory)
+    );
     if (legacyRecovered > 0) {
       log.info(
         `ensureFactHashIndexAuthoritative: skipped ${legacyRecovered} legacy memory(ies) with no contentHash in frontmatter`
       );
     }
+    return identity;
   }
   private storedContentIdentityCandidates(content: string): string[] {
     return storedContentIdentityCandidates(content, (value) =>
@@ -3491,6 +3700,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     await mkdir(this.identityAuditsMonthlyDir, { recursive: true });
     await mkdir(path.join(this.baseDir, "config"), { recursive: true });
     await this.entityCanonicalIdMigration.begin(options.waitForEntityMigration !== false, this.entitiesDir);
+    // Activate the corpus sentinel at setup (issue #1902, Cursor Medium): an
     // existing corpus predating this feature has a size-0/absent sentinel, which
     // getCachedMemories treats as a miss — so a read-heavy workload would never
     // engage the hot cache until the first mutation bumped it. The daemon calls
@@ -3572,6 +3782,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const validAt = normalizeMemoryWriteTimestamp("validAt", options.validAt);
     const observedAt = normalizeMemoryWriteTimestamp("observedAt", options.observedAt);
 
+    // Auto-set TTL for speculative memories
     let expiresAt: string | undefined;
     if (typeof options.expiresAt === "string" && options.expiresAt.length > 0) {
       expiresAt = options.expiresAt;
@@ -3612,6 +3823,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (options.status !== undefined) {
       fm.status = options.status;
     }
+    // Consolidation provenance (issue #561 PR 2).  Fields are independent
     // at the storage layer:
     //   - `derivedFrom: []` → coerced to undefined so we never emit the
     //     invalid `derived_from: []` form the write validator rejects.
@@ -3627,9 +3839,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (options.derivedVia !== undefined) {
       fm.derived_via = options.derivedVia;
     }
+    // Faithfulness gate frontmatter (issue #1576).
     if (options.faithfulness !== undefined) {
       fm.faithfulness = options.faithfulness;
     }
+    // Claim-level provenance (issue #1575 PR 2). Wire through to frontmatter
     // so verified spans survive extraction → storage → memory_get end-to-end.
     if (options.sources !== undefined) {
       fm.sources = options.sources;
@@ -3642,6 +3856,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
     if (options.origin !== undefined) fm.origin = parseOriginClass(options.origin);
     if (options.subject !== undefined) fm.subject = options.subject;
+    // Assemble the persisted body (attribute-suffix enrichment + combined
     // sanitize) via the SHARED helper — the sealed-envelope composer uses the
     // same one, so the two write paths cannot diverge (issue #1989 PR2).
     const sanitized = assemblePersistedBody(content, options.structuredAttributes);
@@ -3658,6 +3873,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       fm.toolScoped = true;
     }
 
+    // Persist the raw-content dedup hash on the frontmatter so archive and
     // consolidation paths can remove the correct hash from ContentHashIndex
     // regardless of what citation format (if any) has been appended to the
     // stored body. Mirrors the logic in the fact-hash-index update below.
@@ -3671,6 +3887,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       factHashSourceForTombstone = hashSource;
     }
 
+    // ── Non-resurrection chokepoint (issue #1579) ────────────────────────
     // A match persists the fact as pending_review + blockedBy — VISIBLE,
     // never a silent drop (rule 34) — and skips active dedup registration
     // (rule 44). Pre-gate revalidation (#2213): re-resolve from the caller's
@@ -3682,6 +3899,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     let tombstoneBlocked = false;
     let gateRef: string | undefined;
     let statusBeforeBlock: MemoryFrontmatter["status"];
+    // Re-run after journal moves that change the final entityRef.
     const applyTombstoneGate = async (): Promise<void> => {
       if (tombstoneBlocked) {
         if (fm.entityRef === gateRef) return;
@@ -3771,10 +3989,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       ],
     });
     if (category === "fact" && !tombstoneBlocked) {
+      // Rule 44 (#1579): only active (un-blocked) facts enter the hash
       // index — a blocked entry would silently ban the content on the next
       // extraction.
       try {
         const factHashIndex = await this.getFactHashIndex();
+        // Index the caller's contentHashSource (raw fact text before
         // citation annotation) when provided, so hasFactContentHash(rawFact)
         // matches subsequent extractions; else the sanitized persisted body.
         const hashText =
@@ -3782,6 +4002,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
             ? sanitizeMemoryContent(options.contentHashSource).text
             : sanitized.text;
         factHashIndex.addFact(hashText);
+        // Gate only the flush (issue #1909): the `.add(...)` above already set
         // dirty=true. When the caller defers, it owns the batch save
         // (extraction persist -> saveContentHashIndexes()). Single-write callers
         // (explicit capture, import, wearable, native writes) flush immediately —
@@ -3791,6 +4012,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         // locked rebuild/reconcile and drop this durable fact from the index.
         if (!options.deferHashIndexSave) {
           await factHashIndex.saveMergingWithDisk();
+          // A locked reconcile that times out defers to an unref'd background
           // retry and returns WITHOUT publishing (dirty retained). A single-write
           // caller must not observe that as durable (PR #2016 thread SD7Tk):
           // drain the deferred retry inline so the addition lands on disk (or
@@ -3832,6 +4054,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const authoritative = await this.ensureFactHashIndexAuthoritative();
     const sanitized = sanitizeMemoryContent(content);
     const hash = ContentHashIndex.computeHash(sanitized.text);
+    // Fact-ONLY answer (PR #2016). The shared content-hash index is
     // category-agnostic — the round-15 authoritative rebuild indexes EVERY
     // active category and addContentHashDedup registers all of them — so it
     // cannot tell a FACT from an unrelated preference/decision/note/moment with
@@ -3854,12 +4077,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   private async factContentHashPresentInCorpus(targetHash: string): Promise<boolean> {
     const existing = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    for (const memory of existing) {
-      if (memory.frontmatter.category !== "fact") continue;
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      if (this.corpusRegisteredHashes(memory).includes(targetHash)) return true;
-    }
-    return false;
+    return await corpusHasActiveFactHash(existing, targetHash, (memory) => this.corpusRegisteredHashes(memory));
   }
 
   private factContentHashesForRemoval(memory: MemoryFile): string[] {
@@ -3909,6 +4127,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * creates a second active fact. No-op for non-facts or inactive facts.
    */
   async restoreFactHashAfterApproval(memoryId: string): Promise<void> {
+    // Cold-aware (issue #2330 round N+13 C): hot-only scans missed cold/ targets.
     const memory = await this.getMemoryByIdIncludingArchived(memoryId);
     if (!memory) return;
     await this.addActiveFactContentHash(memory);
@@ -3946,23 +4165,17 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
     if (removedHashes.size === 0) return;
 
-    const remainingActiveHashes = new Set<string>();
-    const remainingMemories = [...(await this.readAllMemories()), ...(await this.readAllColdMemories())];
-    for (const memory of remainingMemories) {
-      if (memory.frontmatter.category !== "fact") continue;
-      if (removedIds.has(memory.frontmatter.id)) continue;
-      if (inferMemoryStatus(memory.frontmatter, memory.path) !== "active") continue;
-      for (const hash of this.factContentHashesForRemoval(memory)) {
-        remainingActiveHashes.add(hash);
-      }
-    }
-
-    for (const hash of removedHashes) {
-      if (!remainingActiveHashes.has(hash)) {
-        factHashIndex.removeByHash(hash);
-        factHashIndex.removeFactByHash(hash);
-      }
-    }
+    const settled = await removeFactHashesNoActiveFactHolds({
+      factHashIndex,
+      readCorpus: async () => [...(await this.readAllMemories()), ...(await this.readAllColdMemories())],
+      rebuildEnded: () => this.ensureFactHashIndexAuthoritative(),
+      removedIds,
+      removedHashes,
+      registeredHashes: (memory) => this.corpusRegisteredHashes(memory),
+    });
+    // A rebuild overtook every scan: let the next use rebuild from the store.
+    if (!settled) this.markFactHashIndexNotAuthoritative();
+    // PR #2016 thread SDzOP: serialize the removal with the per-index lock via
     // the removal-aware reconcile, never the unlocked whole-file save(). The
     // unlocked overwrite republished this instance's stale in-memory set,
     // silently clobbering a concurrent extraction's appended hash; the reconcile
@@ -4071,6 +4284,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       relatedMemoryIds: options.sourceMemoryId ? [options.sourceMemoryId] : [],
     });
     this.bumpArtifactWriteVersion();
+    // Always invalidate on write. This avoids stale mixed snapshots when multiple
     // processes share the same memoryDir and write concurrently.
     this.artifactIndexCache = null;
     return id;
@@ -4188,20 +4402,20 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return memories;
   }
 
+  private cachedActiveMemories(): MemoryFile[] | null {
+    if (!this.hotMemoriesCacheEnabled) return null;
+    return getCachedMemories(this.baseDir, this.getMemoryCorpusVersion(), this.hotCacheKeyId(), this.hotCacheTtlMs());
+  }
+
   async readAllMemories(options?: CorpusReadOptions): Promise<MemoryFile[]> {
     checkCorpusReadAbort(options);
+    // A raw-free read must not join or publish the shared cache: those entries
     // keep the file text, and publishing the raw-free objects would strip it
     // for every later caller.
     if (options?.retainRaw === false) return this._readAllMemoriesFromDisk(options);
-    if (this.hotMemoriesCacheEnabled) {
-      const cached = getCachedMemories(
-        this.baseDir,
-        this.getMemoryCorpusVersion(),
-        this.hotCacheKeyId(),
-        this.hotCacheTtlMs()
-      );
-      if (cached !== null) return this.rememberMemorySnapshots(cached);
-    }
+    const cached = this.cachedActiveMemories();
+    if (cached !== null) return this.rememberMemorySnapshots(cached);
+    // Snapshot the secure-store key identity ONCE (issue #1902, Codex Medium):
     // hotCacheKeyId() can change mid-scan if setSecureStoreKey(null/other) runs
     // during the await. Recomputing it at publish time would store K-decrypted
     // results under the new ""/other identity, letting a locked/differently-keyed
@@ -4209,37 +4423,53 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // The in-flight slot get/set/delete also key on this snapshot so a mid-scan
     // key change can't orphan the slot registered under the old identity.
     const keyId = this.hotCacheKeyId();
-    const inFlight = attachInFlightReader(this.baseDir, keyId, options?.abortSignal);
-    if (inFlight) {
-      // on it, and its departure counts: if it was the last waiter the scan is
-      // cancelled (issue #2307 review).
-      try {
-        return this.rememberMemorySnapshots(
-          await raceAbort(inFlight.read, options?.abortSignal, "corpus read aborted"),
-        );
-      } finally {
-        inFlight.waiter.leave();
-      }
-    }
+    const joined = await this.tryJoinInFlight(keyId, options);
+    if (joined !== null) return joined;
+    const served = await serveHotMemoriesValidated(this, options?.abortSignal);
+    if (served !== null) return this.rememberMemorySnapshots(served);
+    // COS-825 round-5 re-probe: cold bursts all pass the first probe before validation yields.
+    const rejoined = await this.tryJoinInFlight(keyId, options);
+    if (rejoined !== null) return rejoined;
 
-    // Sole-waiter cancellation lives with the registry that decides whether this
-    // scan is still cancellable at all — see `beginCoalescedScan` (issue #2307).
+    // Sole-waiter cancellation lives with the registry that decides whether this scan is
+    // still cancellable at all — see `beginCoalescedScan` (issue #2307).
     const scan = beginCoalescedScan(this.baseDir, keyId, options?.abortSignal);
     const readPromise = (async (): Promise<MemoryFile[]> => {
       const version = this.getMemoryCorpusVersion();
-      const memories = await this._readAllMemoriesFromDisk({ abortSignal: scan.scanSignal });
-      // during the scan. The version guard prevents clobbering a newer patched +
-      // re-keyed entry; the keyId guard prevents publishing this key's decrypted
-      // corpus under a since-changed identity (Codex Medium, #1902). A cancelled
-      // scan never arrives here — the checkpoints throw — so a partial corpus is
-      // never published.
-      if (this.hotMemoriesCacheEnabled && this.getMemoryCorpusVersion() === version && this.hotCacheKeyId() === keyId) {
-        setCachedMemories(this.baseDir, memories, version, keyId, this.hotCacheTtlMs());
-      }
+      const snapshot: HotCacheStatsSnapshot | undefined = this.isHotCacheEnabled() ? beginScanSnapshot(this.baseDir) : undefined;
+      // COS-825 follow-up: seed the scan with the previous stamped entry so
+      // unchanged files reuse their already-parsed records instead of a second
+      // full copy. Only entries with a stat snapshot can vouch a record — and
+      // an entry past its TTL NEVER feeds reuse: the TTL is the recovery bound
+      // for edits that preserve size and mtime, so an expired entry forces the
+      // full re-parse (getHotCacheEntry does not age-check; the version
+      // mismatch exits getVersionedCacheEntry before its TTL eviction).
+      const previous = snapshot ? getHotCacheEntry(this.baseDir, keyId) : null;
+      const ttlMs = this.hotCacheTtlMs();
+      const reuse: HotCacheReuseSource | null =
+        previous && (ttlMs <= 0 || Date.now() - previous.loadedAt <= ttlMs)
+          ? { memories: previous.memories, stats: previous.stats, loadedAt: previous.loadedAt, reused: 0 }
+          : null;
+      const memories = await this._readAllMemoriesFromDisk(
+        { abortSignal: scan.scanSignal },
+        snapshot,
+        reuse ?? undefined,
+      );
+      // Reused records keep the previous entry's loadedAt so one real re-read
+      // still happens per TTL; a scan that reused nothing is a full real read.
+      await publishCorpusAfterScan(
+        this,
+        memories,
+        version,
+        keyId,
+        snapshot,
+        reuse && reuse.reused > 0 ? reuse.loadedAt : undefined,
+      );
       return memories;
     })();
     scan.arm(readPromise);
     try {
+      // The starter races its own signal too. Refcounting means a sole waiter's
       // abort rejects the scan itself, but while another reader keeps the scan
       // alive the starter would otherwise sit here and be handed the full corpus
       // after cancelling — the joiner path's contract, applied symmetrically
@@ -4252,6 +4482,17 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     } finally {
       scan.leave();
       deleteInFlightRead(this.baseDir, keyId, readPromise);
+    }
+  }
+
+  /** Join an in-flight corpus scan if one exists (null = caller starts the scan); joins precede COS-825 validation. */
+  private async tryJoinInFlight(keyId: string, options?: CorpusReadOptions): Promise<MemoryFile[] | null> {
+    const inFlight = attachInFlightReader(this.baseDir, keyId, options?.abortSignal);
+    if (!inFlight) return null;
+    try {
+      return this.rememberMemorySnapshots(await raceAbort(inFlight.read, options?.abortSignal, "corpus read aborted"));
+    } finally {
+      inFlight.waiter.leave();
     }
   }
 
@@ -4288,10 +4529,11 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   static clearAllStaticCaches(): void {
     entityMentionEpoch.reset();
     clearInFlightReads();
-    StorageManager.questionsCache.clear();
+    clearQuestionsCacheAndRefreshes(StorageManager.questionsCache);
     StorageManager.coldMemoriesCache.clear(); // also wipe the cold-scan TTL cache
     StorageManager.artifactWriteVersionByDir.clear();
     StorageManager.memoryStatusVersionByDir.clear();
+    StorageManager.entityStatusVersionByDir.clear();
     StorageManager.memoryCorpusVersionByDir.clear();
     StorageManager.entityMutationVersionByDir.clear();
     StorageManager.coldWriteVersionByDir.clear();
@@ -4302,6 +4544,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     StorageManager.hotMemoriesCacheTtlMs = 60_000;
     StorageManager.hotMemoriesCacheProcessDefaultSeeded = false;
     StorageManager.scopedCacheInvalidationByDir.clear();
+    resetHotReuse();
   }
 
   /** Cancel any in-flight concurrent read so the next readAllMemories()
@@ -4316,25 +4559,23 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    *  exclusively by invalidateColdMemoriesCache(), which is called only when
    *  cold content actually changes (hot→cold demotions, writeMemoryFileAtomic
    *  inside cold/, archiveMemory, etc.). */
-  protected invalidateAllMemoriesCache(opts?: { indexedText?: boolean }): void {
+  protected invalidateAllMemoriesCache(opts?: { indexedText?: boolean; changedPath?: string }): void {
     deleteInFlightReadsForDir(this.baseDir);
-    // corpus sentinel too so PEER processes rescan instead of serving a warm
-    // pre-mutation corpus entry (issue #1902 cross-process coherence).
+    // The hot layer is no longer served (below); the corpus sentinel makes PEER
+    // processes rescan as well (#1902).
     this.bumpMemoryCorpusVersion(opts);
-    // memory-mutate can affect — hot, archive, derived episode/rule views, and
-    // both QMD result caches (qmdSearchCache and qmdRecallCache). Before the QMD
-    // caches were invalidated on mutations, recall served pre-edit bundles for
-    // the remainder of its fresh/stale TTL window. The `entities` layer is NOT
-    // in memory-mutate scope: these funnel callers (update/frontmatter/move/
-    // archive/invalidate/bulk/offline-sync) never rewrite entity files, and the
-    // ones that touch entity-derived state additionally bump the status version
-    // (which does the full clear). scopedCacheInvalidationEnabled=false restores
-    // the pre-#1904 full clear of every layer (rollback lever).
+    // Invalidation chokepoint (#1535 / #1904): evict the layers a memory-mutate
+    // can affect: hot, archive, derived episode/rule views, both QMD result
+    // caches. NOT `entities`: these callers (update/frontmatter/move/archive/
+    // invalidate/bulk/offline-sync) never rewrite entity files, and the ones that
+    // touch entity-derived state also bump the status version.
+    // scopedCacheInvalidationEnabled=false clears every layer (rollback lever).
     if (StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true) {
-      invalidateForScope(this.baseDir, "memory-mutate");
+      invalidateForChangedFile(this.baseDir, opts?.changedPath, (dir) => invalidateForScope(dir, "memory-mutate"));
     } else {
       invalidateAllForDir(this.baseDir);
     }
+    // Issue #1579 — tombstone store is a cache layer too (rule 25: clear ALL
     // cache layers). A tombstone append from another path (supersession /
     // correction) must be visible to the next writeMemory lookup on this
     // instance without waiting for a process restart.
@@ -4367,6 +4608,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     scope: "memory-create" | "memory-mutate" = "memory-mutate"
   ): Promise<void> {
     const prevVersion = this.getMemoryCorpusVersion();
+    // Snapshot the key identity once (issue #1902, Codex Medium): a mid-await
     // setSecureStoreKey change would otherwise let the post-await patch/re-key
     // store this key's decrypted memory under a since-changed identity.
     const keyId = this.hotCacheKeyId();
@@ -4376,29 +4618,30 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (warm && opts.removedPath !== undefined && !this.isColdOrArchiveTierPath(opts.removedPath)) {
       updateCacheOnDelete(this.baseDir, opts.removedPath, keyId);
     }
+    // Bump the corpus sentinel AND drop the in-flight slot BEFORE the awaited
     // one-file re-parse below (Cursor Medium, #1902). The on-disk write already
     // landed in the caller, so advancing the version now makes any concurrent
     // readAllMemories() during the re-parse window miss the still-old hot entry
     // and start a FRESH scan of disk truth (which includes the write) instead of
     // serving the pre-write corpus or joining a pre-write in-flight scan.
-    // memory-status is deliberately NOT bumped here so plain creates/content
-    // edits don't invalidate the entity cache (issue #1902).
+    // memory-status is NOT bumped, so plain creates/content edits keep the entity cache (#1902).
     const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive();
+    const write = { prevVersion, produced, exclusive, keyId };
+    const scopedInvalidation = StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true;
+    const ruleViewWaits = scopedInvalidation && announceRuleCacheWrite(this.baseDir, write);
+    if (scope === "memory-create" || opts.removedPath !== undefined) bumpCorpusMembershipVersion(this.baseDir);
     deleteInFlightReadsForDir(this.baseDir);
+    for (const changed of [opts.addedPath, opts.removedPath]) unvouchHotPath(this.baseDir, changed);
     let patchedOk = warm;
-    if (warm && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
-      // exactly what a fresh disk scan would yield — serialize→parse normalizes
-      // fields (e.g. an empty array becomes undefined), and the in-memory write
-      // object would otherwise diverge from disk truth. This is a single O(1)
-      // read (the file is page-cache-hot), NOT the O(corpus) scan the cache
-      // exists to avoid.
-      // corpus-version bump have already persisted, so it must never fail the
-      // completed mutation. If the re-read throws (e.g. setSecureStoreKey(null)
-      // locked the store mid-await → SecureStoreLockedError), treat the entry as
-      // unpatchable — leave it version-invalidated so the next read rescans —
-      // rather than propagating and making writeMemory/updateMemory reject an
-      // already-durable write (which a caller would retry, duplicating memories).
-      // Issue #1902, Codex Medium.
+    let parsedWrite: MemoryFile | undefined;
+    // Also re-parse when only the derived rule view needs the write: it is patched below (#15477).
+    if ((warm || ruleViewWaits) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
+      // Re-read + parse the ONE just-written file so the cached object is exactly
+      // what a fresh disk scan would yield (serialize→parse normalizes fields);
+      // one page-cache-hot read, NOT the O(corpus) scan the cache exists to avoid.
+      // Best-effort: this runs AFTER the write + bump persisted, so a throw (e.g.
+      // a locked secure store) leaves the entry version-invalidated for the next
+      // read to rescan rather than rejecting an already-durable write (#1902).
       let parsed: MemoryFile | undefined;
       try {
         [parsed] = await this.readParsedMemoriesFromPaths([opts.addedPath], 1);
@@ -4406,8 +4649,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         parsed = undefined;
       }
       if (parsed) {
-        updateCacheOnWrite(this.baseDir, parsed, keyId);
+        parsedWrite = parsed;
+        if (warm) updateCacheOnWrite(this.baseDir, parsed, keyId);
       } else {
+        // Could not re-parse the write — don't trust the patched entry; leaving
         // it tagged at prevVersion means the version-bumped read rejects it
         // (version mismatch) and rescans.
         patchedOk = false;
@@ -4420,6 +4665,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       this.getMemoryCorpusVersion() === produced &&
       this.hotCacheKeyId() === keyId
     ) {
+      // Re-key the patched entry (still tagged prevVersion) to the version THIS
       // mutation produced — ONLY if no peer appended between prevVersion capture
       // and our bump (produced === prevVersion + 1), our bump was exclusive, and
       // no further peer append landed during the re-parse (still === produced).
@@ -4427,19 +4673,23 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // newer version, or our patched corpus lacks a peer's write — either way
       // leave it version-rejected so the next read rescans.
       const patched = getCachedMemories(this.baseDir, prevVersion, keyId);
-      if (patched) setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs());
+      if (patched) {
+        // COS-825: the stat snapshot survives the re-key without the written
+        // path's stamp, so the next full scan reuses the unchanged records.
+        const stats = getHotCacheEntry(this.baseDir, keyId)?.stats;
+        setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs(), stats);
+      }
     }
-    // to be version-rejected) above, not dropped here. Scope-aware (issue #1904):
-    // a `memory-create` evicts ONLY the derived episode/rule views, keeping the
-    // global QMD result caches and the version-keyed entity cache warm (a create
-    // adds a doc that is not yet in the QMD index and changes no existing doc's
-    // recall visibility). A `memory-mutate` (or scoped-off rollback) still evicts
-    // the derived + global QMD views so a superseded/edited memory cannot resurface
-    // from a stale recall bundle (issue #1535 correctness contract).
-    if (scope === "memory-create" && (StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true)) {
-      invalidateForScopeExceptHot(this.baseDir, "memory-create");
+    // Evict the non-hot layers (scope-aware, #1904): a create clears only the
+    // derived views (global QMD + entity stay warm); a mutate/rollback also
+    // clears the QMD views so a superseded memory cannot resurface (#1535).
+    // `keepLayers` names layers this write patched + re-keyed itself (#15477).
+    const keptByRuleView = patchRuleCacheAfterSingleFileWrite(this.baseDir, this, { ...write, added: parsedWrite, removedPath: opts.removedPath });
+    const keepLayers = scopedInvalidation ? keptByRuleView : undefined;
+    if (scope === "memory-create" && scopedInvalidation) {
+      invalidateForScopeExceptHot(this.baseDir, "memory-create", keepLayers);
     } else {
-      invalidateDerivedAndGlobalForDir(this.baseDir);
+      invalidateDerivedAndGlobalForDir(this.baseDir, keepLayers);
     }
     if (this.tombstoneStore) {
       this.tombstoneStore.invalidate();
@@ -4464,6 +4714,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const coldRoot = path.join(this.baseDir, "cold");
     StorageManager.coldMemoriesCache.delete(coldRoot);
     this.bumpColdWriteVersion();
+    // Invalidation chokepoint (issue #1535): cold-tier mutations can reach
     // this funnel without invalidateAllMemoriesCache() (e.g. the cold-only
     // branch of invalidateMemoryCachesForTiers used by maintenance/purge), so
     // the chokepoint must fire here too — cold memories are recallable and a
@@ -4497,7 +4748,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * corpus, unlike readAllMemories().
    */
   async collectActiveMemoryPaths(
-    options?: { propagateReadErrors?: boolean } & CorpusReadOptions,
+    options?: Parameters<MemoryReadStore["collectActiveMemoryPaths"]>[0],
   ): Promise<string[]> {
     return this.memoryReadStore.collectActiveMemoryPaths(options);
   }
@@ -4526,20 +4777,34 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     filePaths: string[],
     batchSize?: number,
     options?: CorpusReadOptions,
+    snapshot?: HotCacheStatsSnapshot,
+    reuse?: HotCacheReuseSource,
   ): Promise<MemoryFile[]> {
     if (filePaths.length === 0) return [];
 
     const normalizedBatchSize = this.normalizeMemoryReadBatchSize(batchSize);
     const memories: MemoryFile[] = [];
     for (let i = 0; i < filePaths.length; i += normalizedBatchSize) {
+      // Per batch: the parse phase is as long as the walk on a large corpus, and
       // an abandoned caller must not keep paying for it (issue #2307).
       checkCorpusReadAbort(options);
       const batch = filePaths.slice(i, i + normalizedBatchSize);
       const results = await Promise.all(
         batch.map(async (fullPath) => {
           try {
-            const raw = await readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir);
-            const parsed = parseFrontmatter(raw);
+            if (reuse && snapshot) {
+              const reused = await reuseUnchangedMemory(fullPath, reuse, snapshot);
+              if (reused) return reused;
+            }
+            if (options?.reuseUnchanged) {
+              const unchanged = await unchangedMemory(this, fullPath);
+              if (unchanged) return unchanged;
+            }
+            const read = await readWithStableStat(fullPath, snapshot, () =>
+              readMaybeEncryptedFile(fullPath, this._secureStoreKey, this.baseDir));
+            if (read === null) return null;
+            const parsed = parseFrontmatter(read.raw);
+            if (parsed && snapshot) snapshot.set(fullPath, read.stat); // COS-825 round 3
             if (!parsed) return null;
             const memory = {
               path: fullPath,
@@ -4550,8 +4815,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
               ),
               content: parsed.content,
             } satisfies MemoryFile;
-            return options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, raw);
+            return options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, read.raw);
           } catch (err) {
+            // Re-throw store-locked errors so a locked encrypted store fails
             // loudly rather than appearing as an empty memory corpus (Cursor
             // review finding, PR #767).
             if (err instanceof SecureStoreLockedError) throw err;
@@ -4563,75 +4829,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         if (memory !== null) memories.push(memory);
       }
     }
+    // Once more after the loop: a signal that fired during the LAST batch's await
     // would otherwise let this return successfully, publishing to the cache and
     // handing results to a caller that had already given up (issue #2307 review).
     checkCorpusReadAbort(options);
     return memories;
   }
-  private async readWindowUpdatedMs(filePath: string): Promise<number | null> {
-    try {
-      const raw = await readMaybeEncryptedFile(filePath, this._secureStoreKey, this.baseDir);
-      const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-      if (!match) return null;
-      const frontmatterBlock = match[1];
-      const rawUpdated =
-        frontmatterBlock.match(/^[ \t]*updated:[ \t]*"?([^"\r\n]*)"?/m)?.[1] ||
-        frontmatterBlock.match(/^[ \t]*created:[ \t]*"?([^"\r\n]*)"?/m)?.[1] ||
-        null;
-      const updatedMs = rawUpdated ? Date.parse(rawUpdated.trim()) : Number.NaN;
-      return Number.isFinite(updatedMs) ? updatedMs : null;
-    } catch {
-      return null;
-    }
-  }
-
-  private async filterWindowPathsByUpdatedAfter(filePaths: string[], updatedAfterMs: number): Promise<string[]> {
-    const results = await Promise.all(
-      filePaths.map(async (filePath) => {
-        const updatedMs = await this.readWindowUpdatedMs(filePath);
-        if (updatedMs !== null) {
-          return updatedMs >= updatedAfterMs ? filePath : null;
-        }
-        try {
-          const fileStat = await stat(filePath);
-          return fileStat.mtimeMs >= updatedAfterMs ? filePath : null;
-        } catch {
-          return filePath;
-        }
-      })
-    );
-    return results.filter((filePath): filePath is string => filePath !== null);
-  }
-
-  private orderWindowPaths(filePaths: string[]): string[] {
-    const correctionPaths: string[] = [];
-    const factPaths: string[] = [];
-
-    for (const filePath of filePaths) {
-      if (filePath === this.correctionsDir || filePath.startsWith(`${this.correctionsDir}${path.sep}`)) {
-        correctionPaths.push(filePath);
-      } else {
-        factPaths.push(filePath);
-      }
-    }
-
-    correctionPaths.sort((left, right) => right.localeCompare(left));
-    factPaths.sort((left, right) => right.localeCompare(left));
-
-    if (correctionPaths.length === 0) return factPaths;
-    if (factPaths.length === 0) return correctionPaths;
-
-    const ordered: string[] = [];
-    const maxLength = Math.max(correctionPaths.length, factPaths.length);
-    for (let i = 0; i < maxLength; i += 1) {
-      const correctionPath = correctionPaths[i];
-      if (correctionPath) ordered.push(correctionPath);
-      const factPath = factPaths[i];
-      if (factPath) ordered.push(factPath);
-    }
-    return ordered;
-  }
-
   private async readWindowBoundedBatch(
     candidateBatchPaths: string[],
     remainingSlots: number,
@@ -4644,6 +4847,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const normalizedReadBatchSize = this.normalizeMemoryReadBatchSize(readBatchSize);
 
     for (let index = 0; index < candidateBatchPaths.length; ) {
+      // Per batch: an abandoned caller must not keep the scan running (#3139).
       checkCorpusReadAbort(options);
       if (memories.length >= remainingSlots || filePaths.length >= remainingInspectionBudget) break;
       const availableSlots = remainingSlots - memories.length;
@@ -4669,9 +4873,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return readWindowedMemories(this.memoryReadStore, options, { enabled: this.hotMemoriesCacheEnabled, baseDir: this.baseDir, corpusVersion: this.getMemoryCorpusVersion(), cacheKeyId: this.hotCacheKeyId(), ttlMs: this.hotCacheTtlMs() }, (memories) => this.rememberMemorySnapshots(memories));
   }
 
-  private async _readAllMemoriesFromDisk(options?: CorpusReadOptions): Promise<MemoryFile[]> {
+  private async _readAllMemoriesFromDisk(
+    options?: CorpusReadOptions,
+    snapshot?: HotCacheStatsSnapshot,
+    reuse?: HotCacheReuseSource,
+  ): Promise<MemoryFile[]> {
     const filePaths = await this.collectActiveMemoryPaths(options);
-    return this.readParsedMemoriesFromPaths(filePaths, 50, options);
+    return this.readParsedMemoriesFromPaths(filePaths, 50, options, snapshot, reuse);
   }
 
   async readAllColdMemories(options?: CorpusReadOptions): Promise<MemoryFile[]> {
@@ -4713,6 +4921,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
                 memories.push(options?.retainRaw === false ? memory : rememberRawFrontmatter(memory, raw));
               }
             } catch (err) {
+              // A bad archive member must not hide readable siblings. A locked
               // secure store remains authoritative even for one member.
               // An abort must leave the scan, not be logged as one bad file.
               if (isAbortError(err) || err instanceof SecureStoreLockedError) throw err;
@@ -4767,6 +4976,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
   private async writeMemoryFileAtomic(targetPath: string, memory: MemoryFile): Promise<void> {
     assertNotOkfReservedBasename(targetPath);
+    // Whole-record rewrite (tier moves) — #2213. Repair, not just detect:
     // the source is unlinked after the move, so a mapping parked across this
     // write would strand the moved copy with nothing left to reconcile from.
     const refIdsAtWrite = this.currentHistoricalIds();
@@ -4780,6 +4990,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         {},
         this.baseDir
       );
+    // Snapshot pre-write destination bytes (raw — encryption-agnostic) so a
     // repair failure restores them or removes a fresh copy (§14): a retained
     // destination would duplicate the record across tiers under a stale ref.
     const priorDest = await readFile(targetPath).catch(() => null);
@@ -4806,6 +5017,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
       await this.entityRefRepair.syncProjection(memory.frontmatter.id, refBeforeRepair, frontmatter.entityRef);
     }
+    // Sync the caller's record with the ref the file now carries: tier-move
     // callers keep using the passed MemoryFile, and a stale legacy ref would
     // mis-route later attribution/projection work (Cursor Medium, round 21).
     if (memory.frontmatter.entityRef !== frontmatter.entityRef) {
@@ -4875,6 +5087,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (this.isColdOrArchiveTierPath(memory.path) || this.isColdOrArchiveTierPath(targetPath)) {
       this.invalidateColdMemoriesCache();
     }
+    if (changed) bumpCorpusMembershipVersion(this.baseDir);
     return changed;
   }
 
@@ -4911,6 +5124,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         const today = now.toISOString().slice(0, 10);
         const destDir = path.join(this.archiveDir, today);
         await mkdir(destDir, { recursive: true });
+        // Whole-record rewrite — inherited-entityRef rule (issue #2213).
         const refIdsAtWrite = this.currentHistoricalIds();
         const updatedFm: MemoryFrontmatter = entityRefs.canonicalizeEntityRefOption(
           {
@@ -4923,6 +5137,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         );
         const fileContent = `${serializeFrontmatter(this.withOkfType(updatedFm))}\n\n${current.content}\n`;
         const destPath = path.join(destDir, path.basename(current.path));
+        // Snapshot a pre-existing destination (retried archive) so a repair
         // failure restores it instead of deleting the only archived copy (§14).
         const priorDest = await this.readStorageSecureFile(destPath).catch(() => null);
         await recordArchiveWrite(this.baseDir, destPath, () => this.writeStorageSecureFile(destPath, fileContent));
@@ -5006,26 +5221,32 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (existing.length === 0) return null;
 
     const typePrefix = `${type.toLowerCase()}-`;
+    // Extract the name part from the proposed normalized name
     const proposedFull = this.normalizeEntityName(proposedName, type);
     const proposedNamePart = proposedFull.startsWith(typePrefix) ? proposedFull.slice(typePrefix.length) : proposedFull;
     const proposedDehyph = dehyphenate(proposedNamePart);
 
+    // Only compare against entities of the same type
     const sameType = existing.filter((e) => e.startsWith(typePrefix));
 
     for (const entity of sameType) {
       const entityNamePart = entity.slice(typePrefix.length);
       const entityDehyph = dehyphenate(entityNamePart);
 
+      // Already the exact normalized form
       if (entity === proposedFull) return entity;
 
+      // Dehyphenated exact match
       if (entityDehyph === proposedDehyph) return entity;
 
+      // Substring containment (shorter must be >60% length of longer)
       const shorter = proposedDehyph.length <= entityDehyph.length ? proposedDehyph : entityDehyph;
       const longer = proposedDehyph.length > entityDehyph.length ? proposedDehyph : entityDehyph;
       if (shorter.length > 3 && shorter.length / longer.length > 0.6 && longer.includes(shorter)) {
         return entity;
       }
 
+      // Levenshtein distance ≤ 2 (only for names of reasonable length)
       if (proposedDehyph.length >= 4 && entityDehyph.length >= 4) {
         const dist = levenshtein(proposedDehyph, entityDehyph);
         if (dist <= 2) return entity;
@@ -5042,7 +5263,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   ): Promise<boolean> {
     const memory = expectedSnapshot?.path
       ? await this.readMemoryByPath(expectedSnapshot.path)
-      : (await this.readAllMemories()).find((candidate) => candidate.frontmatter.id === id) ?? null;
+      : await this.getMemoryById(id);
     if (!memory || memory.frontmatter.id !== id) return false;
 
     return await this.runTombstoneBlockedInvalidation(memory, async (current, rebuildMarker, markDurable) => {
@@ -5062,6 +5283,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           markDurable();
           markProjectedMemoryPathInvalid(this.baseDir, id);
           this.invalidateAllMemoriesCache();
+          bumpCorpusMembershipVersion(this.baseDir);
           if (this.isColdOrArchiveTierPath(current.path)) this.invalidateColdMemoriesCache();
           await this.rebuildTombstoneBlockedCaptureAfterInvalidation(rebuildMarker);
           this.bumpMemoryStatusVersion();
@@ -5129,7 +5351,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     newContent: string,
     options?: { supersedes?: string; lineage?: string[]; actor?: string; sourceConnector?: string }
   ): Promise<boolean> {
-    const memory = (await this.readAllMemories()).find((candidate) => candidate.frontmatter.id === id);
+    const memory = await this.getMemoryById(id);
     if (!memory) return false;
     await this.updateMemoryFromCurrent(memory, newContent, options);
     return true;
@@ -5187,11 +5409,16 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
 
     const fileContent = `${serializeFrontmatter(this.withOkfType(updated))}\n\n${memory.content}\n`;
+    let existedBeforeWrite = existsSync(memory.path), lockedId: string | undefined; // absent file + same id = restored path
     await this.writeTombstoneBlockedFrontmatter(memory, fileContent, updated, async () => {
       this.invalidateAllMemoriesCache();
+      // Rebuild the blocked index from the post-write cold-tier cache.
       if (memory.path.includes(`${path.sep}cold${path.sep}`)) {
         this.invalidateColdMemoriesCache();
       }
+    }, (current) => { existedBeforeWrite = current !== null; lockedId = current?.frontmatter.id; }, () => {
+      // Bump after the durable write (receipt publication can throw); the locked id keeps same-id edits neutral.
+      if (updated.id !== lockedId || !existedBeforeWrite) bumpCorpusMembershipVersion(this.baseDir);
     });
     const rawMergedRef = typeof patch.entityRef === "string" ? patch.entityRef : memory.frontmatter.entityRef;
     if (refIds && typeof rawMergedRef === "string") {
@@ -5232,7 +5459,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       lifecycle?.ruleVersion
     );
     if (beforeStatus !== afterStatus) {
-      this.bumpMemoryStatusVersion();
+      // Status change bumps memory-status; a corpus bump does not cover it (#1902).
+      this.bumpMemoryStatusVersion(memory.path);
     }
     return true;
   }
@@ -5252,15 +5480,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     });
   }
 
-  /**
-   * Update frontmatter by memory ID.
-   * Prefer writeMemoryFrontmatter(memory, patch) in batch loops to avoid full-corpus rescans.
-   */
+  /** Update frontmatter by memory ID. */
   async updateMemoryFrontmatter(id: string, patch: Partial<MemoryFrontmatter>): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((m) => m.frontmatter.id === id);
-    if (!memory) return false;
-    return this.writeMemoryFrontmatter(memory, patch);
+    const memory = await this.getMemoryById(id);
+    return memory ? this.writeMemoryFrontmatter(memory, patch) : false;
   }
 
   /** Remove memories past their TTL expiresAt date */
@@ -5293,16 +5516,20 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return deleted;
   }
 
-  private bufferFiles?: BufferSessionFiles;
-  private bufferSessionFiles(): BufferSessionFiles {
-    const io = {
-      read: (p: string) => this.readStorageSecureFile(p),
-      write: (p: string, c: string) => this.writeStorageSecureFile(p, c),
-      append: (p: string, c: string) => this.appendStorageSecureFile(p, c),
-    };
-    return (this.bufferFiles ??= new BufferSessionFiles(this.stateDir, io));
+  // Buffer persistence: per-session files or the WAL store (#3867), chosen by per-dir registration.
+  private bufferFiles?: BufferSessionStore;
+  private bufferSessionFiles(): BufferSessionStore {
+    return (this.bufferFiles ??= createBufferSessionStore(this));
   }
   async loadBuffer(): Promise<BufferState> { return this.bufferSessionFiles().load(); }
+  /** Read-only buffer inspection (dry-run planning): merges rows and
+   *  legacy files in memory — never migrates, retires, or creates the WAL db. */
+  async peekBuffer(): Promise<BufferState> { return createBufferSessionStore(this, { readOnly: true }).loadReadOnly(); }
+  /** Count-only twin of peekBuffer: WAL answers from row metadata, no body decrypt. */
+  async peekBufferCounts(): Promise<Map<string, BufferEntryCounts>> { return createBufferSessionStore(this, { readOnly: true }).peekCounts(); }
+  /** Claims view paired with peekBuffer: file-based claim ops only, so the
+   *  read-only store's claims are identical without opening the WAL db. */
+  peekBufferClaims(): BufferDrainClaims { return createBufferSessionStore(this, { readOnly: true }).claims; }
   async saveBuffer(state: BufferState): Promise<void> { await this.bufferSessionFiles().reconcile(state); }
   async saveBufferSession(key: string, entry: BufferEntryState): Promise<BufferSessionSaveOutcome> { return await this.bufferSessionFiles().save(key, entry); }
   async saveBufferAdmissionIdempotency(state: BufferState): Promise<void> { await this.bufferSessionFiles().saveAdmissionIdempotency(state); }
@@ -5384,6 +5611,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   async appendMemoryLifecycleEvents(events: MemoryLifecycleEvent[]): Promise<number> {
     if (events.length === 0) return 0;
     await this.ensureDirectories();
+    // Lock-serialized against compaction; on lock-budget exhaustion the event
     // spills to a durable encrypted pending queue, not dropped (#1910, #2033).
     await appendLifecycleEventsSerialized(
       this.memoryLifecycleLedgerPath,
@@ -5461,6 +5689,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   async appendBehaviorSignals(events: BehaviorSignalEvent[]): Promise<number> {
     if (events.length === 0) return 0;
+    // Serialize the whole read→dedup→append→cache-commit transaction per
     // instance (issue #1909 review round 3) so concurrent callers cannot each
     // commit an incomplete dedup set. The chain recovers after a rejection.
     const run = this.behaviorSignalsAppendChain
@@ -5484,8 +5713,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         this.behaviorSignalsKeyCache.identity.size === identity.size &&
         this.behaviorSignalsKeyCache.identity.mtimeMs === identity.mtimeMs
       ) {
+        // Cache hit (issue #1909): reuse the dedup set — no read, no parse.
         existingKeys = this.behaviorSignalsKeyCache.keys;
       } else {
+        // Foreign change (or first load): rebuild by streaming the file so we
         // never materialize the whole (unbounded) ledger as one string.
         existingKeys = new Set<string>();
         for await (const line of readMaybeEncryptedLines(this.behaviorSignalsPath, () =>
@@ -5511,6 +5742,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
 
     const nowIso = new Date().toISOString();
+    // Collect newly-seen keys in a SEPARATE set — never mutate `existingKeys`
     // (which may alias the cached set) before the append is durable. A failed
     // append must leave the cached dedup set matching what is actually on disk,
     // otherwise a retry would cache-hit a poisoned set and silently drop the
@@ -5528,14 +5760,17 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
 
     if (deduped.length === 0) {
+      // Nothing appended — the file identity is unchanged and `existingKeys` was
       // not mutated, so caching it lets the next append hit (issue #1909).
       if (identity) this.behaviorSignalsKeyCache = { identity, keys: existingKeys };
       return 0;
     }
     const payload = deduped.map((event) => `${JSON.stringify(event)}\n`).join("");
+    // May throw (I/O error, SecureStoreLockedError). If it does, we fall through
     // to the caller WITHOUT having touched `existingKeys` or the cache, so the
     // dropped events can be retried.
     await this.appendStorageSecureFile(this.behaviorSignalsPath, payload);
+    // Durable now: fold the new keys into the set (in place, O(new keys) — keeps
     // the per-append win). Only cache the refreshed identity if the file grew by
     // EXACTLY our payload — otherwise a foreign writer (another instance/process)
     // interleaved and the file now holds rows whose keys are NOT in existingKeys;
@@ -5552,10 +5787,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           keys: existingKeys,
         };
       } else {
+        // Foreign interleave (or encrypted whole-file rewrite): our key set may
         // be missing peer rows — force a reload on the next append.
         this.behaviorSignalsKeyCache = null;
       }
     } catch {
+      // Fail-open: force a reload on the next append.
       this.behaviorSignalsKeyCache = null;
     }
     return deduped.length;
@@ -5872,43 +6109,40 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     await mkdir(this.questionsDir, { recursive: true });
 
     const id = this.generateId("q");
-    const frontmatter: Record<string, unknown> = {
-      id,
-      created: new Date().toISOString(),
-      priority,
-      resolved: false,
+    const created = new Date().toISOString();
+    const frontmatter = {
+      id, created, priority, resolved: false,
       ...(this.okfConformanceEnabled() ? { type: OKF_QUESTION_TYPE } : {}),
     };
-
-    const content = `---\n${Object.entries(frontmatter)
-      .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
-      .join("\n")}\n---\n\n${question}\n\n**Context:** ${context}\n`;
+    const content = `---\n${Object.entries(frontmatter).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n")}\n---\n\n${question}\n\n**Context:** ${context}\n`;
 
     const filePath = path.join(this.questionsDir, `${id}.md`);
     await this.writeStorageSecureFile(filePath, content);
 
     log.debug(`wrote question ${id} to ${filePath}`);
+    // Write-through: index the parsed bytes (scan-identical normalization);
+    // the post-write stat absorbs our own bump into the mtime fence.
+    const indexRecord = this.parseQuestionFile(content, filePath);
+    const dirStat = await stat(this.questionsDir).catch(() => null);
+    if (indexRecord) applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, indexRecord, dirStat?.mtimeMs);
     this.invalidateQuestionsCache();
     return id;
   }
 
-  async readQuestions(opts?: { unresolvedOnly?: boolean }): Promise<
-    Array<{
-      id: string;
-      question: string;
-      context: string;
-      priority: number;
-      resolved: boolean;
-      created: string;
-      filePath: string;
-    }>
+  async readQuestions(opts?: { unresolvedOnly?: boolean; deadlineMs?: number; onDegraded?: () => void }): Promise<
+    Array<{ id: string; question: string; context: string; priority: number; resolved: boolean; created: string; filePath: string }>
   > {
     return this.memoryReadStore.readQuestions(opts);
   }
 
   /** Invalidate the questions cache (call after writing a question). */
   invalidateQuestionsCache(): void {
-    StorageManager.questionsCache.delete(this.questionsDir);
+    invalidateQuestionsCacheEntry(StorageManager.questionsCache, this.questionsDir);
+  }
+
+  /** Write-through for archive: drop one file's index record (sweep hook). */
+  removeQuestionFromIndex(filePath: string, dirMtimeMs?: number): void {
+    removeQuestionRecordFromIndex(StorageManager.questionsCache, this.questionsDir, path.basename(filePath), dirMtimeMs);
   }
 
   private parseQuestionFile(raw: string, filePath: string) {
@@ -5920,10 +6154,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const q = questions.find((q) => q.id === id);
     if (!q) return false;
 
-    let raw = await this.readStorageSecureFile(q.filePath);
-    raw = raw.replace(/resolved: false/, "resolved: true");
-    raw = raw.replace(/---\n\n/, `resolvedAt: "${new Date().toISOString()}"\n---\n\n`);
+    const raw = (await this.readStorageSecureFile(q.filePath)).replace(/resolved: false/, "resolved: true").replace(/---\n\n/, `resolvedAt: "${new Date().toISOString()}"\n---\n\n`);
     await this.writeStorageSecureFile(q.filePath, raw);
+    // Write-through: index the parsed updated file, not the stale cached record.
+    const resolvedRecord = this.parseQuestionFile(raw, q.filePath);
+    const resolveDirStat = await stat(this.questionsDir).catch(() => null);
+    if (resolvedRecord) applyQuestionRecordToIndex(StorageManager.questionsCache, this.questionsDir, { ...resolvedRecord, resolved: true }, resolveDirStat?.mtimeMs);
     this.invalidateQuestionsCache();
     log.debug(`resolved question ${id}`);
     return true;
@@ -5974,6 +6210,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       Array.isArray(hygiene.rotatePaths) &&
       hygiene.rotatePaths.includes(path.basename(identityPath));
 
+    // Rotation/splitting: preserve full history, keep the bootstrap file small.
     if (rotateEnabled) {
       const maxBytes = hygiene.rotateMaxBytes;
       if (existing.length > maxBytes) {
@@ -5989,6 +6226,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         log.info(`rotated IDENTITY.md to archive (size=${existing.length} chars, maxBytes=${maxBytes})`);
       }
     } else {
+      // Legacy behavior: skip if file is too large
       if (existing.length > StorageManager.IDENTITY_MAX_BYTES) {
         log.debug(
           `IDENTITY.md is ${existing.length} chars (limit ${StorageManager.IDENTITY_MAX_BYTES}); skipping reflection`
@@ -5997,8 +6235,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
     }
 
+    // Rate-limit: skip if last reflection was less than 1 hour ago
     const lastMatch = existing.match(/## Reflection — (\S+)\s*$/m);
     if (lastMatch) {
+      // Find the LAST reflection timestamp
       const allMatches = [...existing.matchAll(/## Reflection — (\S+)/g)];
       if (allMatches.length > 0) {
         const lastTimestamp = allMatches[allMatches.length - 1][1];
@@ -6123,26 +6363,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   async refreshEntitySynthesisQueue(): Promise<string[]> {
-    const entityNames = await this.listEntityNames();
-    const entityQueueEntries = await Promise.all(
-      entityNames.map(async (entityName) => {
+    const staleEntityNames = await listStaleEntitySynthesisNames(
+      await this.listEntityNames(),
+      async (entityName) => {
         const raw = await this.readEntity(entityName);
-        if (!raw) return null;
-        return {
-          entityName,
-          entity: parseEntityFile(raw, this.entitySchemas),
-        };
-      })
+        return raw ? parseEntityFile(raw, this.entitySchemas) : null;
+      },
     );
-    const staleEntityNames = entityQueueEntries
-      .filter((entry): entry is { entityName: string; entity: EntityFile } => entry !== null)
-      .filter(({ entity }) => isEntitySynthesisStale(entity))
-      .sort((left, right) => {
-        const leftTs = latestEntityTimelineTimestamp(left.entity) ?? "";
-        const rightTs = latestEntityTimelineTimestamp(right.entity) ?? "";
-        return compareEntityTimestamps(rightTs, leftTs);
-      })
-      .map(({ entityName }) => entityName);
 
     await mkdir(this.stateDir, { recursive: true });
     await this.writeStorageSecureFile(
@@ -6198,14 +6425,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * score = recency*0.40 + frequency*0.25 + activity*0.15 + typePriority*0.10 + relationshipDensity*0.10
    */
   static scoreEntity(entity: EntityFile, now: Date): number {
+    // Recency: 1 / (1 + daysSince/7) — 7-day half-life
     const updated = entity.updated ? new Date(entity.updated).getTime() : 0;
     const daysSince = Math.max(0, (now.getTime() - updated) / (1000 * 60 * 60 * 24));
     const recency = 1 / (1 + daysSince / 7);
 
+    // Frequency: min(facts.length / 20, 1.0)
     const frequency = Math.min(entity.facts.length / 20, 1.0);
 
+    // Activity: min(activity.length / 10, 1.0)
     const activityScore = Math.min(entity.activity.length / 10, 1.0);
 
+    // Type priority
     const TYPE_PRIORITY: Record<string, number> = {
       person: 1.0,
       project: 0.8,
@@ -6216,6 +6447,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     };
     const typePriority = TYPE_PRIORITY[entity.type.toLowerCase()] ?? 0.3;
 
+    // Relationship density: min(relationships.length / 8, 1.0)
     const relDensity = Math.min(entity.relationships.length / 8, 1.0);
 
     return recency * 0.4 + frequency * 0.25 + activityScore * 0.15 + typePriority * 0.1 + relDensity * 0.1;
@@ -6231,6 +6463,14 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   /** Invalidate the Knowledge Index cache (call after entity mutations). */
   invalidateKnowledgeIndexCache(): void {
     this.knowledgeIndexCache = null;
+  }
+  /** The in-flight knowledge-index rebuild, or null. */
+  whenKnowledgeIndexFresh(): Promise<void> | null {
+    return this.entityStore.whenKnowledgeIndexFresh();
+  }
+  /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
+  patchKnowledgeIndexCache(entity: EntityFile, preBumpRevision: number): void {
+    this.entityStore.patchKnowledgeIndexCache(entity, preBumpRevision);
   }
 
   // ---------------------------------------------------------------------------
@@ -6251,6 +6491,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
     for (const m of memories) {
       if (m.frontmatter.category !== "commitment") continue;
+      // Only decay commitments that have been marked as resolved/expired
       // (indicated by tags containing "fulfilled" or "expired")
       const isResolved = m.frontmatter.tags.some((t) => t === "fulfilled" || t === "expired");
       if (!isResolved) continue;
@@ -6290,12 +6531,16 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   async flushAccessTracking(entries: AccessTrackingEntry[]): Promise<number> {
     if (entries.length === 0) return 0;
 
-    const memories = await this.readAllMemories();
+    // With a path for every entry nothing is read up front: the write reads each file under its lock (#4031).
+    const everyPath = entries.every((entry) => entry.memoryPath !== undefined);
+    const memories = everyPath ? [] : await this.readAllMemories();
     const memoryMap = new Map(memories.map((m) => [m.frontmatter.id, m]));
     const memoryPathMap = new Map(memories.map((m) => [path.resolve(m.path), m]));
     let updated = 0;
+    // Corpus version and warmth are snapshotted before the writes (#1902).
     const prevVersion = this.getMemoryCorpusVersion();
     let entityRefMoved = false;
+    // Snapshot the secure-store key identity once (Cursor Medium #1902), mirroring
     // readAllMemories/patchHotMemoriesCache: a mid-flush setSecureStoreKey change
     // would otherwise let loop patches or the re-keyed entry be stored under a
     // different identity than the one that decrypted this corpus.
@@ -6303,18 +6548,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const warm =
       this.hotMemoriesCacheEnabled &&
       getCachedMemories(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs()) !== null;
+    // Record each applied patch so the end-of-flush re-key can re-apply them on
     // top of whatever is cached at prevVersion — robust to a concurrent scan
     // that republished an UNpatched corpus mid-flush (Cursor Medium #1902).
     const appliedPatches = new Map<string, { accessCount: number; lastAccessed: string }>();
 
     for (const entry of entries) {
-      const memory = entry.memoryPath
-        ? memoryPathMap.get(path.resolve(entry.memoryPath))
-        : memoryMap.get(entry.memoryId);
-      if (!memory) continue;
+      const known = entry.memoryPath ? memoryPathMap.get(path.resolve(entry.memoryPath)) : memoryMap.get(entry.memoryId);
+      const memoryPath = everyPath ? entry.memoryPath : known?.path;
+      if (!memoryPath || (everyPath && this.isColdOrArchiveTierPath(memoryPath))) continue;
 
       try {
-        const applied = await this.withTombstoneBlockedMemoryPathLock(memory.path, async (current) => {
+        const applied = await this.withTombstoneBlockedMemoryPathLock(memoryPath, async (current) => {
           if (current?.frontmatter.id !== entry.memoryId) return null;
           const rowIds = this.currentHistoricalIds();
           const newFm: MemoryFrontmatter = entityRefs.canonicalizeEntityRefOption(
@@ -6340,7 +6585,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         if (warm) {
           updateCacheOnWrite(this.baseDir, { ...applied.current, frontmatter: applied.newFm }, keyId);
         }
-        appliedPatches.set(path.resolve(memory.path), {
+        appliedPatches.set(path.resolve(memoryPath), {
           accessCount: entry.newCount,
           lastAccessed: entry.lastAccessed,
         });
@@ -6351,56 +6596,57 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
 
     if (updated > 0) {
+      // Advance the corpus sentinel so peers rescan (#1902). Re-key local patches
       // only when this bump was exclusive; a peer write must rescan instead.
       const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive({
         indexedText: entityRefMoved ? undefined : false,
       });
-      // patchHotMemoriesCache, Cursor Medium #1902): a readAllMemories scan that
-      // started before the flush would otherwise keep awaiting a pre-flush scan
-      // and could republish it at the old version, clobbering our patches. New
-      // readers now start a fresh scan at the bumped version.
+      // Drop the in-flight read slot after the bump: a scan that started before the
+      // flush could republish the corpus at the old version and lose our patches (#1902).
       deleteInFlightReadsForDir(this.baseDir);
-      if (
-        warm &&
+      const canRekey =
         exclusive &&
         !entityRefMoved &&
         produced === prevVersion + 1 &&
         this.getMemoryCorpusVersion() === produced &&
-        this.hotCacheKeyId() === keyId
-      ) {
+        this.hotCacheKeyId() === keyId;
+      if (warm && canRekey) {
         const cur = getCachedMemories(this.baseDir, prevVersion, keyId);
         if (cur) {
-          // before re-keying (Cursor Medium #1902): a concurrent readAllMemories
-          // that finished in the prevVersion epoch may have republished a full
-          // UNpatched corpus via its publish guard, clobbering our in-loop
-          // updateCacheOnWrite patches. Re-applying is idempotent and makes the
-          // re-key robust to that race; the publish guard blocks any scan
-          // finishing AFTER our bump, so this is the only window.
-          const reapplied = cur.map((m) => {
-            const patch = appliedPatches.get(path.resolve(m.path));
-            return patch
-              ? {
-                  ...m,
-                  frontmatter: { ...m.frontmatter, accessCount: patch.accessCount, lastAccessed: patch.lastAccessed },
-                }
-              : m;
-          });
-          setCachedMemories(this.baseDir, reapplied, produced, keyId, this.hotCacheTtlMs());
+          // Re-apply our patches before re-keying (#1902): a scan that finished at
+          // prevVersion may have republished an unpatched corpus over them.
+          setCachedMemories(
+            this.baseDir,
+            cur.map((memory) => withFlushedAccess(memory, appliedPatches)),
+            produced,
+            keyId,
+            this.hotCacheTtlMs(),
+            getHotCacheEntry(this.baseDir, keyId)?.stats,
+          );
         }
       }
-      // mirroring patchHotMemoriesCache (Cursor Medium, #1902). The hot layer is
-      // patched + re-keyed above; without this the derived caches linger at
-      // prevVersion and the QMD recall bundle keeps pre-flush accessCount-based
-      // boost ordering until an unrelated mutation invalidates them.
-      invalidateDerivedAndGlobalForDir(this.baseDir);
+      const rekey = canRekey ? { from: prevVersion, to: produced, keyId } : null;
+      const evictAll = entityRefMoved || StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) === false;
+      const keep = evictAll ? [] : layersKeptAfterAccessFlush(this.baseDir, appliedPatches, rekey);
+      invalidateDerivedAndGlobalForDir(this.baseDir, keep);
       log.debug(`flushed access tracking for ${updated} memories`);
     }
     return updated;
   }
 
   async getMemoryById(id: string): Promise<MemoryFile | null> {
-    const memories = await this.readAllMemories();
-    return memories.find((m) => m.frontmatter.id === id) ?? null;
+    const cached = this.cachedActiveMemories();
+    if (cached === null) return findActiveMemoryById(this, id);
+    return this.rememberMemorySnapshot(cached.find((m) => m.frontmatter.id === id) ?? null);
+  }
+
+  /** `getMemoryById` for many ids: one projection read and at most one corpus scan, whatever the id count. */
+  async getMemoriesByIds(ids: readonly string[]): Promise<(MemoryFile | null)[]> {
+    const cached = this.cachedActiveMemories();
+    if (cached === null) return findActiveMemoriesByIds(this, ids);
+    const byId = new Map<string, MemoryFile>();
+    collectFirstMemoryMatches(cached, new Set(ids), byId);
+    return ids.map((id) => this.rememberMemorySnapshot(byId.get(id) ?? null));
   }
 
   async getMemoryByIdIncludingArchived(id: string): Promise<MemoryFile | null> {
@@ -6419,7 +6665,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const filePaths = await this.collectActiveMemoryPaths();
     const pathsById = new Map<string, string[]>();
     const filePathsById = new Map<string, string[]>();
+    // 150,000 paths held the event loop for about 70 ms, and a recall waited.
+    const slice = new TimeSlice();
     for (const filePath of filePaths) {
+      if (slice.due()) await slice.pause();
       const memoryId = path.basename(filePath, ".md");
       if (!wantedIds.has(memoryId)) continue;
       const paths = filePathsById.get(memoryId) ?? [];
@@ -6457,9 +6706,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return pathsById;
   }
 
-  /**
-   * Check which of the given memory IDs actually exist on disk.
-   */
+  /** Check which of the given memory IDs actually exist on disk. */
   async filterExistingMemoryIds(ids: string[]): Promise<Set<string>> {
     return new Set((await this.findExistingMemoryPaths(ids)).keys());
   }
@@ -6531,12 +6778,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   // ---------------------------------------------------------------------------
+  // Chunking (Phase 2A)
   // ---------------------------------------------------------------------------
 
-  /**
-   * Write a memory chunk with parent reference.
-   * Chunk IDs follow format: {parentId}-chunk-{index}
-   */
+  /** Write a memory chunk with parent reference; chunk ids are {parentId}-chunk-{index}. */
   async writeChunk(
     parentId: string,
     chunkIndex: number,
@@ -6557,10 +6802,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       /** Lifecycle status (issue #1576): pending_review chunks stay out of active recall. */
       status?: import("./types.js").MemoryStatus;
       /**
-       * Tombstone block provenance (issue #1645): when the parent fact was
-       * tombstone-blocked, propagate the tombstone id onto each chunk so an
-       * independently-surfaced chunk (memory_get/x-ray/doctor) reveals the block
-       * and the chunk stays pending_review, never an active resurrection.
+       * Tombstone block provenance (issue #1645): a tombstone-blocked parent propagates
+       * its tombstone id onto each chunk, which stays pending_review — never resurrected.
        */
       blockedBy?: string;
       /** Faithfulness gate verdict (issue #1576), propagated from the parent fact. */
@@ -6653,7 +6896,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         }
         // Keep the version-keyed hot-memories cache coherent with the new chunk
         // file (issue #1902) — same single-file patch path writeMemory uses.
-        await this.patchHotMemoriesCache({ addedPath: filePath }, "memory-create");
+        if (priorChunk && priorChunk.frontmatter.id !== fm.id) bumpCorpusMembershipVersion(this.baseDir);
+        await this.patchHotMemoriesCache({ addedPath: filePath }, priorChunk ? "memory-mutate" : "memory-create");
         log.debug(`wrote chunk ${id} (${chunkIndex + 1}/${chunkTotal}) to ${filePath}`);
       }
     );
@@ -6690,6 +6934,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           memory.frontmatter.invalidatedBy === supersessionMetadata.invalidatedBy));
     const isExactReplay = (memory: MemoryFile): boolean =>
       options.acceptExactReplay === true && matchesSupersession(memory);
+    const isActive = (memory: MemoryFile): boolean =>
+      inferMemoryStatus(memory.frontmatter, toMemoryPathRel(this.baseDir, memory.path)) === "active";
     let oldMemory: MemoryFile | undefined;
     if (options.expectedSnapshot?.path) {
       const selected = await this.readMemoryByPath(options.expectedSnapshot.path);
@@ -6704,19 +6950,19 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
       oldMemory = selected;
     } else {
-      const memories = [
-        ...(await this.readAllMemories()),
-        ...(await this.readAllColdMemories()),
-        ...(await this.readArchivedMemories()),
-      ];
-      const candidates = memories.filter((memory) => memory.frontmatter.id === oldMemoryId);
-      oldMemory =
-        candidates.find(
-          (memory) =>
-            inferMemoryStatus(memory.frontmatter, toMemoryPathRel(this.baseDir, memory.path)) === "active",
-        ) ??
-        candidates.find(isExactReplay) ??
-        candidates[0];
+      const found = await this.getMemoryById(oldMemoryId);
+      if (found && isActive(found)) {
+        oldMemory = found;
+      } else {
+        // Another copy may be the active one, also in the cold or archive tier.
+        const memories = [
+          ...(await this.readAllMemories()),
+          ...(await this.readAllColdMemories()),
+          ...(await this.readArchivedMemories()),
+        ];
+        const candidates = memories.filter((memory) => memory.frontmatter.id === oldMemoryId);
+        oldMemory = candidates.find(isActive) ?? candidates.find(isExactReplay) ?? candidates[0];
+      }
       if (
         oldMemory &&
         options.expectedSnapshot &&
@@ -6727,9 +6973,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
     }
     if (!oldMemory) return false;
-    const requireActiveAtWrite =
-      options.requireActive === true ||
-      inferMemoryStatus(oldMemory.frontmatter, toMemoryPathRel(this.baseDir, oldMemory.path)) === "active";
+    const requireActiveAtWrite = options.requireActive === true || isActive(oldMemory);
 
     const operationId = createHash("sha256")
       .update(
@@ -6797,7 +7041,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       });
       if (!written) return false;
       exactReplay = written === "exact-replay";
-      const mentionBefore = { entityRef: currentBefore.frontmatter.entityRef, origin: currentBefore.frontmatter.origin };
+      const mentionBefore = { ...currentBefore.frontmatter };
       if (exactReplay && typeof updatedFm.entityRef === "string") {
         await this.entityRefRepair.repair(
           currentBefore.path,
@@ -6830,7 +7074,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         readMemoryByPath: (filePath) => this.readMemoryByPath(filePath),
         isColdOrArchiveTierPath: (memoryPath) => this.isColdOrArchiveTierPath(memoryPath),
         invalidateColdMemoriesCache: () => this.invalidateColdMemoriesCache(),
-        invalidateAllMemoriesCache: () => this.invalidateAllMemoriesCache({ indexedText: mentionUnchanged ? false : undefined }),
+        invalidateAllMemoriesCache: () => this.invalidateAllMemoriesCache({ indexedText: mentionUnchanged ? false : undefined, changedPath: currentBefore.path }),
         bumpMemoryCorpusVersion: () => this.bumpMemoryCorpusVersion({ indexedText: mentionUnchanged ? false : undefined }),
         appendLifecycleEvent: async () => {
           let lifecycleEvents: MemoryLifecycleEvent[] = [];
@@ -6865,7 +7109,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
             correlationId: operationId,
           });
         },
-        bumpMemoryStatusVersion: () => this.bumpMemoryStatusVersion(),
+        bumpMemoryStatusVersion: () => this.bumpMemoryStatusVersion(currentBefore.path),
         hasExactTombstone: (input) => this.hasExactTombstone(input),
         appendTombstone: (input) => this.appendTombstone(input),
         writeSealedMemory: (envelope, extras) => this.writeSealedMemory(envelope, extras),
@@ -6945,6 +7189,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           return true;
         });
         if (!written) continue;
+        // Corpus bump before the lifecycle append (#1902). Epoch moves only if repair changed entityRef or origin.
         this.bumpMemoryCorpusVersion({ indexedText: entityMentionEpoch.neutral(currentBefore.frontmatter, updatedFm) ? false : undefined });
         await this.appendGeneratedMemoryLifecycleEventFailOpen("storage.archiveMemories", {
           memoryId: id,
@@ -6993,8 +7238,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     links: MemoryLink[],
     lifecycle?: MemoryLifecycleEventWriteOptions
   ): Promise<boolean> {
-    const memories = await this.readAllMemories();
-    const memory = memories.find((m) => m.frontmatter.id === memoryId);
+    const memory = await this.getMemoryById(memoryId);
     if (!memory) return false;
 
     const existingLinks = memory.frontmatter.links ?? [];

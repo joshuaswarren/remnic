@@ -101,7 +101,11 @@ async function readJson(jsonPath) {
 }
 
 async function writeJson(jsonPath, value, dryRun) {
-  const next = `${JSON.stringify(value, null, 2)}\n`;
+  // openclaw.plugin.json ships compact: OpenClaw caps it at 256 KiB and the
+  // pretty form exceeds the cap, so version bumps must not re-expand it.
+  const next = jsonPath.endsWith("openclaw.plugin.json")
+    ? `${JSON.stringify(value)}\n`
+    : `${JSON.stringify(value, null, 2)}\n`;
   const current = await readFile(jsonPath, "utf8").catch(() => "");
   if (current === next) {
     return false;

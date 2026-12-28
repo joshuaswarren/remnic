@@ -1,5 +1,7 @@
 
-import { sleep as defaultSleep } from "./utils/sleep.js";
+import { raceAbort } from "./abort-error.js";
+import { coerceNumber } from "./connectors/coerce.js";
+import { sleepAbortable } from "./utils/sleep.js";
 
 export interface RetryingFetchOptions {
   /** Request init for every attempt. Ignored when `buildInit` is set. */
@@ -17,7 +19,8 @@ export interface RetryingFetchOptions {
   /**
    * Vendor Retry-After parsing (e.g. a body field). A `null`/`undefined`
    * result falls back to the shared Retry-After header parse, then to
-   * exponential backoff. A number (including 0) is used as-is.
+   * exponential backoff. A finite number (including 0) is clamped to
+   * `[0, maxRetryDelayMs]`; a non-finite one counts as no override.
    */
   retryAfterMs?: (response: Response) => number | null | undefined | Promise<number | null | undefined>;
   /** Wraps an exhausted network/timeout failure into the vendor error. */
@@ -87,6 +90,18 @@ export function retryAfterHeaderMs(response: Response, capMs: number): number | 
   return undefined;
 }
 
+async function waitForRetry(ms: number, { signal, sleep }: RetryingFetchOptions): Promise<void> {
+  signal?.throwIfAborted();
+  try {
+    if (!sleep) await sleepAbortable(ms, signal);
+    else if (!signal) await sleep(ms);
+    else await raceAbort(Promise.resolve().then(() => sleep(ms)), signal);
+  } catch (err) {
+    signal?.throwIfAborted();
+    throw err;
+  }
+}
+
 /**
  * Fetch with retries on network failures, 429, and 5xx. Returns the
  * final response (ok or non-retryable status) for the caller to
@@ -98,7 +113,6 @@ export async function retryingFetch(
   options: RetryingFetchOptions,
 ): Promise<Response> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const sleep = options.sleep ?? defaultSleep;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
   const maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
@@ -123,7 +137,7 @@ export async function retryingFetch(
     } catch (err) {
       if (options.signal?.aborted) throw err;
       if (attempt < maxRetries) {
-        await sleep(backoffMs(attempt));
+        await waitForRetry(backoffMs(attempt), options);
         continue;
       }
       throw options.networkError(err, attempts, { timedOut: timeoutSignal.aborted });
@@ -132,10 +146,14 @@ export async function retryingFetch(
     if (response.status === 429 || response.status >= 500) {
       lastError = await options.retryableError(response);
       if (attempt < maxRetries) {
-        const override = options.retryAfterMs ? await options.retryAfterMs(response) : undefined;
-        const delay = override ?? retryAfterHeaderMs(response, maxRetryDelayMs) ?? backoffMs(attempt);
+        const raw = options.retryAfterMs ? await options.retryAfterMs(response) : undefined;
+        const parsed = coerceNumber(raw, "vendor retryAfterMs override");
+        const delay =
+          (parsed === undefined ? undefined : Math.min(maxRetryDelayMs, Math.max(0, parsed))) ??
+          retryAfterHeaderMs(response, maxRetryDelayMs) ??
+          backoffMs(attempt);
         discardResponseBody(response);
-        await sleep(delay);
+        await waitForRetry(delay, options);
         continue;
       }
       discardResponseBody(response);

@@ -56,7 +56,7 @@ By default, Remnic looks under:
     <run-id>.json
   shadow/
     YYYY-MM-DD/
-      <trace-id>.json
+      <sha256(trace-id)[:24]>.json
   baselines/
     <snapshot-id>.json
 ```

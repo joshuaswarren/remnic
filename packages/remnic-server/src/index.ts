@@ -29,10 +29,12 @@ import {
   createStartupSyncEnsurers,
   logListenerBound,
   runStartupSearchWarmup,
+  type StartupReadinessOutcome,
   type StartupReadinessState,
 } from "./startup-readiness.js";
 import { parseAdminConsoleConfig, parseOptionalBoolean, parseOptionalString, type AdminConsoleServerFields, type ParsedAdminConsoleConfig } from "./admin-console-config.js";
 export { envOverrides };
+export { isPlainRecord };
 export {
   completeStartupReadiness,
   runStartupSearchWarmup,
@@ -40,6 +42,7 @@ export {
   type StartupReadinessState,
 } from "./startup-readiness.js";
 
+// ── Config loading ──────────────────────────────────────────────────────────
 
 export interface ServerConfig {
   remnic: Record<string, unknown>;
@@ -63,6 +66,8 @@ export interface ServerConfig {
     readinessDegradedAfterAttempts?: unknown;
     /** OAuth authorization-server facade for ChatGPT dev-mode apps (parsed by oauth.ts). */
     oauth?: unknown;
+    /** When false this process runs no in-process background scheduling — a `remnic-worker` owns it (issue #3867). Default true. */
+    backlogDrainEnabled?: unknown;
   } & AdminConsoleServerFields;
 }
 function parseServerPort(value: unknown, source: string): number {
@@ -77,7 +82,6 @@ function parseServerPort(value: unknown, source: string): number {
   }
   return port;
 }
-
 
 function parseOptionalNonEmptyString(value: unknown, source: string): string | undefined {
   const parsed = parseOptionalString(value, source);
@@ -101,9 +105,10 @@ function parseOptionalPositiveInteger(value: unknown, source: string): number | 
   return parsed;
 }
 
-
 function parseOptionalNonNegativeInteger(value: unknown, source: string): number | undefined {
   if (value === undefined) return undefined;
+  // Reject blank strings BEFORE coercion: Number("") is 0, which would
+  // silently enable the 0-means-strict-gate semantics (codex review).
   const parsed = typeof value === "string"
     ? value.trim() === "" ? Number.NaN : Number(value.trim())
     : value;
@@ -124,6 +129,7 @@ export interface ParsedServerConfig extends ParsedAdminConsoleConfig {
   writeRateLimitWindowMs?: number;
   readinessOverride: boolean;
   readinessDegradedAfterAttempts: number;
+  backlogDrainEnabled: boolean;
 }
 
 export function parseServerConfig(
@@ -149,6 +155,7 @@ export function parseServerConfig(
     ),
     ...parseAdminConsoleConfig(raw),
     readinessOverride: parseOptionalBoolean(raw.readinessOverride, "server.readinessOverride") ?? false,
+    backlogDrainEnabled: parseOptionalBoolean(raw.backlogDrainEnabled, "server.backlogDrainEnabled") ?? true,
     readinessDegradedAfterAttempts:
       parseOptionalNonNegativeInteger(
         raw.readinessDegradedAfterAttempts,
@@ -156,7 +163,6 @@ export function parseServerConfig(
       ) ?? STARTUP_DEGRADED_AFTER_ATTEMPTS,
   };
 }
-
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -224,7 +230,7 @@ type EffectiveServerRuntimeConfig = {
   parsedServerConfig: ParsedServerConfig;
 };
 
-function resolveEffectiveServerRuntimeConfig(
+export function resolveEffectiveServerRuntimeConfig(
   options?: ServerRuntimeOptions,
 ): EffectiveServerRuntimeConfig {
   const resolvedConfigPath = discoverConfigPath(options?.configPath);
@@ -234,6 +240,9 @@ function resolveEffectiveServerRuntimeConfig(
   if (options?.host !== undefined) cliServerConfig.host = options.host;
   if (options?.authToken !== undefined) cliServerConfig.authToken = options.authToken;
   if (options?.port !== undefined) cliServerConfig.port = options.port;
+  // User-facing config (server.port, REMNIC_PORT, --port) stays 1-65535 so
+  // runServerHealthcheck's configured-port probe never targets port 0.
+  // allowEphemeralPort bypasses the parser AFTER validation instead.
   const ephemeralRequested = options?.allowEphemeralPort === true && options.port === undefined;
   const serverConfig = {
     ...fileConfig.server,
@@ -263,11 +272,15 @@ export function mergeRemnicConfigForServer(
 ): Record<string, unknown> {
   const effectiveEnvRemnic = { ...(envRemnic ?? {}) };
   if (isOpenaiApiKeyDisabled(fileRemnic.openaiApiKey)) {
+    // A local/gateway-only deployment can explicitly disable the direct
+    // OpenAI client. Preserve that opt-out even when the process has a
+    // global OPENAI_API_KEY for unrelated tools.
     delete effectiveEnvRemnic.openaiApiKey;
   }
   return { ...fileRemnic, ...effectiveEnvRemnic };
 }
 
+// ── Helpers ─────────────────────────────────────────────────────────────────
 
 const WRITABLE_BOOLEAN_CONFIG_KEYS = new Set([
   "citationsAutoDetect",
@@ -739,6 +752,7 @@ export function createSupportPassportServerRuntime(
   };
 }
 
+// ── Server startup ──────────────────────────────────────────────────────────
 
 export interface ServerResult {
   config: PluginConfig;
@@ -746,8 +760,10 @@ export interface ServerResult {
   httpServer: EngramAccessHttpServer;
   host: string;
   port: number;
-  /** The daemon-owned extraction backlog scheduler (started, draining claims). */
-  backlogScheduler: BacklogScheduler;
+  /** Completes after initialization and warm-up, not merely listener bind or degraded readiness. */
+  startupReadiness: Promise<StartupReadinessOutcome>;
+  /** The daemon-owned extraction backlog scheduler (started, draining claims); undefined when server.backlogDrainEnabled is false. */
+  backlogScheduler: BacklogScheduler | undefined;
   /** Stop HTTP, cancel startup work, abort deferred init, and destroy the orchestrator. */
   stop: () => Promise<void>;
   /** Cancel any pending startup-sync retry timers. Called automatically on shutdown. */
@@ -759,6 +775,10 @@ export interface ServerResult {
 export async function startServer(options?: ServerRuntimeOptions): Promise<ServerResult> {
   initLogger();
 
+  // Startup driver-load check (issue #1829): a wrong-ABI better-sqlite3 build
+  // previously failed projection opens as a silent null (like a missing file),
+  // so memory lists fell back to a full-corpus scan with no visible error.
+  // Probe once and log LOUDLY; do not crash — the fallback still serves.
   const driverProbe = probeBetterSqlite3Driver();
   if (!driverProbe.ok) {
     const detailSuffix = driverProbe.detail ? ` (${driverProbe.detail})` : "";
@@ -781,20 +801,34 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
 
   const config = parseConfig(remnicConfig);
   const codexRunner = getCodexSubscriptionRunnerForOwner(config);
+  // Re-init now that config is known: the top-of-startServer call runs before
+  // the config is read, which left `debug: true` silently inert (#2209).
   initLogger(undefined, config.debug);
   log.debug(`debug logging enabled from config (${resolvedConfigPath.source})`);
-  const orchestrator = new Orchestrator(config);
-  await orchestrator.initialize();
-
   const readiness: StartupReadinessState = { ready: false, warmupAttempts: 0, lastError: null, degraded: false };
+  const orchestrator = new Orchestrator(config);
+  // Start initialization without awaiting it: the QMD probe/collection pass can
+  // take tens of seconds, and the listener must already be bound so clients get
+  // retryable 503s instead of refusals or a later token-drop 401. The catches
+  // only mark the promises handled; initializationReady stays rejection-visible.
+  const initialization = orchestrator.initialize();
+  const initializationReady = initialization.then(() => orchestrator.deferredReady);
+  initializationReady.catch(() => undefined);
+  void initialization.catch((err) => {
+    log.error(`orchestrator initialization failed; readiness gate remains closed: ${err}`);
+  });
 
   const authToken = parsedServerConfig.authToken ?? readCompatEnv("REMNIC_AUTH_TOKEN", "ENGRAM_AUTH_TOKEN") ?? "";
 
+  // Connector tokens are loaded dynamically per request via authTokensGetter
+  // so that token generate/revoke takes effect without server restart
   if (!authToken && getAllValidTokens().length === 0) {
     log.warn("No auth token set — server will reject all requests. Set REMNIC_AUTH_TOKEN, server.authToken in config, or generate tokens with 'remnic token generate'.");
   }
+  // OAuth facade (ChatGPT developer-mode apps): file block < REMNIC_OAUTH_* env.
+  // Parsed strictly — invalid values abort startup with a precise message.
   const oauthConfig = applyOAuthEnvOverrides((serverConfig as { oauth?: unknown }).oauth);
-  const oauthRequestHandler = buildOAuthRequestHandler(oauthConfig);
+  const oauthRequestHandler = buildOAuthRequestHandler(oauthConfig, { readiness: () => readiness });
   const supportPassportRuntime = createSupportPassportServerRuntime(
     orchestrator, config, oauthRequestHandler,
     { reviewDeckEnabled: parsedServerConfig.adminConsoleMemoryReviewEnabled },
@@ -804,6 +838,9 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     host: parsedServerConfig.host,
     port: parsedServerConfig.port,
     authToken: authToken || undefined,
+    // Entry-based getter: validation + connector identity from ONE cached
+    // snapshot (see tokens.ts). Path policy pins OAuth-minted tokens to the MCP
+    // endpoint only; all other tokens keep full access (pre-OAuth behavior).
     authTokenEntriesGetter: () => getAllValidTokenEntriesCached(),
     tokenPathPolicy: (connector, pathname) => !isOAuthConnector(connector) || pathname === "/mcp",
     readiness: () => readiness,
@@ -823,6 +860,8 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     citationsEnabled: config.citationsEnabled,
     citationsAutoDetect: config.citationsAutoDetect,
     emitLegacyTools: config.emitLegacyTools,
+    mcpToolProfile: config.mcpToolProfile,
+    mcpSessionStorePath: path.join(config.memoryDir, ".mcp-sessions.json"),
     externalRequestHandler: supportPassportRuntime.externalRequestHandler,
     ...(oauthConfig.enabled
       ? {
@@ -838,19 +877,32 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   let port: number;
   let backlogScheduler: BacklogScheduler | undefined;
   try {
-    ({ host, port } = await httpServer.start()); orchestrator.maintenanceScheduler.armCompoundingWeeklyCron(); logListenerBound(host, port);
-    backlogScheduler = startBacklogScheduler(orchestrator);
+    ({ host, port } = await httpServer.start());
+    logListenerBound(host, port);
+    // Keep startServer's initialized-service contract, but hold this await
+    // AFTER the bind: clients can connect during the slow QMD phase and
+    // receive retryable 503s instead of a refused connection.
+    await initialization;
+    if (parsedServerConfig.backlogDrainEnabled) orchestrator.maintenanceScheduler.armCompoundingWeeklyCron();
+    // server.backlogDrainEnabled=false defers draining to remnic-worker (#3867).
+    backlogScheduler = parsedServerConfig.backlogDrainEnabled ? startBacklogScheduler(orchestrator) : undefined
   } catch (err) {
     await cleanupFailedStartup(orchestrator, httpServer, codexRunner);
     throw err;
   }
 
+  // Fire-and-forget: retry the QMD startup sync without blocking the listener,
+  // which is already bound above and gates requests with retryable 503s until
+  // ready; the AbortController lets shutdown cancel pending retries.
   const startupSyncAbort = new AbortController();
   const readinessAbort = new AbortController();
   startEventLoopLagMonitor({ signal: readinessAbort.signal });
+  // The two sync levels (#3518): the warm-up gate takes the readiness level
+  // (probe + collection ensure) while the post-ready retry loop owns the
+  // corpus update via the full sync.
   const { ensureSearchReady, ensureStartupSync } = createStartupSyncEnsurers(orchestrator);
   const readinessTask = completeStartupReadiness({
-    deferredReady: orchestrator.deferredReady,
+    deferredReady: initializationReady,
     warmup: (signal) => runStartupSearchWarmup({
       signal,
       isAvailable: () => orchestrator.qmd.isAvailable(),
@@ -875,6 +927,8 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     },
     shutdownSignal: readinessAbort.signal,
   });
+  // Wrap httpServer.stop() so that existing callers also get full lifecycle
+  // cleanup: retry timers, deferred init, HTTP listener, and orchestrator.
   const originalStop = httpServer.stop.bind(httpServer);
   let stopPromise: Promise<void> | undefined;
   const stop = async (): Promise<void> => {
@@ -898,7 +952,6 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     return stopPromise;
   };
   httpServer.stop = stop;
-  const startedBacklogScheduler = backlogScheduler as BacklogScheduler;
 
   orchestrator.deferredReady.then(() => {
     if (startupSyncAbort.signal.aborted) {
@@ -906,11 +959,21 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
       return;
     }
 
+    // Skip retries when search is explicitly disabled via config or when the
+    // orchestrator already resolved to a noop backend (e.g. missing collection
+    // detected during deferredInitialize). Both cases mean no sync should ever
+    // run; scheduling retries would create misleading operational noise and
+    // unnecessary background work on every server start.
     if (!config.qmdEnabled || orchestrator.qmd.debugStatus() === "backend=noop") {
       log.debug("QMD startup-sync: search disabled or noop backend, skipping retries");
       return;
     }
 
+    // Retry when either: (a) QMD is not available yet (cold-start race), or
+    // (b) QMD is available but the deferred init sync step failed silently
+    // (e.g., update errors swallowed by backend, throttle skip, transient
+    // network failure). Without (b), the daemon permanently serves stale
+    // recall after a failed sync despite healthy QMD probe.
     const needsRetry = !orchestrator.qmd.isAvailable() || !orchestrator.deferredSyncSucceeded;
     if (!needsRetry) {
       log.debug("QMD startup-sync: deferred init completed successfully, no retries needed");
@@ -952,7 +1015,10 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     log.warn(`Deferred init error: ${err}`);
   });
 
-  return { config, service, httpServer, host, port, stop, backlogScheduler: startedBacklogScheduler, cancelStartupSync: () => startupSyncAbort.abort(), abortDeferredInit: () => orchestrator.abortDeferredInit() };
+  return {
+    config, service, httpServer, host, port, stop, backlogScheduler, startupReadiness: readinessTask,
+    cancelStartupSync: () => startupSyncAbort.abort(), abortDeferredInit: () => orchestrator.abortDeferredInit(),
+  };
 }
 
 const HEALTHCHECK_TIMEOUT_MS = 5_000;
@@ -1004,6 +1070,7 @@ export async function runServerHealthcheck(options?: {
   );
 }
 
+// ── CLI entry point ──────────────────────────────────────────────────────────
 
 const BOOLEAN_CLI_OPTIONS = new Set(["help", "healthcheck"]);
 const VALUE_CLI_OPTIONS = new Set(["config", "host", "port", "auth-token"]);
@@ -1106,6 +1173,7 @@ Environment:
 
   console.log(`Remnic server listening on http://${result.host}:${result.port}`);
 
+  // Graceful shutdown
   const shutdown = async (signal: string) => {
     console.log(`\nReceived ${signal}, shutting down...`);
     await result.stop();
@@ -1116,6 +1184,10 @@ Environment:
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
+// Auto-run when executed directly
+// Matches direct execution of `node .../remnic-server/dist/index.js` or
+// `node .../remnic-server/src/index.ts`. Package command names are handled by
+// the bin wrappers in ../bin so importing this module cannot start twice.
 if (
   process.argv[1] &&
   /(?:remnic-server|engram-server)[\\/](?:dist|src)[\\/]index\.[jt]s$/.test(process.argv[1])

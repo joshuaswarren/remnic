@@ -1,3 +1,9 @@
+/**
+ * WearablesService — the single implementation behind every wearables
+ * access surface (CLI, MCP tools, HTTP routes). Surfaces stay thin and
+ * delegate here; formatting differences live with the surface, behavior
+ * lives here (same renderer-sharing rule as recall explain/xray).
+ */
 
 import {
   correctionsFilePath,
@@ -5,6 +11,7 @@ import {
   saveCorrectionsFile,
   compileCorrectionRule,
 } from "./corrections.js";
+import { isAbortError } from "../abort-error.js";
 import { describeErrorForOperator, WearablesInputError } from "./errors.js";
 import { inferMemoryStatus } from "../memory-lifecycle-ledger-utils.js";
 import { persistUnderFactDedupWindow } from "../orchestration/fact-dedup-window.js";
@@ -175,11 +182,22 @@ export interface WearableDayTranscriptView {
   overlapsWith: string[];
 }
 
+/**
+ * Build the memory writer used by wearable syncs. The storage fact
+ * hash index only covers category "fact", so dedup for the other
+ * categories wearables write (moment digests, decisions, preferences,
+ * commitments) additionally scans existing wearable-tagged memories for
+ * an exact content match — without this, a forced or retried day
+ * re-writes identical digests and candidates (Codex P2 on PR #1458).
+ * The scan is bounded to wearable-sourced memories and sits on the
+ * cached readAllMemories() path.
+ */
 export function createWearableMemoryWriter(
   storage: WearableStorageIo,
 ): WearableMemoryGenDeps["writer"] {
   return {
     writeSealedMemory: async (envelope, extras) => {
+      // Facts register in the fact hash index, so extraction and a wearable sync
       // can commit the same new fact. Commit it under the window extraction uses
       // and recheck the index there. Other categories keep the direct write: the
       // index does not cover them, and the corpus scan stays outside the window.
@@ -199,6 +217,7 @@ export function createWearableMemoryWriter(
     demoteWearableMemory: storage.demoteWearableMemory.bind(storage),
     hasFactContentHash: async (content: string) => {
       if (await storage.hasFactContentHash(content)) return true;
+      // Compare with the "[Attributes: ...]" enrichment suffix removed
       // on BOTH sides — stored wearable bodies carry it, callers pass
       // raw fact text. Without the strip, digest/candidate dedup never
       // matched attribute-bearing memories.
@@ -214,6 +233,7 @@ export function createWearableMemoryWriter(
   };
 }
 
+/** Mirrors the storage-layer guard so surface inputs fail as 400s. */
 const SOURCE_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 
 function assertValidSourceId(source: string): void {
@@ -254,6 +274,17 @@ export class WearablesService {
     );
   }
 
+  /**
+   * How many sources a full (no `source` option) sync will attempt. The
+   * auto-sync scheduler compares this against the returned summaries to
+   * detect a partial pass: fewer summaries than enabled sources means
+   * at least one source failed and the deep-pass marker must stay open.
+   */
+  enabledSourceCount(): number {
+    return this.enabledSources().length;
+  }
+
+  /** Status for every configured source (and connector availability). */
   async status(): Promise<{
     enabled: boolean;
     timezone: string;
@@ -287,6 +318,7 @@ export class WearablesService {
     };
   }
 
+  /** Run a sync for one source or all enabled sources. */
   async sync(
     options: WearableSyncOptions & { source?: string },
   ): Promise<WearableSyncSummary[]> {
@@ -331,83 +363,117 @@ export class WearablesService {
       : null;
 
     const summaries: WearableSyncSummary[] = [];
+    const sourceFailures: string[] = [];
+    let firstSourceError: unknown;
     for (const [sourceId, settings] of targets) {
       const registration = getWearableConnector(sourceId);
       if (!registration) {
-        throw new WearablesInputError(
-          `wearable source '${sourceId}' is enabled but its connector package is not installed.\n` +
-            `Install it alongside Remnic:\n  npm install ${builtInConnectorPackageSpecifier(sourceId)}`,
+        // Same isolation as a runtime source failure: a missing optional
+        // connector package must not stall every other wearable's tick.
+        sourceFailures.push(
+          `${sourceId}: connector package is not installed — npm install ${builtInConnectorPackageSpecifier(sourceId)}`,
         );
+        continue;
       }
       const connector = registration.factory({
         settings,
         timezone: this.timezone(),
       });
-      const summary = await syncWearableSource(
-        connector,
-        settings,
-        this.deps.config,
-        options,
-        {
-          memoryDir: storage.dir,
-          locationConfig: this.deps.locationConfig,
-          readDayContentHash: async (source, date) => {
-            const raw = await storage.readWearableDayTranscript(source, date);
-            if (raw === null) return null;
-            return parseDayTranscript(raw)?.meta.contentHash ?? null;
-          },
-          writeDayTranscript: (source, date, serialized) =>
-            storage.writeWearableDayTranscript(source, date, serialized),
-          afterWrites: this.deps.reindexSearch,
-          memoryGen,
-          // sources' stored transcripts for the same day...
-          readOtherSourceDayBodies: async (date, excludeSource) => {
-            const bodies = new Map<string, string>();
-            const days = await storage.listWearableTranscriptDays();
-            for (const entry of days) {
-              if (entry.date !== date || entry.source === excludeSource) continue;
-              if (bodies.size >= 4) break;
-              const raw = await storage.readWearableDayTranscript(entry.source, entry.date);
-              if (raw === null) continue;
-              bodies.set(entry.source, parseDayTranscript(raw)?.body ?? raw);
-            }
-            return bodies;
-          },
-          // resolves through the canonical inferMemoryStatus so rows
-          // archived via `archivedAt` (or an archive/ path) without an
-          // explicit status never count. Explicit allow-list: active
-          // rows AND pending_review rows — a borderline fact observed
-          // again on a later day is repetition signal and the support
-          // boost is how it earns promotion. Rejected/quarantined/
-          // superseded/archived/forgotten rows never count (CLAUDE.md
-          // rule 53). Bodies feed token matching with the
-          // "[Attributes: ...]" enrichment suffix stripped — attribute
-          // metadata must never grant corroboration.
-          listSupportMemories: async () => {
-            const memories = await storage.readAllMemories();
-            const support: Array<{ id: string; content: string }> = [];
-            for (const memory of memories) {
-              if (isSupportPassportPrivateMemory(memory)) continue;
-              // WearableStorageIo narrows MemoryFrontmatter for
-              // testability; production hands us the real thing.
-              const status = inferMemoryStatus(
-                memory.frontmatter as MemoryFrontmatter,
-                memory.path,
-              );
-              if (status !== "active" && status !== "pending_review") {
-                continue;
-              }
-              support.push({
-                id: memory.frontmatter.id,
-                content: stripAttributesSuffix(memory.content),
-              });
-            }
-            return support;
-          },
-        },
-      );
-      summaries.push(summary);
+      try {
+        summaries.push(
+          await syncWearableSource(
+            connector,
+            settings,
+            this.deps.config,
+            options,
+            {
+              memoryDir: storage.dir,
+              locationConfig: this.deps.locationConfig,
+              readDayContentHash: async (source, date) => {
+                const raw = await storage.readWearableDayTranscript(source, date);
+                if (raw === null) return null;
+                return parseDayTranscript(raw)?.meta.contentHash ?? null;
+              },
+              writeDayTranscript: (source, date, serialized) =>
+                storage.writeWearableDayTranscript(source, date, serialized),
+              afterWrites: this.deps.reindexSearch,
+              memoryGen,
+              // Cross-device corroboration evidence (smart mode): other
+              // sources' stored transcripts for the same day...
+              readOtherSourceDayBodies: async (date, excludeSource) => {
+                const bodies = new Map<string, string>();
+                const days = await storage.listWearableTranscriptDays();
+                for (const entry of days) {
+                  if (entry.date !== date || entry.source === excludeSource) continue;
+                  if (bodies.size >= 4) break;
+                  const raw = await storage.readWearableDayTranscript(entry.source, date);
+                  if (raw === null) continue;
+                  bodies.set(entry.source, parseDayTranscript(raw)?.body ?? raw);
+                }
+                return bodies;
+              },
+              // ...and existing memories for the support boost. Status
+              // resolves through the canonical inferMemoryStatus so rows
+              // archived via `archivedAt` (or an archive/ path) without an
+              // explicit status never count. Explicit allow-list: active
+              // rows AND pending_review rows — a borderline fact observed
+              // again on a later day is repetition signal and the support
+              // boost is how it earns promotion. Rejected/quarantined/
+              // superseded/archived/forgotten rows never count (CLAUDE.md
+              // rule 53). Bodies feed token matching with the
+              // "[Attributes: ...]" enrichment suffix stripped — attribute
+              // metadata must never grant corroboration.
+              listSupportMemories: async () => {
+                const memories = await storage.readAllMemories();
+                const support: Array<{ id: string; content: string }> = [];
+                for (const memory of memories) {
+                  if (isSupportPassportPrivateMemory(memory)) continue;
+                  // SAFETY: WearableStorageIo narrows MemoryFrontmatter for
+                  // testability; production hands us the real thing.
+                  const status = inferMemoryStatus(
+                    memory.frontmatter as MemoryFrontmatter,
+                    memory.path,
+                  );
+                  if (status !== "active" && status !== "pending_review") {
+                    continue;
+                  }
+                  support.push({
+                    id: memory.frontmatter.id,
+                    content: stripAttributesSuffix(memory.content),
+                  });
+                }
+                return support;
+              },
+            },
+          ),
+        );
+      } catch (err) {
+        // One provider being down (expired key, vendor API outage) must
+        // not stall every other wearable's sync for the tick. stop()
+        // cancellation is shutdown, not a provider failure — rethrow it
+        // so the scheduler's stopped guard sees it and the deep-pass
+        // marker never advances for an aborted tick.
+        if (isAbortError(err)) throw err;
+        sourceFailures.push(`${sourceId}: ${describeErrorForOperator(err)}`);
+        firstSourceError ??= err;
+      }
     }
+    if (sourceFailures.length > 0) {
+      const aggregate =
+        `wearables: ${sourceFailures.length}/${targets.length} wearable source(s) failed — ` +
+        sourceFailures.join("; ") +
+        (summaries.length > 0 ? " (continuing with the sources that succeeded)" : "");
+      log.warn(aggregate);
+      if (summaries.length === 0) {
+        throw (
+          firstSourceError ??
+          new WearablesInputError(
+            `every enabled wearable source failed: ${sourceFailures.join("; ")}`,
+          )
+        );
+      }
+    }
+    // Tail step (issue #1900): a wearable sync changed a day's audio, so fan out
     // the affected days to the injected build hook (wired to the meetings
     // service's debounced rebuild). Fires for every sync path — auto-sync and
     // manual HTTP/MCP/CLI backfill alike — since they all share this service.
@@ -428,6 +494,7 @@ export class WearablesService {
     return summaries;
   }
 
+  /** Verify connectivity/credentials for one source. */
   async checkAuth(sourceId: string): Promise<{ ok: boolean; detail?: string }> {
     this.assertEnabled();
     await ensureBuiltInWearableConnectors();
@@ -448,6 +515,7 @@ export class WearablesService {
       timezone: this.timezone(),
     });
     try {
+      // Connector detail strings are authored guidance (plus
       // name+errno network summaries) — safe to pass through verbatim.
       return await connector.verifyAuth();
     } catch (err) {
@@ -486,6 +554,7 @@ export class WearablesService {
         source,
         date,
         meta: parsed?.meta ?? null,
+        // Decode escaped segment text for display: the stored body is an
         // internal line-based serialization (newlines/backslashes escaped
         // so segment text survives the serialize -> reconstruct round
         // trip); user-facing view surfaces must show the original text.
@@ -503,6 +572,7 @@ export class WearablesService {
     return views;
   }
 
+  /** List days that have stored transcripts. */
   async listDays(
     sourceId?: string,
   ): Promise<Array<{ source: string; date: string }>> {
@@ -511,6 +581,7 @@ export class WearablesService {
     return storage.listWearableTranscriptDays(sourceId);
   }
 
+  // -- cross-source fusion (#1810) -----------------------------------------
 
   /**
    * Fuse all enabled sources' stored transcripts for one day into a
@@ -552,6 +623,7 @@ export class WearablesService {
       });
       sourceTimezones.push(parsed?.meta.timezone ?? "");
     }
+    // Reconstruct the normalized inputs once and derive the sources that
     // actually CONTRIBUTE conversations/clocks for the day. The sync path
     // can persist an explicit EMPTY (all-elided / zero-conversation)
     // transcript for days whose segments were all dropped; such a file
@@ -566,6 +638,7 @@ export class WearablesService {
       .filter((entry) =>
         reconstructed.some((input) => input.source === entry.source),
       );
+    // Mixed-timezone guard: reconstructFusionInputs rebuilds every clock as
     // `${date}T${HH}:${MM}:00Z` and compares local HH:MM clocks across sources
     // as if they shared one timezone. That comparison is ONLY valid when every
     // CONTRIBUTING source (one that reconstructs to >=1 conversation) carries
@@ -592,6 +665,7 @@ export class WearablesService {
         log.warn(
           `wearables fusion: skipping ${date} — sources were rendered under differing timezones (${detail}); reconstructFusionInputs only compares local clocks correctly when every source shares one explicit IANA timezone id`,
         );
+        // Clear any previously-fused artifact for this day: a day that
         // fused successfully before must not keep serving a stale view
         // now that this run explicitly refuses to fuse (issue #1849).
         await storage.fusionArtifactStore().deleteFusedDay(date);
@@ -614,6 +688,7 @@ export class WearablesService {
       windowToleranceMs: this.deps.config.fusion.windowToleranceMs,
       sourceTrust,
     });
+    // Idempotent skip-unchanged: do not rewrite when the input content
     // hash matches the stored artifact, the stored body parsed cleanly
     // into a well-formed conversation set, AND the stored body hash still
     // matches a recompute over the stored body itself. A
@@ -730,12 +805,14 @@ export class WearablesService {
     const matchesScope = (source: string, date: string): boolean => {
       if (options.source !== undefined && source !== options.source) return false;
       if (options.from !== undefined && date < options.from) return false;
+      // Half-open scan semantics aren't meaningful for whole-day files;
       // `to` is inclusive of the named day.
       if (options.to !== undefined && date > options.to) return false;
       return true;
     };
 
     if (this.deps.searchBackend) {
+      // The index stores escaped segment text (real newlines become
       // the two characters \n, lone backslashes are doubled). A query
       // containing those characters in their ORIGINAL decoded form will
       // not match the indexed representation, so we ALSO search the
@@ -757,6 +834,7 @@ export class WearablesService {
           const dedupeKey = `${located.source}:${located.date}`;
           if (seen.has(dedupeKey)) continue;
           seen.add(dedupeKey);
+          // The indexed snippet mirrors the stored body's escape encoding.
           // Read the file once to learn whether it was written by the
           // escape-aware serializer so a LEGACY file's literal two-character
           // \n/\r is never decoded (#1849).
@@ -774,6 +852,7 @@ export class WearablesService {
         }
         if (results.length >= limit) break;
       }
+      // The index spans the whole memory dir, so ordinary memory
       // files can crowd transcripts out of the top hits entirely.
       // Zero in-scope hits therefore doesn't mean "no transcript
       // matches" — fall through to the bounded scan in that case
@@ -784,6 +863,7 @@ export class WearablesService {
       }
     }
 
+    // Fallback scan: newest days first, bounded, case-insensitive.
     const storage = await this.deps.getStorage();
     const days = await storage.listWearableTranscriptDays(options.source);
     const needle = trimmed.toLowerCase();
@@ -793,6 +873,7 @@ export class WearablesService {
       const raw = await storage.readWearableDayTranscript(source, date);
       if (raw === null) continue;
       const scanParsed = parseDayTranscript(raw);
+      // Decode escaped segment text so searches match AND snippets show
       // the ORIGINAL text (e.g. a real newline or backslash), not the
       // internal escape serialization — but ONLY for bodies written by
       // the escape-aware serializer; legacy bodies are searched verbatim
@@ -880,6 +961,7 @@ export class WearablesService {
     return results.slice(0, limit);
   }
 
+  // -- speakers -------------------------------------------------------------
 
   async listSpeakers(): Promise<SpeakerRegistry> {
     const storage = await this.deps.getStorage();
@@ -935,6 +1017,7 @@ export class WearablesService {
     return registry;
   }
 
+  // -- corrections ----------------------------------------------------------
 
   async listCorrections(): Promise<{
     fromConfig: WearableCorrectionRule[];
@@ -950,6 +1033,7 @@ export class WearablesService {
   }
 
   async addCorrection(rule: WearableCorrectionRule): Promise<void> {
+    // Validate before persisting so a bad rule fails the command, not
     // the next sync.
     compileCorrectionRule(rule, "correction");
     const storage = await this.deps.getStorage();
@@ -1001,6 +1085,7 @@ function clampLimit(
   return value;
 }
 
+/** Map an indexed-search hit path back to (source, date), or null. */
 export function locateTranscriptPath(
   hitPath: string,
 ): { source: string; date: string } | null {

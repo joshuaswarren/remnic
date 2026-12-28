@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig, SignalLevel } from "./types.js";
 import type { BufferEvictionHooks } from "./buffer-eviction.js";
 import type { TriggerDecision } from "./buffer-types.js";
@@ -13,8 +15,44 @@ export const EVICTION_HOOKS: BufferEvictionHooks = {
 
 /** Extracted identities retain whether they came from active or retained turns. */
 export interface DrainedTurnSets {
-  turns: BufferTurn[];
-  retainedTurns: BufferTurn[];
+  turns: DrainTombstone[];
+  retainedTurns: DrainTombstone[];
+}
+
+/**
+ * One extracted occurrence, stored by identity digest instead of the full
+ * turn: tombstone history for a drain claim must stay far below the readable
+ * body bound even for claims with hundreds of MB of turns, while still
+ * suppressing every extracted identity on replay and reconciliation.
+ * `g` is `bufferTurnDigest(turn)`; `n` the extracted occurrence count.
+ */
+export interface DrainTombstone {
+  g: string;
+  n: number;
+}
+
+/** Stable digest of a turn's canonical identity (bufferTurnsEqual ⟺ same digest). */
+export function bufferTurnDigest(turn: BufferTurn): string {
+  return createHash("sha256").update(bufferTurnIdentityKey(turn)).digest("base64");
+}
+
+/** Remove the turns the tombstone markers cover (occurrence-aware; equivalent to subtractBufferTurns over the marked turns). */
+export function subtractBufferTurnsByMarkers(turns: readonly BufferTurn[], markers: readonly DrainTombstone[]): BufferTurn[] {
+  if (markers.length === 0) return [...turns];
+  const counts = new Map<string, number>();
+  for (const marker of markers) counts.set(marker.g, (counts.get(marker.g) ?? 0) + marker.n);
+  const used = new Map<string, number>();
+  const kept: BufferTurn[] = [];
+  for (const turn of turns) {
+    const digest = bufferTurnDigest(turn);
+    const usedCount = used.get(digest) ?? 0;
+    if (usedCount < (counts.get(digest) ?? 0)) {
+      used.set(digest, usedCount + 1);
+      continue;
+    }
+    kept.push(turn);
+  }
+  return kept;
 }
 
 export interface BufferTurnOwner {
@@ -38,6 +76,36 @@ export interface AmbientCaptureProvenance {
   ambientCapture?: boolean;
 }
 
+export interface AsrTurnProvenance {
+  /**
+   * True when this turn's text is a speech-to-text hypothesis that had not
+   * finalised when the turn was recorded (Workbooks #272, AmphionLive). Set
+   * by the ingesting ASR subsystem, never from tool arguments — same
+   * anti-spoofing rule as `ambientCapture`. Extraction drops these turns: a
+   * streaming hypothesis is not something the user committed to saying.
+   */
+  asrPartial?: boolean;
+  /**
+   * True when the utterance was aborted before it finished — barge-in, an
+   * early key release, capture stopped mid-sentence. Set by the ingesting ASR
+   * subsystem, never from tool arguments. Extraction drops these turns so an
+   * aborted voice turn cannot pollute long-term memory.
+   */
+  asrInterrupted?: boolean;
+}
+
+/**
+ * Aborted speech-to-text turns must never reach long-term memory extraction:
+ * extraction, temporal metadata and faithfulness evidence derive from committed
+ * turns only. Clearing accounts for the raw window by identity, so dropping an
+ * aborted turn never leaves a stuck turn.
+ */
+export function isAbortedAsrTurn(
+  turn: Pick<BufferTurn, "asrPartial" | "asrInterrupted">,
+): boolean {
+  return turn.asrPartial === true || turn.asrInterrupted === true;
+}
+
 export function describeError(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (err === null) return "null";
@@ -50,6 +118,34 @@ export function describeError(err: unknown): string {
   }
 }
 
+/**
+ * What the buffer keeps of a turn. Extraction reads only `content`, and
+ * ingestion archives the raw payload to LCM from its own turn objects, so this
+ * returns a copy and never strips the caller's. The payload is also the only
+ * place that names the model or tool behind the text, so that is kept.
+ */
+export function withoutRawPayload(turn: BufferTurn): BufferTurn {
+  const { rawContent, parts: _parts, ...kept } = turn;
+  const capturedFrom = turn.capturedFrom ?? readCapturedFrom(rawContent);
+  return capturedFrom ? { ...kept, capturedFrom } : kept;
+}
+
+const sourceLabel = z.string().regex(/^[\x21-\x7e]{1,200}$/).optional().catch(undefined);
+const rawPayloadSchema = z.object({ provider: sourceLabel, model: sourceLabel, toolName: sourceLabel });
+
+/** Client-reported, so it describes a memory's source and never grants trust. */
+function readCapturedFrom(raw: BufferTurn["rawContent"]): BufferTurn["capturedFrom"] {
+  // Most turns (including restored, stripped turns) have no payload. Avoid
+  // constructing a validation error for each one on admission and reload.
+  if (raw == null) return undefined;
+  const parsed = rawPayloadSchema.safeParse(raw);
+  if (!parsed.success) return undefined;
+  const { provider, model, toolName } = parsed.data;
+  if (toolName) return { tool: toolName };
+  if (model) return { model: provider ? `${provider}/${model}` : model };
+  return undefined;
+}
+
 export function copyBufferTurn(turn: BufferTurn): BufferTurn {
   const copy: BufferTurn = {
     role: turn.role,
@@ -57,6 +153,7 @@ export function copyBufferTurn(turn: BufferTurn): BufferTurn {
     timestamp: turn.timestamp,
   };
   if (typeof turn.sessionKey === "string") copy.sessionKey = turn.sessionKey;
+  if (turn.claimGeneration !== undefined) copy.claimGeneration = turn.claimGeneration;
   if (typeof turn.logicalSessionKey === "string") {
     copy.logicalSessionKey = turn.logicalSessionKey;
   }
@@ -81,6 +178,12 @@ export function copyBufferTurn(turn: BufferTurn): BufferTurn {
   if (typeof turn.ambientCapture === "boolean") {
     copy.ambientCapture = turn.ambientCapture;
   }
+  if (turn.asrPartial !== undefined) {
+    copy.asrPartial = turn.asrPartial;
+  }
+  if (turn.asrInterrupted !== undefined) {
+    copy.asrInterrupted = turn.asrInterrupted;
+  }
   if (turn.sourceValidAt !== undefined) {
     copy.sourceValidAt = turn.sourceValidAt;
   }
@@ -92,6 +195,9 @@ export function copyBufferTurn(turn: BufferTurn): BufferTurn {
   }
   if (turn.sourceFormat !== undefined) {
     copy.sourceFormat = turn.sourceFormat;
+  }
+  if (turn.capturedFrom !== undefined) {
+    copy.capturedFrom = turn.capturedFrom;
   }
   // #3251 scope pins: strings copy by value; the plan object is an immutable
   // config-derived identity passed by reference.
@@ -174,8 +280,11 @@ export function bufferTurnsEqual(left: BufferTurn | undefined, right: BufferTurn
     left.sourceConnector === right.sourceConnector &&
     left.originRole === right.originRole &&
     left.ambientCapture === right.ambientCapture &&
+    left.asrPartial === right.asrPartial &&
+    left.asrInterrupted === right.asrInterrupted &&
     left.sourceValidAt === right.sourceValidAt &&
     left.acceptedCapture === right.acceptedCapture &&
+    left.claimGeneration === right.claimGeneration &&
     left.codingContext?.projectId === right.codingContext?.projectId &&
     left.codingContext?.rootPath === right.codingContext?.rootPath &&
     left.codingContext?.branch === right.codingContext?.branch &&
@@ -204,7 +313,7 @@ export function bufferTurnIdentityKey(turn: BufferTurn): string {
   const optFlag = (value: boolean | undefined): string =>
     value === undefined ? "\u0001undefined" : String(value);
   const ctx = turn.codingContext;
-  return JSON.stringify([
+  const fields = [
     turn.role,
     turn.content,
     turn.timestamp,
@@ -226,7 +335,14 @@ export function bufferTurnIdentityKey(turn: BufferTurn): string {
     opt(turn.writeNamespaceOverride),
     opt(turn.principalOverride),
     opt(turn.scopeProfileWritePlan ? scopeProfilePlanIdentity(turn.scopeProfileWritePlan) : undefined),
-  ]);
+  ];
+  // Digests of this key are stored in drain tombstones and the session WAL, so a turn without
+  // ASR provenance must keep the encoding it had before the tags existed.
+  if (turn.asrPartial !== undefined || turn.asrInterrupted !== undefined) {
+    fields.push(optFlag(turn.asrPartial), optFlag(turn.asrInterrupted));
+  }
+  if (turn.claimGeneration !== undefined) fields.push(opt(turn.claimGeneration));
+  return JSON.stringify(fields);
 }
 
 /**
@@ -450,6 +566,11 @@ export function normalizeBufferState(state: BufferState): BufferState {
       lastExtractionAt: state.lastExtractionAt ?? null,
       extractionCount: state.extractionCount ?? 0,
     };
+  }
+  // Turns saved by older versions still carry the payload. A malformed entry is left for entryFor to discard.
+  for (const entry of Object.values(entries)) {
+    if (Array.isArray(entry?.turns)) entry.turns = entry.turns.map(withoutRawPayload);
+    if (Array.isArray(entry?.retainedTurns)) entry.retainedTurns = entry.retainedTurns.map(withoutRawPayload);
   }
   const normalized: BufferState = {
     turns: entries.default.turns,

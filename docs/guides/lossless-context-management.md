@@ -41,6 +41,8 @@ Summaries are organized in a hierarchical directed acyclic graph:
 
 The **fresh tail** (most recent N turns, default 16) always uses leaf-level summaries for maximum detail. Older portions use the deepest available nodes for maximum compression.
 
+When the budget is too small for the whole session, the newest summaries are kept and the oldest are left out.
+
 ### Three-level summarization
 
 When creating summaries, LCM uses a three-level escalation strategy:

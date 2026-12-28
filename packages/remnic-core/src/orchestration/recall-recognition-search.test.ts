@@ -280,6 +280,38 @@ test("loud degradation: recognizer throw routes that namespace back to vector se
   }
 });
 
+for (const [client, onAbort] of [
+  ["local client, which answers null", (settle: PromiseWithResolvers<null>) => settle.resolve(null)],
+  ["gateway chain, which rejects", (settle: PromiseWithResolvers<null>) => settle.reject(new Error("cancelled"))],
+] as const) {
+  test(`a recall that ends stops its recognizer call and starts no vector search (${client})`, async () => {
+    const dir = await tmpDir();
+    try {
+      await saveRecognitionIndex(dir, indexOf(["m-001"]));
+      const { deps, fetchCalls } = makeDeps({
+        recallRecognitionTier: true,
+        storages: { alpha: { dir, pathsById: { "m-001": path.join(dir, "facts/m-001.md") } } },
+      });
+      const recall = new AbortController();
+      deps.fastLlmForRerank.chatCompletion = (_messages, options) => {
+        const settle = Promise.withResolvers<null>();
+        assert.ok(options?.signal, "the recognizer call must end with its recall");
+        options.signal.addEventListener("abort", () => onAbort(settle), { once: true });
+        queueMicrotask(() => recall.abort());
+        return settle.promise;
+      };
+
+      await assert.rejects(
+        fetchQmdMemoryResultsWithRecognitionSwap(deps, "q", 4, 4, { ...baseOptions, abortSignal: recall.signal }),
+        { name: "AbortError" },
+      );
+      assert.equal(fetchCalls.length, 0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("namespaces disabled: gate on still calls original fetch with the same options object", async () => {
   const options = { ...baseOptions, namespacesEnabled: false };
   const { deps, fetchCalls, recognizePrompts, storageForCalls } = makeDeps({

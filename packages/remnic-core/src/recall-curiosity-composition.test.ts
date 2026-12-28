@@ -8,6 +8,7 @@ import { parseConfig } from "./config.js";
 import { EngramAccessService } from "./access-service.js";
 import { Orchestrator } from "./orchestrator.js";
 import type { RecallContextComposition } from "./recall-context-composition.js";
+import type { StorageManager } from "./storage.js";
 
 async function makeOrchestrator(injectQuestions: boolean): Promise<{
   orchestrator: Orchestrator;
@@ -136,6 +137,40 @@ test("injectQuestions reads the question queue for the recalled namespace", asyn
 
     assert.match(composition?.footer ?? "", /Which alpha decision needs review\?/);
     assert.doesNotMatch(composition?.footer ?? "", /Which beta decision needs review\?/);
+  } finally {
+    await orchestrator.destroy();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("every recall questions read carries deadlineMs so a cold scan cannot tail recall", async () => {
+  const { orchestrator, memoryDir } = await makeOrchestrator(true);
+  try {
+    type ReadQuestionsOpts = { unresolvedOnly?: boolean; deadlineMs?: number };
+    const calls: ReadQuestionsOpts[] = [];
+    // SAFETY: `orchestrator.storage` is a StorageManager, so its prototype is
+    // StorageManager.prototype — patching `readQuestions` there intercepts the
+    // same method the recall's composite profile storage calls on it.
+    const proto = Object.getPrototypeOf(orchestrator.storage) as StorageManager;
+    const original = proto.readQuestions;
+    proto.readQuestions = (opts?: ReadQuestionsOpts): ReturnType<typeof original> => {
+      calls.push(opts ?? {});
+      // A bounded cold read returns empty at its deadline while the
+      // single-flight scan keeps filling the cache (#3845 shape).
+      return Promise.resolve([]);
+    };
+    try {
+      await orchestrator.recall("Which deployment decision matters?", "proactive-deadline-session");
+    } finally {
+      proto.readQuestions = original;
+    }
+    assert.ok(calls.length > 0, "recall should read the question queue");
+    for (const call of calls) {
+      assert.ok(
+        Number.isFinite(call.deadlineMs),
+        `readQuestions called without deadlineMs: ${JSON.stringify(call)}`,
+      );
+    }
   } finally {
     await orchestrator.destroy();
     await rm(memoryDir, { recursive: true, force: true });

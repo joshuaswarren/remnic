@@ -378,6 +378,7 @@ export class LastRecallStore {
    */
   async record(opts: {
     sessionKey: string;
+    onSnapshot?: (snapshot: LastRecallSnapshot) => void;
     query: string;
     memoryIds?: string[];
     includedMemories?: IncludedMemory[];
@@ -415,10 +416,8 @@ export class LastRecallStore {
      */
     backendDegradations?: SearchDegradation[];
   }): Promise<void> {
-    if (isUnsafeStateKey(opts.sessionKey)) {
-      log.debug("last recall record skipped: unsafe session key");
-      return;
-    }
+    const persist = opts.sessionKey.length > 0 && !isUnsafeStateKey(opts.sessionKey);
+    if (!persist && !opts.onSnapshot) return;
     const now = new Date().toISOString();
     const queryHash = createHash("sha256").update(opts.query).digest("hex");
 
@@ -455,11 +454,13 @@ export class LastRecallStore {
           ? opts.backendDegradations
           : undefined,
     };
-    // `cloneLastRecallSnapshot` handles `null` but that never applies
-    // at this call site — the non-null assertion keeps the type
-    // checker honest.
     const snapshot = cloneLastRecallSnapshot(liveSnapshot)!;
-
+    try {
+      opts.onSnapshot?.(cloneLastRecallSnapshot(snapshot)!);
+    } catch (error) {
+      log.debug(`recall snapshot observer failed: ${error}`);
+    }
+    if (!persist) return;
     this.state[opts.sessionKey] = snapshot;
 
     const keys = Object.keys(this.state);

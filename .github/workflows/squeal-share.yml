@@ -1,0 +1,55 @@
+name: Squeal CI share
+
+# Publish Squeal test results to refs/squeal/<commit> so local worktree
+# daemons import them (squeal.config.json sets shared.ref: refs/squeal).
+# "node /tmp/squeal-squeal-v0.1.779/plugins/claude-code/dist/cli/squeal.mjs" ci record wraps the plugin-hermes pytest suite unchanged and exits
+# with its code; today it writes per-file parts for Vitest and node:test
+# runs only, so the export carries environment metadata until those runners
+# record pytest too.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unpack the pinned Squeal CLI
+        env:
+          SQUEAL_PIN_SHA256: d2121dfb830959ebfea341638abe195d197e34790aec6fc133b9f8f46a0c78cd
+        run: |
+          # Headless install: the release installer needs a harness CLI (install.sh
+          # exits 1 without claude/codex/pi/opencode/agy), so CI uses the plugin
+          # bundle from the pinned source archive directly. Checksum first.
+          curl -fsSL -o /tmp/squeal.tar.gz "https://github.com/hearsay-tools/squeal/archive/refs/tags/squeal--v0.1.779.tar.gz"
+          echo "${SQUEAL_PIN_SHA256}  /tmp/squeal.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/squeal.tar.gz -C /tmp
+          node /tmp/squeal-squeal-v0.1.779/plugins/claude-code/dist/cli/squeal.mjs --version | grep -Fx "0.1.779"
+      - name: Install the plugin-hermes test environment
+        run: |
+          python3 -m venv packages/plugin-hermes/.venv
+          packages/plugin-hermes/.venv/bin/pip install -e 'packages/plugin-hermes[test]' pytest
+      - name: Record the test run
+        run: node /tmp/squeal-squeal-v0.1.779/plugins/claude-code/dist/cli/squeal.mjs ci record --out squeal-parts/ -- packages/plugin-hermes/.venv/bin/python -m pytest packages/plugin-hermes/tests -q
+      - name: Export
+        run: |
+          if [ -d squeal-parts ] && [ -n "$(ls -A squeal-parts 2>/dev/null)" ]; then
+            node /tmp/squeal-squeal-v0.1.779/plugins/claude-code/dist/cli/squeal.mjs ci export --parts squeal-parts/ --out "squeal-results-${GITHUB_SHA::8}.json.gz"
+          else
+            # record writes Vitest and node:test parts only; this repo is pytest-only today,
+            # so there is nothing to publish — say so and skip Publish instead of masking it.
+            echo "no per-file parts recorded for this runner; skipping the publish"
+          fi
+      - name: Publish to refs/squeal
+        if: hashFiles('squeal-results-*.json.gz') != ''
+        run: node /tmp/squeal-squeal-v0.1.779/plugins/claude-code/dist/cli/squeal.mjs ci publish "squeal-results-${GITHUB_SHA::8}.json.gz"

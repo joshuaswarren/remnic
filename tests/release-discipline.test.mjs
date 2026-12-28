@@ -21,6 +21,7 @@ import {
   parseRegistry,
   parseStabilityDeclarations,
   extractDefaultOffGates,
+  extractDefaultOffGatesFromSurface,
 } from "../scripts/check-release-discipline.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -452,4 +453,35 @@ test("the shipped registry parses and covers every default-off gate in config.ts
   const gates = extractDefaultOffGates(await readFile(path.join(REPO_ROOT, CONFIG_PATH), "utf8"));
   const unregistered = gates.filter((flag) => !registry.has(flag));
   assert.deepEqual(unregistered, [], `unregistered default-off gates: ${unregistered.join(", ")}`);
+});
+
+test("extractDefaultOffGatesFromSurface detects wrapped gates in delegated parsers", () => {
+  const gates = extractDefaultOffGatesFromSurface({
+    primary: `export function parseConfig(raw: unknown) {
+  const cfg = (raw ?? {}) as Record<string, unknown>;
+  return {
+    inlineGate: coerceBool(cfg.inlineGate) === true,
+  };
+}
+`,
+    delegated: [
+      `export function parseWrapped(cfg: WrappedRaw) {
+  return {
+    wrappedGate:
+      coerceBool(cfg.wrappedGate, "wrappedGate") === true,
+  };
+}
+`,
+    ],
+  });
+  assert.deepEqual(gates, ["inlineGate", "wrappedGate"]);
+});
+
+test("the shipped registry registers gates parsed by delegated sibling parsers", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const registry = parseRegistry(await readFile(path.join(REPO_ROOT, REGISTRY_PATH), "utf8"));
+  // extractionOversizeSkipEnabled is parsed by config-extraction-demand.ts,
+  // a delegated parser — the registry must cover it even though it is not in
+  // config.ts itself.
+  assert.ok(registry.has("extractionOversizeSkipEnabled"), "extractionOversizeSkipEnabled must be registered");
 });

@@ -159,8 +159,8 @@ test("precedence is OR: per-call stateView=false never disables a global recallS
   }
 });
 
-test("default stays zero-diff: no flags, no labels, no prefix (#1952)", async () => {
-  const { orchestrator, memoryDir } = await makeOrchestrator();
+test("explicit recallStateViews=false stays zero-diff: no labels, no prefix (#1952)", async () => {
+  const { orchestrator, memoryDir } = await makeOrchestrator({ recallStateViews: false });
   try {
     await writePair(memoryDir);
     const out = await orchestrator.recall(QUERY, "sess-sv-call-off");

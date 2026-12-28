@@ -80,6 +80,16 @@ lost. Before downgrading, run `remnic buffer drain --fold-inboxes`: it folds
 every inbox into its claim file and deletes the inbox. Run it with the daemon
 stopped, then start the older build.
 
+### Rolling back to a build before digest-marker tombstones
+
+Claim files now record extracted turns as compact `{ g, n }` digest markers
+instead of full turns. A build from before this change reads those markers as
+turns, subtracts nothing, and lets a live owner write its stale copy back, so
+turns that were already extracted are extracted a second time. Nothing is
+lost, and content-hash dedup drops most of the repeats, but expect a burst of
+duplicate extraction work for every claim file still present. This build still
+reads the old turn-shaped tombstones, so upgrading needs no step.
+
 ## Concurrency and memory
 
 The in-process extraction queue is serial by design, so a single worker

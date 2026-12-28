@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isCreatedOnOrBefore } from "./temporal-validity.js";
 import { readdirSync, unlinkSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import * as nodeFs from "node:fs/promises";
@@ -15,6 +16,7 @@ import type {
   EngramAccessQmdHealthResponse,
 } from "./access-health-types.js";
 import { AccessIdempotencyStore, hashAccessIdempotencyPayload } from "./access-idempotency.js";
+import { observeReplayFastPathHas, observeReplayFastPathReplay, observeReplayFastPathSeed } from "./access-observe-replay-fast-path.js";
 import { type RecallCoordinatorHost, type RecallExecResult, coordinateRecall } from "./access-recall-concurrency.js";
 import { recordRecallAttempt } from "./recall-attempt-timing.js";
 import { enforceNamespaceAllowList, tokenCapabilityStore } from "./access-token-capabilities.js";
@@ -28,14 +30,18 @@ import {
   resolveSecurityCapabilities,
 } from "./capabilities.js";
 import { CorpusWatermarkCache, computeServiceCorpusCensus } from "./corpus-watermark.js";
+import { HealthSwrCache } from "./health-swr-cache.js";
+import type { DrainClaimTotals } from "./storage/drain-claim-totals.js";
 import { ExtractionLivenessWarnThrottle, computeExtractionLivenessStatus } from "./extraction-liveness.js";
 import { readAggregateExtractionWatermark } from "./orchestration/extraction-watermark.js";
 import { ReplicaDivergenceMonitor } from "./replica-divergence.js";
 import type { ResolveSecretRefFn } from "./resolve-auth-token.js";
 import { buildAccessWriteRequestFingerprint, buildObserveRequestFingerprint } from "./write-envelope.js";
+import { withoutUntrustedSourceQuarantineTag } from "./security/untrusted-source-quarantine.js";
 import { UNATTRIBUTED_ACCESS_WRITE_ORIGIN } from "./shared-context/envelope-io.js";
 import { isSharedContextWriteInputError } from "./shared-context/write-output-controls.js";
 import { daySummaryAutoOptions, type LocationContextRequestOptions } from "./location/tagging.js";
+import { asRunningRecall } from "./recall-priority.js";
 import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 export type { EngramAccessHealthResponse, EngramAccessQmdCollectionState, EngramAccessQmdHealthResponse };
 import { AccessAuditAdapter, type AccessAuditConfig, type AccessAuditResult } from "./access-audit.js";
@@ -47,9 +53,9 @@ import {
 } from "./access-coding-context-resolution.js";
 import {
   defaultNamespaceAtFlatRoot,
-  memorySearchThroughScope,
+  memorySearchThroughScope, type MemorySearchResult,
   mergeMemorySearchDefaultFallback,
-  resolveMemorySearchDefaultFallback,
+  resolveAllSearchNamespaces, resolveMemorySearchDefaultFallback,
 } from "./access-memory-search-fanout.js";
 import { buildArchitectureCard, createArchitectureCardSummariser } from "./coding/architecture-card.js";
 import {
@@ -146,7 +152,7 @@ import { wrapWorkLayerContext } from "./work/boundary.js";
 import { WorkStorage } from "./work/storage.js";
 
 import * as wearablesMeetings from "./access-wearables-meetings-surface.js";
-import type { WearablesMeetingsHost, WearablesMeetingsScope } from "./access-wearables-meetings-surface.js";
+import type { WearablesMeetingsHost, WearablesMeetingsScope, WearablesSyncRequest } from "./access-wearables-meetings-surface.js";
 export type { WearablesMeetingsScope };
 import * as nodePath from "node:path";
 import {
@@ -178,6 +184,7 @@ import {
 import { FileCalendarSource, buildBriefing, parseBriefingFocus, parseBriefingWindow } from "./briefing.js";
 import { type DeepRecallResult, runBudgetedDeepRecall } from "./deep-recall.js";
 import { resolveEffectiveDeepRecallConfig } from "./deep-recall-config.js";
+import { rankOpenQuestions } from "./questions-lifecycle.js";
 import { type RecallNavigationRequest, type RecallNavigationResult, runRecallNavigation } from "./recall-navigation.js";
 import { RECALL_NAVIGATION_CONFIG_DEFAULTS } from "./recall-navigation-config.js"; import { type MemoryStoreBrowseRequest, type MemoryStoreBrowseResult, runMemoryBrowse } from "./memory-browse.js";
 import { callDeepRecallPolicyLlm } from "./deep-recall-policy-llm.js";
@@ -276,8 +283,13 @@ import { AccessAdminOpsSurface } from "./access-admin-ops-surface.js";
 import { AccessIdentityContinuitySurface } from "./access-identity-continuity-surface.js";
 import { AccessLcmSurface } from "./access-lcm-surface.js";
 import { AccessObserveWriteSurface } from "./access-observe-write-surface.js";
-import { type OfflineSyncManifestStreamResponse, createOfflineSyncManifestStream } from "./access-offline-manifest.js";
-import { AccessRecallSurface } from "./access-recall-surface.js";
+import {
+  type OfflineSyncManifestStreamResponse,
+  OfflineSyncManifestStreamCache,
+  createOfflineSyncManifestStream,
+} from "./access-offline-manifest.js";
+import { AccessRecallSurface, type RecallSerializationContext } from "./access-recall-surface.js";
+import type { RecallXrayAttributionMode } from "./access-recall-xray-attribution.js";
 import {
   type ActionConfidenceInput,
   type ActionConfidenceResult,
@@ -298,9 +310,11 @@ import {
   type MemoryOutcomeKind,
   type RecordMemoryOutcomeResult,
   recordMemoryOutcome,
-} from "./memory-worth-outcomes.js";
+} from "./memory-worth-outcomes.js"; import { tryPromoteInstantRuleFromSignal } from "./correction/instant-rule-access.js";
+import { recallHoldoutLedgerFor, settleRecallHoldoutOutcome } from "./recall-holdout.js";
 import type { LcmMessagePartInput, MessagePartSourceFormat } from "./message-parts/index.js";
 import type { CategoryAliasCoercion, ObserveRequest, RecallRequest } from "./access-schema.js";
+import type { WatchdogRuleUpsertResult, WatchdogScanResult } from "./types-watchdog.js";
 import { splitCanonicalWriteRequest } from "./access-observe-write-category.js";
 import { recordObjectiveStateSnapshotsFromObservedMessages } from "./objective-state-writers.js";
 import { objectiveStateStoreOverrideForNamespace } from "./objective-state.js";
@@ -415,6 +429,7 @@ export const ENGRAM_ACCESS_WRITE_SCHEMA_VERSION = 1;
  */
 export interface EngramAccessRecallRequest extends RecallRequest {
   authenticatedPrincipal?: string;
+  interactiveRecall?: boolean;
   /** Trusted connector identity resolved at the transport boundary. */
   sourceConnector?: string;
   abortSignal?: AbortSignal;
@@ -462,6 +477,15 @@ export interface EngramAccessRecallResponse {
   latencyMs?: number;
   /** Per-section timings from the recall snapshot (see `LastRecallSnapshot.timings`). */
   timings?: Record<string, string>;
+  /**
+   * Advisory evidence-confidence (C_evd) for this packet (issue #17819
+   * PR-B2): a deterministic `0.30*c_gnd + 0.30*c_cov + 0.25*c_rank +
+   * 0.15*c_st` score over the packet's own evidence (grounded scores,
+   * limit coverage, rank discrimination, corpus-version stability), banded
+   * at 0.75/0.45 and failing closed to `ok:false`/score 0 when any signal
+   * is out of bounds. Advisory only — never gates the payload.
+   */
+  evidenceConfidence?: import("./recall-evidence-confidence.js").EvidenceConfidence;
   debug?: {
     snapshot?: LastRecallSnapshot;
     intent?: IntentDebugSnapshot | null;
@@ -528,7 +552,7 @@ export interface EngramAccessMemoryRecord {
 }
 
 export interface EngramAccessMemorySummary {
-  id: string;
+  id: string; namespace?: string;
   path: string;
   category: string;
   status: string;
@@ -565,6 +589,9 @@ export interface EngramAccessMemorySummary {
     content: string;
     sessionId: string;
   }>;
+  /** Recall rows identify the source and the storage namespace that supplied the record. */
+  source?: string;
+  scope?: string;
 }
 
 export interface EngramAccessMemoryBrowseRequest {
@@ -1283,6 +1310,8 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   private readonly budget: CrossNamespaceBudget;
   private readonly auditAdapter: AccessAuditAdapter | null;
   private readonly corpusWatermarkCache = new CorpusWatermarkCache();
+  private readonly qmdHealthCache = new HealthSwrCache<EngramAccessQmdHealthResponse>();
+  private readonly claimTotalsCache = new HealthSwrCache<DrainClaimTotals>();
   private readonly replicaDivergenceMonitor: ReplicaDivergenceMonitor;
   private readonly injectedSupportPassportGatewayRoute: SupportPassportModelRoute | null;
   readonly reviewDeckEnabled: boolean;
@@ -1378,7 +1407,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     });
 
     const auditEnabled = accessCaps.recallAuditAnomalyDetection;
-    const auditLogEnabled = false; // Audit JSONL logging — off until wired to a directory
+    const auditLogEnabled = accessCaps.recallAuditLog;
     if (auditEnabled || auditLogEnabled) {
       const auditConfig: AccessAuditConfig = {
         audit: {
@@ -1406,6 +1435,11 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
 
   get briefingEnabled(): boolean {
     return this.orchestrator.config.briefing?.enabled === true;
+  }
+
+  /** Recall fast-path audit seam (#14083); package-private to recall-fast-path.ts. */
+  recallAuditAdapter(): AccessAuditAdapter | null {
+    return this.auditAdapter;
   }
 
   private resolveNamespace(namespace?: string): string {
@@ -1980,38 +2014,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   private async serializeRecallResults(
     snapshot: LastRecallSnapshot | null,
     disclosure: RecallDisclosure,
-    rawContext: {
-      query: string;
-      sessionKey?: string;
-      /**
-       * Read-authorization-gated namespace for the raw-excerpt LCM lookup
-       * (#1505 thread 2f7). When the caller supplies it, the raw lookup uses
-       * THIS namespace prefix instead of `snapshot.namespace` (the
-       * write/overlay namespace), so raw disclosure honours the SAME read
-       * gate as normal recall + `lcmSearch`. Omitted ⇒ falls back to the
-       * snapshot namespace (single-store / sessionless callers, unchanged).
-       */
-      rawExcerptNamespace?: string;
-      /**
-       * Ordered, read-authorized LCM read session_id SET (#1505 fallback
-       * unification). When supplied, raw disclosure queries each key (primary
-       * coding overlay → read fallbacks) and merges rows so a branch-scoped
-       * session finds excerpts archived at project/root scope. Already
-       * read-gated, so no unauthorized overlay key is present. Omitted ⇒ the
-       * legacy single `rawExcerptNamespace`-prefixed key (unchanged).
-       */
-      rawExcerptSessionIds?: string[];
-      /**
-       * Force NO raw excerpts even when `disclosure === "raw"` (#1505 thread
-       * NBHWz). Set by callers when the IMPLICIT raw-excerpt read gate found
-       * NO readable LCM namespace (a restrictive `default` READ policy with
-       * no readable overlay/self namespace). The lookup must NOT fall back to
-       * `snapshot.namespace` (the write/overlay namespace the read gate
-       * excludes) — it returns empty excerpts so raw recall degrades
-       * gracefully instead of leaking unreadable rows or throwing.
-       */
-      rawExcerptsSuppressed?: boolean;
-    } | null = null
+    rawContext: RecallSerializationContext | null = null,
   ): Promise<EngramAccessMemorySummary[]> {
     return this.accessRecallSurface.serializeRecallResults(snapshot, disclosure, rawContext);
   }
@@ -2237,7 +2240,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       // #3442: claimed drain backlog from the root storage's sidecar scan —
       // cheap by contract (no claim-body parse, TTL-cached). Throwing is
       // surfaced inside the reader as a distinct degradation, not swallowed.
-      () => this.orchestrator.storage.bufferDrainClaims().claimTotals()
+      () => this.claimTotalsCache.get("claims", () => this.orchestrator.storage.bufferDrainClaims().claimTotals())
     );
     let scopedDegradedReason: string | null = null;
     if (extraction.degraded) {
@@ -2272,6 +2275,8 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       () => false,
     );
 
+    const qmdCollection = this.qmdCollectionForHealth(resolvedNamespace, storage.dir);
+
     return {
       ok: true,
       memoryDir: storage.dir,
@@ -2279,11 +2284,8 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       defaultNamespace: this.orchestrator.config.defaultNamespace,
       searchBackend,
       qmdEnabled,
-      qmd: await this.qmdHealth(
-        searchBackend,
-        qmdEnabled,
-        resolvedNamespace,
-        this.qmdCollectionForHealth(resolvedNamespace, storage.dir)
+      qmd: await this.qmdHealthCache.get(`${resolvedNamespace}:${qmdCollection}`, () =>
+        this.qmdHealth(searchBackend, qmdEnabled, resolvedNamespace, qmdCollection)
       ),
       nativeKnowledgeEnabled: this.orchestrator.config.nativeKnowledge?.enabled === true,
       projectionAvailable,
@@ -2339,60 +2341,6 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     return this.accessObserveWriteSurface.namespaceQmdHealth(searchBackend, qmdEnabled, namespace, fallbackCollection);
   }
 
-  private async qmdCollectionState(
-    searchBackend: string,
-    qmdEnabled: boolean,
-    collection: string
-  ): Promise<EngramAccessQmdCollectionState> {
-    if (searchBackend !== "qmd" || !qmdEnabled) return "skipped";
-    const qmd = this.orchestrator.qmd;
-    if (!qmd.isAvailable()) return "unknown";
-    if (!qmd.checkCollection) return "skipped";
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2_000);
-    timer.unref?.();
-    try {
-      return await qmd.checkCollection(collection, {
-        signal: controller.signal,
-      });
-    } catch {
-      return "unknown";
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private async qmdProbeAvailable(searchBackend: string, qmdEnabled: boolean): Promise<boolean> {
-    if (searchBackend !== "qmd" || !qmdEnabled) return false;
-    const qmd = this.orchestrator.qmd;
-    if (!qmd) return false;
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2_000);
-    timer.unref?.();
-    try {
-      return await new Promise<boolean>((resolve) => {
-        const onAbort = () => {
-          controller.signal.removeEventListener("abort", onAbort);
-          resolve(false);
-        };
-        controller.signal.addEventListener("abort", onAbort, { once: true });
-        const probe =
-          typeof qmd.checkAvailability === "function"
-            ? qmd.checkAvailability({ signal: controller.signal })
-            : qmd.probe();
-        probe
-          .then(resolve, () => resolve(false))
-          .finally(() => {
-            controller.signal.removeEventListener("abort", onAbort);
-          });
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
   async actionConfidence(
     request: EngramAccessActionConfidenceRequest = {}
   ): Promise<EngramAccessActionConfidenceResponse> {
@@ -2444,6 +2392,14 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
    * Never throws — git resolution failures are silently ignored because not
    * being in a repo is a normal runtime state.
    */
+  /** Transport fast-path hits must bind inferred coding context like cold recalls (#3841). */
+  attachInferredCodingContextForRecallHit(
+    sessionKey: string | undefined,
+    options: { cwd?: string; projectTag?: string; authenticatedPrincipal?: string },
+  ): Promise<void> {
+    return this.maybeAttachCodingContext(sessionKey, options);
+  }
+
   private async maybeAttachCodingContext(
     sessionKey: string | undefined,
     options: { cwd?: string; projectTag?: string; authenticatedPrincipal?: string }
@@ -2536,9 +2492,10 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     const deadlineAtMs = resolveClientDeadlineAtMs(request.deadlineMs, Date.now());
     const normalizedRequest = { ...request, query };
     if (deadlineAtMs !== null) normalizedRequest.deadlineMs = deadlineAtMs;
-    // `deadlineMs` is per-call QoS, not work identity: two identical recalls
-    // carrying different client deadlines must still coalesce (#3514 review).
-    const { abortSignal: _abortSignal, deadlineMs: _deadlineMs, ...requestFingerprint } = normalizedRequest;
+    // `deadlineMs`/`traceId` are per-call QoS + correlation, not work
+    // identity: two identical recalls carrying different values must still
+    // coalesce (#3514 review, #3499 trace plumbing).
+    const { abortSignal: _abortSignal, deadlineMs: _deadlineMs, traceId: _traceId, ...requestFingerprint } = normalizedRequest;
     const authenticatedPrincipal = request.authenticatedPrincipal?.trim();
     const principal = this.resolveRequestPrincipal(request.sessionKey, authenticatedPrincipal);
     if (resolveNamespaceCapabilities(this.orchestrator.config).namespaces && !principal) {
@@ -2546,14 +2503,14 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     }
     const principalKey = principal ?? "default";
     const singleFlight = resolveAccessSetupCapabilities(this.orchestrator.config).recallSingleFlight;
-    return coordinateRecall(
+    return asRunningRecall(() => coordinateRecall(
       this as unknown as RecallCoordinatorHost,
       request,
       normalizedRequest,
       requestFingerprint,
       principalKey,
       singleFlight
-    );
+    ));
   }
 
   private async executeRecall(request: EngramAccessRecallRequest): Promise<RecallExecResult> {
@@ -2764,12 +2721,12 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
      * the caller's real context instead of an empty-context default.
      */
     currentContextScopes?: readonly unknown[];
-    /**
-     * Internal inspector affordance: include a recall-shaped response
-     * derived from the same X-ray snapshot. Left off by default so the
-     * regular X-ray API/CLI/MCP surfaces keep their existing payload shape.
-     */
+    /** Internal inspector affordance: include a recall-shaped response derived from the same X-ray snapshot; off by default so the other surfaces keep their payload shape. */
     includeRecall?: boolean;
+    /** Opt-in counterfactual attribution diagnostic (issue #15827): `"counterfactual-logprob"` attaches each result's leave-one-out support-score drop + share; `"counterfactual-answer"` also asks the fast model again without each suspect memory and flags one that a newer memory contradicts. Diagnostic only; never on the hot path. */
+    attribution?: RecallXrayAttributionMode;
+    /** Optional candidate answer the counterfactual scorer grades; absent → relevance is attributed against the query. Requires `attribution`. */
+    attributionAnswer?: string;
     /** Cancel the capture before it starts and propagate cancellation to recall. */
     abortSignal?: AbortSignal;
   }): Promise<{
@@ -3883,14 +3840,15 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       };
     }
 
-    const updated = await storage.writeMemoryFrontmatter(
-      memory,
-      {
-        status: request.status,
-        updated: updatedAt,
-      },
-      lifecycle
-    );
+    // An operator disposition owns the row's quarantine state: drop the sweep
+    // marker so a later heal cannot restore a row this path quarantined.
+    const tags = withoutUntrustedSourceQuarantineTag(memory.frontmatter.tags);
+    const dispositionPatch: Partial<MemoryFile["frontmatter"]> = {
+      status: request.status,
+      updated: updatedAt,
+    };
+    if (tags !== memory.frontmatter.tags) dispositionPatch.tags = tags;
+    const updated = await storage.writeMemoryFrontmatter(memory, dispositionPatch, lifecycle);
     if (!updated) {
       throw new Error(`failed to update memory disposition: ${memoryId}`);
     }
@@ -3936,26 +3894,44 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     if (idempotencyKey && !(typeof request.namespace === "string" && request.namespace.trim().length > 0)) {
       effectiveCodingContext = (await this.resolveCodingScopeInputs(request)).codingContext;
     }
+    // Shared builder (issue #1989 PR3): byte-parity with the historical
+    // inline literal is asserted by access-fingerprint-parity.test.ts.
+    const requestFingerprint = buildObserveRequestFingerprint({
+      sessionKey: request.sessionKey,
+      messages: request.messages,
+      namespace: request.namespace,
+      skipExtraction: request.skipExtraction,
+      authenticatedPrincipal: request.authenticatedPrincipal,
+      cwd: request.cwd,
+      projectTag: request.projectTag,
+      effectiveCodingContext: effectiveCodingContext ?? null,
+      sourceConnector: request.sourceConnector,
+    });
+    // Fast path (P0 2026-12-14): a repeat replay of a recently-served key +
+    // identical payload returns the cached response without the idempotency
+    // store reload, deep clone, or locks — a runaway client looping one key
+    // at hundreds of req/s otherwise pays all three per replay (remnic-server
+    // RSS 262MB -> 7GB, jarvis-ml 2026-12-13/14). The stored requestHash makes
+    // the fast path payload-exact: a same-key different-payload request falls
+    // through to the store and hits the #1649 reuse-conflict error.
+    const requestHash = idempotencyKey
+      ? hashAccessIdempotencyPayload({ operation: "observe", request: requestFingerprint })
+      : undefined;
+    if (requestHash !== undefined && observeReplayFastPathHas(idempotencyKey!, requestHash)) {
+      return observeReplayFastPathReplay(idempotencyKey!);
+    }
     const response = await this.handleIdempotentWrite<EngramAccessObserveResponse>({
       operation: "observe",
       idempotencyKey: request.idempotencyKey,
-      // Shared builder (issue #1989 PR3): byte-parity with the historical
-      // inline literal is asserted by access-fingerprint-parity.test.ts.
-      requestFingerprint: buildObserveRequestFingerprint({
-        sessionKey: request.sessionKey,
-        messages: request.messages,
-        namespace: request.namespace,
-        skipExtraction: request.skipExtraction,
-        authenticatedPrincipal: request.authenticatedPrincipal,
-        cwd: request.cwd,
-        projectTag: request.projectTag,
-        effectiveCodingContext: effectiveCodingContext ?? null,
-        sourceConnector: request.sourceConnector,
-      }),
+      requestFingerprint,
       beforeExecute: hooks?.enforceWriteQuota,
       execute: () => this.runObserve(request),
     });
-    if (response.idempotencyReplay) {
+    if (response.idempotencyReplay && requestHash !== undefined) {
+      // The store HAD this key — mirror it into the fast path so subsequent
+      // replays skip the reload+clone entirely (see
+      // access-observe-replay-fast-path.ts for the bounds).
+      observeReplayFastPathSeed(idempotencyKey!, requestHash, response);
       log.info(`access-observe-replay sessionKey=${request.sessionKey} messages=${request.messages.length}`);
     }
     return response;
@@ -4196,19 +4172,6 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   ): Promise<EngramAccessExtractionForceFlushResponse> {
     return delegateExtractionForceFlush(this.accessObserveWriteSurface, request);
   }
-  cancelPendingObservePreparations(sessionKey: string, scopeHint?: string): void {
-    this.accessObserveWriteSurface.cancelPendingObservePreparations(sessionKey, scopeHint);
-  }
-
-  cancelPendingObserveExtractions(
-    sessionKey: string,
-    principal?: string,
-    namespace?: string,
-    scopeHint?: string,
-    reason?: Error,
-  ): void {
-    this.accessObserveWriteSurface.cancelPendingObserveExtractions(sessionKey, principal, namespace, scopeHint, reason);
-  }
   async lcmCompactionRecord(
     request: EngramAccessLcmCompactionRecordRequest
   ): Promise<EngramAccessLcmCompactionRecordResponse> {
@@ -4298,6 +4261,23 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     notes?: string;
   }): Promise<unknown> {
     return this.accessIdentityContinuitySurface.continuityLoopAddOrUpdate(request);
+  }
+
+  async watchdogScan(request: { namespace?: string; principal?: string }): Promise<WatchdogScanResult> {
+    return this.accessIdentityContinuitySurface.watchdogScan(request);
+  }
+
+  async watchdogRuleAddOrUpdate(request: {
+    id: string;
+    kind: "mtime" | "growth";
+    target: string;
+    maxAgeHours: number;
+    note?: string;
+    status?: "active" | "paused" | "retired";
+    namespace?: string;
+    principal?: string;
+  }): Promise<WatchdogRuleUpsertResult> {
+    return this.accessIdentityContinuitySurface.watchdogRuleAddOrUpdate(request);
   }
 
   async continuityLoopReview(request: {
@@ -4562,32 +4542,27 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   }
 
   async memorySearch(request: {
-    query: string;
+    query: string; scope?: "all";
     namespace?: string;
     maxResults?: number;
     collection?: string;
     mode?: "search" | "hybrid" | "bm25" | "vector";
+    asOfTs?: string;
     principal?: string;
-  }): Promise<{ query: string; results: Array<{ path: string; score: number; snippet: string }>; count: number }> {
+  }): Promise<{ query: string; results: MemorySearchResult[]; count: number; scope?: "all"; inventoryComplete?: boolean }> {
     const { qmd, config } = this.orchestrator;
     return memorySearchThroughScope(
       {
         namespacesEnabled: resolveNamespaceCapabilities(config).namespaces,
         memoryCollections: [config.qmdCollection, config.qmdColdCollection ?? "openclaw-engram-cold"],
-        // `0` is preserved, never coerced: a zero limit is a runtime
-        // compatibility guarantee (AGENTS.md guardrail 4), and it means the
-        // same thing here as an explicit `maxResults: 0` from the caller - an
-        // empty result with no backend call. Anything non-numeric falls back
-        // to the documented default.
+        authorizeAllNamespaces: (principal) => resolveAllSearchNamespaces(
+          config, this.orchestrator.namespaceCatalog, principal, this.resolveAllReadableConfiguredNamespaces(principal),
+        ),
         defaultBudget: typeof config.qmdMaxResults === "number" ? config.qmdMaxResults : 10,
-        // Search-specific: artifacts and the other dedicated surfaces stay
-        // out, but ARCHIVED memories remain findable - explicit search is one
-        // of the surfaces the lifecycle reserves them for.
+        // Preserve the explicit-search lifecycle policy, including archive visibility.
         isExcluded: (memoryPath) =>
           isSearchExcludedPath(
             memoryPath,
-            // The caller's own collection disambiguates a prefix that is also
-            // a memory category name (`collection: "facts"`).
             { ...config, requestedCollection: request.collection?.trim() || undefined },
             "qmd"
           ),
@@ -4602,6 +4577,23 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
         searchAcrossNamespaces: (params) => this.orchestrator.searchAcrossNamespaces(params),
         searchGlobal: (query, maxResults) => qmd.searchGlobal(query, maxResults),
         search: (query, collection, maxResults) => qmd.search(query, collection, maxResults),
+        // `as_of_ts` rewind: resolve the hit's namespace store and check its
+        // `created`; unreadable or undated memories drop (fail-closed).
+        memoryCreatedOnOrBefore: async (memoryPath, namespace, anchorMs) => {
+          try {
+            const storage = await this.orchestrator.getStorage(namespace ?? this.resolveNamespace(undefined));
+            // Flat-corpus hits arrive as `qmd://<collection>/...` URIs, which
+            // `readMemoryByPath` cannot open — the resolver unwraps them
+            // (collection, cold store, and namespace ownership) and passes
+            // ordinary paths through unchanged.
+            const resolver = this.orchestrator.qmdResultResolver;
+            const memory = await resolver.readQmdResultMemory(memoryPath, storage, [], namespace);
+            if (!memory) return false;
+            return isCreatedOnOrBefore(memory.frontmatter, anchorMs);
+          } catch {
+            return false;
+          }
+        },
       },
       request
     );
@@ -4626,10 +4618,19 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   async memoryQuestions(
     namespace?: string,
     principal?: string
-  ): Promise<{ questions: Array<{ id: string; question: string; resolved: boolean }>; count: number }> {
+  ): Promise<{ questions: Array<{ id: string; question: string; resolved: boolean }>; count: number; totalOpen?: number }> {
     const resolvedNs = this.resolveReadableNamespace(namespace, principal);
     const storage = await this.orchestrator.getStorage(resolvedNs);
     const questions = await storage.readQuestions();
+    const lifecycle = this.orchestrator.config.questionLifecycle;
+    if (lifecycle.enabled) {
+      const top = rankOpenQuestions(questions, lifecycle.surfaceLimit);
+      return {
+        questions: top.map((q) => ({ id: q.id, question: q.question, resolved: q.resolved })),
+        count: top.length,
+        totalOpen: questions.filter((q) => !q.resolved).length,
+      };
+    }
     return {
       questions: questions.map((q) => ({ id: q.id, question: q.question, resolved: q.resolved })),
       count: questions.length,
@@ -4665,20 +4666,17 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     return this.accessAdminOpsSurface.graphSnapshot(request, authenticatedPrincipal);
   }
 
-  async memoryFeedback(request: {
-    memoryId: string;
-    vote: "up" | "down";
-    note?: string;
-  }): Promise<{ recorded: boolean; enabled?: boolean; reason?: string }> {
-    if (!resolveRecallEnhancementCapabilities(this.orchestrator.config).feedback) {
-      return {
-        recorded: false,
-        enabled: false,
-        reason: "Feedback is disabled. Enable `feedbackEnabled: true` in the Engram config to store feedback.",
-      };
-    }
-    await this.orchestrator.recordMemoryFeedback(request.memoryId, request.vote, request.note);
-    return { recorded: true };
+  async memoryFeedback(request: { memoryId: string; vote: "up" | "down"; note?: string; namespace?: string; sessionKey?: string; principal?: string }): Promise<{ recorded: boolean; enabled?: boolean; reason?: string; promotedRuleId?: string }> {
+    if (!resolveRecallEnhancementCapabilities(this.orchestrator.config).feedback) { return { recorded: false, enabled: false, reason: "Feedback is disabled. Enable `feedbackEnabled: true` in the Engram config to store feedback." }; }
+    const memoryId = request.memoryId.trim();
+    if (!memoryId || memoryId.includes("/") || memoryId.includes("\\")) throw new EngramAccessInputError("memoryId is required and must not contain path separators");
+    const targetNamespace = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
+    const storage = await this.orchestrator.getStorage(targetNamespace);
+    const targetMemory = await storage.getMemoryByIdIncludingArchived(memoryId);
+    if (!targetMemory) throw new EngramAccessInputError(`memory not found in authorized namespace: ${memoryId}`);
+    const promotedRuleId = request.vote === "down" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.note, kind: "feedback", tag: "feedback-down", origin: "user-feedback", sourceMemoryId: memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
+    await this.orchestrator.recordMemoryFeedback(memoryId, request.vote, request.note);
+    return promotedRuleId ? { recorded: true, promotedRuleId } : { recorded: true };
   }
 
   /**
@@ -4695,29 +4693,19 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
    * procedures, and other kinds return `{ ok: false, reason:
    * "ineligible_category" }` so a ledger drainer doesn't need to pre-filter.
    */
-  async memoryOutcome(request: {
-    memoryId: string;
-    outcome: MemoryOutcomeKind;
-    namespace?: string;
-    principal?: string;
-    sessionKey?: string;
-    timestamp?: string;
-  }): Promise<RecordMemoryOutcomeResult> {
-    if (request.memoryId.includes("/") || request.memoryId.includes("\\")) {
-      throw new EngramAccessInputError("memoryId must not contain path separators");
-    }
-    const resolvedNs = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
-    const storage = await this.orchestrator.getStorage(resolvedNs);
-    // We only have the ID at the access surface, but `recordMemoryOutcome`
-    // accepts a path for the benefit of ledger-driven callers that already
-    // have the path in hand. Build the conventional `<id>.md` shape —
-    // `memoryIdFromPath` extracts the basename so the intermediate
-    // directory layout doesn't matter.
-    return recordMemoryOutcome(storage, {
-      memoryPath: `${request.memoryId}.md`,
-      outcome: request.outcome,
-      timestamp: request.timestamp,
-    });
+  async memoryOutcome(request: { memoryId: string; outcome: MemoryOutcomeKind; reason?: string; lesson?: string; namespace?: string; principal?: string; sessionKey?: string; timestamp?: string }): Promise<(RecordMemoryOutcomeResult & { promotedRuleId?: string }) | { ok: true; recorded: false; promotedRuleId: string }> {
+    const memoryId = request.memoryId.trim();
+    if (memoryId.includes("/") || memoryId.includes("\\")) throw new EngramAccessInputError("memoryId must not contain path separators");
+    const namespace = this.writableNamespaceFor(request.namespace, request.sessionKey, request.principal);
+    const storage = await this.orchestrator.getStorage(namespace);
+    const promotedRuleId = request.outcome === "failure" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.lesson ?? request.reason, kind: "outcome", tag: "outcome-failure", origin: "task-outcome", sourceMemoryId: memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
+    // PAWL holdout (Workbook #363): the first outcome of a session that opted in on recall settles both arms and
+    // may demote a fact to `stale`. A session with no holdout record is untouched; a failure here never fails the outcome.
+    await settleRecallHoldoutOutcome({ ledger: recallHoldoutLedgerFor(this.orchestrator.config.memoryDir), sessionKey: request.sessionKey, outcome: request.outcome, namespace, storage })
+      .then((settled) => { if (settled.demoted.length > 0) log.info(`recall holdout demoted to stale: ${settled.demoted.join(", ")}`); }, (err) => log.debug(`recall holdout settle failed: ${err}`));
+    if (!memoryId) return promotedRuleId ? { ok: true, recorded: false, promotedRuleId } : { ok: false, reason: "invalid_path", message: "memoryId is required unless a failure lesson is provided" };
+    const base = await recordMemoryOutcome(storage, { memoryPath: `${memoryId}.md`, outcome: request.outcome, timestamp: request.timestamp });
+    return promotedRuleId ? { ...base, promotedRuleId } : base;
   }
 
   async memoryPromote(request: {
@@ -5262,16 +5250,21 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       namespace: resolvedNamespace,
     };
   }
+  /** Repeat manifest pulls inside the TTL replay a memoized stream instead of re-walking the store. */
+  private readonly offlineSyncManifestCache = new OfflineSyncManifestStreamCache();
+
   async offlineSyncManifestStream(
     options: EngramAccessOfflineSyncManifestRequest & { signal?: AbortSignal } = {}
   ): Promise<OfflineSyncManifestStreamResponse> {
     const namespace = this.resolveReadableNamespace(options.namespace, options.principal);
-    return createOfflineSyncManifestStream(
-      this.orchestrator,
-      namespace,
-      this.offlineSyncUserExcludes,
-      options,
-      parseFrontmatter
+    return this.offlineSyncManifestCache.serve(namespace, options.includeTranscripts !== false, () =>
+      createOfflineSyncManifestStream(
+        this.orchestrator,
+        namespace,
+        this.offlineSyncUserExcludes,
+        options,
+        parseFrontmatter
+      )
     );
   }
 
@@ -5350,6 +5343,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     try {
       const result = await withCaptureWriteLockBackoff(storage, resolveConvergeCaptureWriteLockBackoff(this.orchestrator.config.converge),
         () => applySupportPassportOfflineSyncFileContent(storage, options));
+      this.offlineSyncManifestCache.invalidate(resolvedNamespace);
       return {
         namespace: resolvedNamespace,
         ...result,
@@ -5387,6 +5381,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
       )
     );
     await this.orchestrator.refreshNamespacesAfterConvergence(resolvedNamespaces);
+    for (const namespace of resolvedNamespaces) this.offlineSyncManifestCache.invalidate(namespace);
     return {
       namespaces: resolvedNamespaces,
       refreshed: true,
@@ -5399,6 +5394,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     try {
       const result = await withCaptureWriteLockBackoff(storage, resolveConvergeCaptureWriteLockBackoff(this.orchestrator.config.converge),
         () => applySupportPassportOfflineSyncChangeset(storage, options));
+      this.offlineSyncManifestCache.invalidate(resolvedNamespace);
       return {
         namespace: resolvedNamespace,
         ...result,
@@ -5460,7 +5456,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
   }
 
   async wearablesSync(
-    request: { source?: string; date?: string; days?: number; forceMemories?: boolean } & WearablesMeetingsScope
+    request: WearablesSyncRequest
   ): Promise<Awaited<ReturnType<WearablesService["sync"]>>> {
     return wearablesMeetings.wearablesSync(this.wmHost, request);
   }

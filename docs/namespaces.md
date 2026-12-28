@@ -4,6 +4,18 @@ Namespaces let multiple agents share one Remnic installation while keeping most 
 
 > Provenance: namespaces landed in v3.0; shared-namespace promotion and the `fact` promotion category in v9.0.66/v9.0.67; the namespace catalog is issue #1499 and namespace-aware maintenance fanout is issue #1500.
 
+## HTTP MCP clients
+
+For a generic client with no matching adapter, set `X-Engram-Namespace: project-a`
+on each `/mcp` tool request to select a project. The server does not remember
+this header across requests. An explicit `namespace` argument takes precedence.
+The server ignores the generic default when namespaces are disabled or the
+tool does not accept a namespace. Existing adapters keep their own rules.
+
+A default does not enforce isolation or establish a principal. Use a scoped
+token to restrict access. Invalid header defaults and disallowed targets fail
+instead of routing to the server default.
+
 ## Key config
 
 - `namespacesEnabled` (default: false)

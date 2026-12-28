@@ -22,3 +22,9 @@ export {
 } from "./recall.js";
 export { registerLcmTools } from "./tools.js";
 export { openLcmDatabase, ensureLcmStateDir } from "./schema.js";
+export {
+  collectFailureMotifs,
+  formatFailureMotifs,
+  type FailureMotif,
+  type FailureMotifOptions,
+} from "./failure-motifs.js";

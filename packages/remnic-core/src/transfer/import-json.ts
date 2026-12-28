@@ -1,4 +1,5 @@
 import path from "node:path";
+import { bumpMemoryCorpusVersionForDir } from "../memory-corpus-version.js";
 import { ExportBundleV1Schema } from "./types.js";
 import {
   fileExists,
@@ -10,6 +11,7 @@ import {
 } from "./fs-utils.js";
 import { parseConflictPolicy, type ConflictPolicy } from "./conflict-policy.js";
 import { validateExportBundleRecords } from "./integrity.js";
+import { isNodeLocalStatePath } from "./node-local-state.js";
 
 export type { ConflictPolicy };
 
@@ -68,6 +70,10 @@ export async function importJsonBundle(opts: ImportJsonOptions): Promise<{ writt
       writeRoot = memoryRoot;
       writeRelPath = rec.path;
       absTarget = await resolveSafeArchiveTarget(writeRoot, writeRelPath);
+      if (isNodeLocalStatePath(writeRelPath)) {
+        skipped += 1;
+        continue;
+      }
     }
 
     const exists = await fileExists(absTarget);
@@ -97,8 +103,14 @@ export async function importJsonBundle(opts: ImportJsonOptions): Promise<{ writt
     return { written: 0, skipped };
   }
 
-  for (const w of written) {
-    await writeSafeArchiveTarget(w.root, w.relPath, w.content);
+  try {
+    for (const w of written) {
+      await writeSafeArchiveTarget(w.root, w.relPath, w.content);
+    }
+  } finally {
+    // Also after a failed write: the records before it are on disk, and a
+    // process with a warm cache must read them.
+    if (written.some((w) => w.root === memoryRoot)) bumpMemoryCorpusVersionForDir(memDirAbs);
   }
 
   return { written: written.length, skipped };

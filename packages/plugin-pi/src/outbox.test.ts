@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { RemnicHttpError, RemnicRequestTimeoutError, isTransientNetworkError } from "./client.js";
 import type { ObserveMessage } from "./client.js";
+import { withHeldFileLock } from "@remnic/core/utils/serialize-mutations";
 import { ObserveOutbox, type ObserveOutboxEntry, classifyObserveFailure } from "./outbox.js";
 
 function tmpOutboxPath(label: string): string {
@@ -39,6 +40,8 @@ test("enqueue persists entries durably and preserves arrival order", async () =>
   assert.equal(await outbox.size(), 3);
   const raw = fs.readFileSync(outbox.filePath, "utf8");
   const lines = raw.trim().split("\n");
+  // SAFETY: each line was serialized by enqueue from a known entry shape; the
+  // assertions below re-verify exactly the fields they read.
   const parsedLines = lines.map(
     (line) => JSON.parse(line) as { id: string; queuedAt: string; messages: ObserveMessage[] }
   );
@@ -46,6 +49,7 @@ test("enqueue persists entries durably and preserves arrival order", async () =>
     parsedLines.map((parsed) => parsed.messages[0].content),
     ["first", "second", "third"]
   );
+  // Every entry carries a stable identity for idempotent replay.
   for (const parsed of parsedLines) {
     assert.ok(parsed.id && parsed.id.length > 0);
     assert.ok(!Number.isNaN(Date.parse(parsed.queuedAt)));
@@ -58,6 +62,7 @@ test("outbox survives a process restart: entries reload and drain in order", asy
   await before.enqueue(entryInput("alpha"));
   await before.enqueue(entryInput("beta"));
 
+  // Simulated restart: a brand-new instance over the same file.
   const after = new ObserveOutbox(filePath);
   const delivered: string[] = [];
   const result = await after.drain(async (entry) => {
@@ -111,23 +116,41 @@ test("legacy outbox files load and remain ordered when another writer spills", a
   assert.deepEqual(delivered, ["legacy", "second", "third"]);
 });
 
-test("ambiguous failures remain durable after repeated timeouts and survive restart", async () => {
+test("ambiguous failures remain durable across drains and survive restart", async () => {
   const filePath = tmpOutboxPath("keep-ambiguous");
   const outbox = new ObserveOutbox(filePath, { maxEntries: 1 });
   await outbox.enqueue(entryInput("unresolved"));
   await outbox.enqueue(entryInput("later"));
-  const first = await outbox.drain(async () => {
+  const baseTime = 1_800_000_000_000;
+  let clock = baseTime;
+  const fail = () => outbox.drain(async () => {
     throw new RemnicRequestTimeoutError(1000);
-  }, { maxAttempts: 8, jitterRatio: 0, sleep: async () => undefined });
+  }, { jitterRatio: 0, backoffBaseMs: 10, now: () => clock });
 
-  assert.equal(first.pending, 2, "eight ambiguous failures do not discard accepted captures");
+  const first = await fail();
+  assert.equal(first.pending, 2, "an ambiguous failure does not discard accepted captures");
   assert.deepEqual(readSpilledContents(filePath), ["unresolved"], "overflow remains disk-backed");
+  clock += 60_000;
+  const second = await fail();
+  assert.equal(second.pending, 2, "repeated ambiguous failures keep every capture queued");
+  const spilled = spillSegments(filePath).flatMap((file) =>
+    fs
+      .readFileSync(file, "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => {
+        // SAFETY: this file was written by ObserveOutbox in this test; only attempts is read.
+        return JSON.parse(line) as ObserveOutboxEntry;
+      }),
+  );
+  assert.equal(spilled[0].attempts, 2, "attempts accumulate on the entry across drains");
+
   const restarted = new ObserveOutbox(filePath, { maxEntries: 1 });
   assert.equal(await restarted.size(), 2, "both captures remain after restart");
   const delivered: string[] = [];
-  const second = await restarted.drain(async (entry) => { delivered.push(entry.messages[0].content); });
+  await restarted.drain(async (entry) => { delivered.push(entry.messages[0].content); }, { now: () => clock + 60_000 });
   assert.deepEqual(delivered, ["unresolved", "later"], "FIFO retry proceeds after restart");
-  assert.equal(second.pending, 0);
+  assert.equal(await restarted.size(), 0);
 });
 
 test("a crash between spill and hot-file rewrites does not duplicate or lose a capture", async () => {
@@ -163,65 +186,210 @@ test("corrupt or partially written lines are skipped without losing valid entrie
   assert.match(notifications[0].message, /skipped 2 unreadable line/);
 });
 
-test("drain retries capacity refusals honoring Retry-After with capped, jittered backoff", async () => {
-  const outbox = new ObserveOutbox(tmpOutboxPath("retry-after"));
+test("a capacity refusal persists per-entry backoff (Retry-After honored, capped) and replays only when due", async () => {
+  const filePath = tmpOutboxPath("retry-after");
+  const outbox = new ObserveOutbox(filePath);
   await outbox.enqueue(entryInput("queued"));
-  const delays: number[] = [];
   let attempts = 0;
+  const baseTime = 1_800_000_000_000;
+  let clock = baseTime;
   const result = await outbox.drain(
     async () => {
       attempts += 1;
-      if (attempts <= 2) {
-        throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 5000);
-      }
+      throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 5000);
     },
-    {
-      jitterRatio: 0,
-      maxRetryAfterMs: 30_000,
-      sleep: async (ms) => {
-        delays.push(ms);
-      },
-    }
+    { jitterRatio: 0, maxRetryAfterMs: 30_000, now: () => clock }
   );
 
-  assert.equal(result.delivered, 1);
-  assert.deepEqual(delays, [5000, 5000]);
-  const outbox2 = new ObserveOutbox(tmpOutboxPath("retry-capped"));
-  await outbox2.enqueue(entryInput("queued"));
-  const cappedDelays: number[] = [];
-  let attempts2 = 0;
-  await outbox2.drain(
-    async () => {
-      attempts2 += 1;
-      if (attempts2 === 1) throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 120_000);
-    },
-    {
-      maxRetryAfterMs: 30_000,
-      jitterRatio: 0,
-      sleep: async (ms) => {
-        cappedDelays.push(ms);
-      },
-    }
+  assert.equal(attempts, 1, "one attempt per drain; the retry waits for its persisted due time");
+  assert.equal(result.delivered, 0);
+  assert.equal(result.pending, 1);
+  const stored = readStoredEntries(filePath)[0];
+  assert.equal(stored.attempts, 1);
+  assert.equal(
+    Date.parse(stored.nextAttemptAt ?? ""),
+    baseTime + 5000,
+    "the Retry-After hint is persisted as the entry's due time",
   );
-  assert.deepEqual(cappedDelays, [30_000]);
+
+  // A fresh instance (another process on the same file) sees the same persisted
+  // state and does not resend before the entry is due.
+  const otherProcess = new ObserveOutbox(filePath);
+  let resent = 0;
+  clock = baseTime + 1000;
+  const skipped = await otherProcess.drain(async () => {
+    resent += 1;
+  }, { now: () => clock });
+  assert.equal(resent, 0, "another process must not resend before the persisted due time");
+  assert.equal(skipped.delivered, 0);
+  assert.equal(skipped.pending, 1);
+
+  // Once due, the entry replays and is removed.
+  clock = baseTime + 5001;
+  const due = await otherProcess.drain(async () => {
+    resent += 1;
+  }, { now: () => clock });
+  assert.equal(resent, 1);
+  assert.equal(due.delivered, 1);
+  assert.equal(await otherProcess.size(), 0);
+
+  // Retry-After is capped at maxRetryAfterMs even when the server asks for more.
+  const cappedPath = tmpOutboxPath("retry-capped");
+  const capped = new ObserveOutbox(cappedPath);
+  await capped.enqueue(entryInput("queued"));
+  let cappedAttempts = 0;
+  await capped.drain(
+    async () => {
+      cappedAttempts += 1;
+      throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 120_000);
+    },
+    { maxRetryAfterMs: 30_000, jitterRatio: 0, now: () => baseTime }
+  );
+  assert.equal(cappedAttempts, 1);
+  const cappedStored = readStoredEntries(cappedPath)[0];
+  assert.equal(Date.parse(cappedStored.nextAttemptAt ?? ""), baseTime + 30_000);
 });
 
-test("drain makes bounded attempts per drain and keeps undelivered entries", async () => {
-  const outbox = new ObserveOutbox(tmpOutboxPath("bounded-attempts"));
-  await outbox.enqueue(entryInput("stuck"));
+test("each failed entry persists its own attempt state and set-asides are capped per drain", async () => {
+  const filePath = tmpOutboxPath("bounded-attempts");
+  const outbox = new ObserveOutbox(filePath);
+  for (const c of ["a", "b", "c", "d"]) await outbox.enqueue({ ...entryInput(c), sessionKey: `sess-${c}` });
   let attempts = 0;
+  const baseTime = 1_800_000_000_000;
   const result = await outbox.drain(
     async () => {
       attempts += 1;
       throw new RemnicHttpError(503, "at capacity", "capture_capacity_exceeded", 0);
     },
-    { maxAttempts: 3, jitterRatio: 0, sleep: async () => undefined }
+    { maxAttempts: 3, jitterRatio: 0, now: () => baseTime }
   );
 
-  assert.equal(attempts, 3);
+  assert.equal(attempts, 3, "one attempt per entry; the drain stops at the attempt cap");
   assert.equal(result.delivered, 0);
+  assert.equal(result.pending, 4, "undelivered entries stay queued");
+  const stored = readStoredEntries(filePath);
+  assert.deepEqual(
+    stored.slice(0, 3).map((entry) => entry.attempts),
+    [1, 1, 1],
+    "each attempted entry carries its own persisted failure state",
+  );
+  assert.equal(stored[3].attempts, undefined, "the untouched entry has no attempt state");
+  assert.ok(
+    stored.slice(0, 3).every((entry) => Date.parse(entry.nextAttemptAt ?? "") === baseTime + 500),
+    "the default 500ms base backoff is persisted (jitter 0, no hint)",
+  );
+  assert.equal(await outbox.size(), 4, "undelivered entries stay queued");
+});
+
+test("a backed-off session steps aside so later sessions deliver in the same drain", async () => {
+  const outbox = new ObserveOutbox(tmpOutboxPath("set-aside"));
+  await outbox.enqueue({ ...entryInput("stuck"), sessionKey: "sess-stuck" });
+  await outbox.enqueue({ ...entryInput("healthy"), sessionKey: "sess-healthy" });
+  const sent: string[] = [];
+  const result = await outbox.drain(
+    async (entry) => {
+      sent.push(entry.messages[0].content);
+      if (entry.messages[0].content === "stuck") throw new RemnicRequestTimeoutError(1000);
+    },
+    { jitterRatio: 0, now: () => 1_800_000_000_000 }
+  );
+
+  assert.deepEqual(sent, ["stuck", "healthy"], "the timed-out session steps aside; the next session delivers");
+  assert.equal(result.delivered, 1);
   assert.equal(result.pending, 1);
-  assert.equal(await outbox.size(), 1, "undelivered entries stay queued");
+  assert.equal(await outbox.size(), 1, "the stuck capture stays queued for its due time");
+});
+
+test("a drain skips a not-yet-due session without reporting saturation", async () => {
+  const filePath = tmpOutboxPath("not-due");
+  const outbox = new ObserveOutbox(filePath);
+  await outbox.enqueue({ ...entryInput("first"), sessionKey: "sess-first" });
+  await outbox.enqueue({ ...entryInput("second"), sessionKey: "sess-second" });
+  const baseTime = 1_800_000_000_000;
+  let attempts = 0;
+  await outbox.drain(
+    async () => {
+      attempts += 1;
+      throw new RemnicHttpError(503, "busy", "buffer_admission_refused");
+    },
+    { jitterRatio: 0, backoffBaseMs: 10_000, now: () => baseTime }
+  );
+  assert.equal(attempts, 2, "both queued entries were attempted and backed off");
+
+  const warnings: string[] = [];
+  let resent = 0;
+  const result = await outbox.drain(
+    async () => {
+      resent += 1;
+    },
+    {
+      now: () => baseTime + 1000,
+      notify: (message, level) => {
+        if (level === "warning") warnings.push(message);
+      },
+    }
+  );
+  assert.equal(resent, 0, "nothing is sent before the persisted due time");
+  assert.equal(result.delivered, 0);
+  assert.equal(result.pending, 2);
+  assert.deepEqual(warnings, [], "an empty-handed skip is not daemon saturation");
+});
+
+test("repeated failures grow the persisted backoff geometrically up to the cap", async () => {
+  const filePath = tmpOutboxPath("geometric");
+  const outbox = new ObserveOutbox(filePath);
+  await outbox.enqueue(entryInput("stuck"));
+  const baseTime = 1_800_000_000_000;
+  let clock = baseTime;
+  const delays: number[] = [];
+  for (let round = 0; round < 7; round += 1) {
+    await outbox.drain(async () => {
+      throw new RemnicHttpError(503, "busy");
+    }, { jitterRatio: 0, backoffBaseMs: 500, maxRetryAfterMs: 4000, now: () => clock });
+    const stored = readStoredEntries(filePath)[0];
+    delays.push(Date.parse(stored.nextAttemptAt ?? "") - clock);
+    clock = Date.parse(stored.nextAttemptAt ?? "") + 1;
+  }
+  assert.deepEqual(delays, [500, 1000, 2000, 4000, 4000, 4000, 4000]);
+  assert.equal(readStoredEntries(filePath)[0].attempts, 7);
+});
+
+test("lock contention after a delivered replay strands the entry once, then converges", async () => {
+  // Real file-lock polling drives the timing here; fake timers cannot advance
+  // withHeldFileLock's internal waits, so this test runs against the platform clock.
+  const filePath = tmpOutboxPath("admitted");
+  const outbox = new ObserveOutbox(filePath, { lockMaxWaitMs: 50 });
+  await outbox.enqueue({ ...entryInput("already-admitted"), sessionKey: "sess-admit" });
+
+  const acquired = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const holder = withHeldFileLock(`${filePath}.lock`, { staleMs: 60_000, maxWaitMs: 1000 }, async (got) => {
+    assert.ok(got, "test setup: the lock was acquired");
+    acquired.resolve();
+    await release.promise;
+  });
+  await acquired.promise;
+
+  let sent = 0;
+  await assert.rejects(
+    outbox.drain(async () => {
+      sent += 1;
+    }, { jitterRatio: 0 }),
+    /observe outbox is locked by another process/,
+    "the delivery could not be recorded while a peer held the lock, so the entry stays queued",
+  );
+  assert.equal(sent, 1, "the send itself reached the daemon");
+  assert.equal(await outbox.size(), 1, "the delivered entry stays queued until a drain can record it");
+
+  release.resolve();
+  await holder;
+
+  // The next drain replays the entry; the daemon answers from its idempotency
+  // cache and this time the removal succeeds, so the loop converges instead of
+  // replaying on every observe.
+  const result = await outbox.drain(async () => undefined, { jitterRatio: 0 });
+  assert.equal(result.delivered, 1);
+  assert.equal(await outbox.size(), 0, "nothing is stranded for re-replay");
 });
 
 test("permanent rejection stays queued, reports the cause, and preserves FIFO", async () => {
@@ -310,6 +478,7 @@ test("classifyObserveFailure separates retryable backpressure from permanent rej
     classifyObserveFailure(new RemnicHttpError(500, "storage target missing", "storage_target_missing")),
     "retry-ambiguous"
   );
+  // Unknown failures are ambiguous: bounded retry with a stable idempotency key is safe.
   assert.equal(classifyObserveFailure(new Error("something unexpected")), "retry-ambiguous");
 });
 
@@ -330,12 +499,13 @@ test("an old-format entry without a nonce gets a stable one derived from its id"
   const file = tmpOutboxPath("legacy-nonce");
   fs.writeFileSync(file, entryLine("legacy"));
   const seen: Array<string | undefined> = [];
+  const baseTime = 1_800_000_000_000;
   for (let run = 0; run < 2; run += 1) {
     const outbox = new ObserveOutbox(file);
     await outbox.drain(async (entry) => {
       seen.push(entry.replayNonce);
       throw new RemnicHttpError(503, "busy", "buffer_admission_refused");
-    }, { maxAttempts: 1, jitterRatio: 0, sleep: async () => undefined });
+    }, { maxAttempts: 1, jitterRatio: 0, backoffBaseMs: 1000, now: () => baseTime + run * 60_000 });
   }
   assert.equal(seen[0], "id-legacy", "nonce falls back to the persisted entry id");
   assert.equal(seen[1], seen[0], "and is identical after a restart");
@@ -343,15 +513,20 @@ test("an old-format entry without a nonce gets a stable one derived from its id"
 
 test("status exposes queued, retried, delivered, dropped counters and the oldest entry age", async () => {
   const outbox = new ObserveOutbox(tmpOutboxPath("stats"));
-  await outbox.enqueue(entryInput("a"));
-  await outbox.enqueue(entryInput("b"));
+  await outbox.enqueue({ ...entryInput("a"), sessionKey: "sess-a" });
+  await outbox.enqueue({ ...entryInput("b"), sessionKey: "sess-b" });
+  const baseTime = 1_800_000_000_000;
+  let clock = baseTime;
   let failedOnce = false;
-  await outbox.drain(async () => {
-    if (!failedOnce) {
+  await outbox.drain(async (entry) => {
+    if (entry.sessionKey === "sess-a" && !failedOnce) {
       failedOnce = true;
       throw new RemnicHttpError(503, "busy", "buffer_admission_refused");
     }
-  }, { jitterRatio: 0, sleep: async () => undefined });
+  }, { jitterRatio: 0, backoffBaseMs: 1000, now: () => clock });
+  // Past the persisted backoff, the failed capture delivers too.
+  clock += 60_000;
+  await outbox.drain(async () => undefined, { jitterRatio: 0, now: () => clock });
   const done = await outbox.status();
   assert.deepEqual(
     { queued: done.queued, retried: done.retried, delivered: done.delivered, dropped: done.dropped, pending: done.pending, oldestAgeMs: done.oldestAgeMs },
@@ -437,8 +612,21 @@ function readContents(file: string): string[] {
     .readFileSync(file, "utf8")
     .split("\n")
     .filter((line) => line.trim().length > 0);
+  // SAFETY: every line was written by ObserveOutbox in this test and is read back only for messages[0].content.
   const entries = lines.map((line) => JSON.parse(line) as ObserveOutboxEntry);
   return entries.map((entry) => entry.messages[0].content);
+}
+
+/** Parses the hot outbox file back into entries (same trust level as readContents). */
+function readStoredEntries(file: string): ObserveOutboxEntry[] {
+  return fs
+    .readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => {
+      // SAFETY: every line was written by ObserveOutbox in this test; reads are asserted per test.
+      return JSON.parse(line) as ObserveOutboxEntry;
+    });
 }
 
 function spillSegments(filePath: string): string[] {
@@ -481,14 +669,19 @@ test("a drain removes only the entry it delivered and keeps what another process
   const file = tmpOutboxPath("drain-vs-enqueue");
   const procA = new ObserveOutbox(file);
   const procB = new ObserveOutbox(file);
-  await procA.enqueue(entryInput("first"));
+  const baseTime = 1_800_000_000_000;
+  let clock = baseTime;
+  await procA.enqueue({ ...entryInput("first"), sessionKey: "sess-procA" });
   await procA.drain(async () => {
-    await procB.enqueue(entryInput("queued-by-B"));
+    // Another pi process queues a capture while A is mid-send; A then gets rate limited.
+    await procB.enqueue({ ...entryInput("queued-by-B"), sessionKey: "sess-procB" });
     throw new RemnicHttpError(429, "write_rate_limited", "write_rate_limited");
-  }, { maxAttempts: 1, jitterRatio: 0, sleep: async () => undefined });
+  }, { maxAttempts: 1, jitterRatio: 0, backoffBaseMs: 1000, now: () => clock });
   assert.deepEqual(readContents(file).sort(), ["first", "queued-by-B"]);
 
-  const done = await procA.drain(async () => undefined, { jitterRatio: 0, sleep: async () => undefined });
+  // Past the persisted backoff, A delivers both its own retry and B's entry.
+  clock += 60_000;
+  const done = await procA.drain(async () => undefined, { jitterRatio: 0, now: () => clock });
   assert.equal(done.delivered, 2, "A sees B's entry and delivers it too");
   assert.equal(readContents(file).length, 0);
 });
@@ -506,32 +699,37 @@ test("classifyObserveFailure keeps rate limits and gateway errors, keeps auth qu
   assert.equal(cls(409), "permanent");
 });
 
-test("backoff is clamped to maxRetryAfterMs even after jitter", async () => {
-  const outbox = new ObserveOutbox(tmpOutboxPath("clamp"));
+test("persisted backoff is clamped to maxRetryAfterMs even after jitter", async () => {
+  const filePath = tmpOutboxPath("clamp");
+  const outbox = new ObserveOutbox(filePath);
   await outbox.enqueue(entryInput("kept"));
-  const slept: number[] = [];
+  const baseTime = 1_800_000_000_000;
   const realRandom = Math.random;
   Math.random = () => 0.999999; // worst-case jitter: +jitterRatio
   try {
     await outbox.drain(async () => {
       throw new RemnicHttpError(503, "busy", "buffer_admission_refused", 60_000);
-    }, { maxAttempts: 2, maxRetryAfterMs: 1000, jitterRatio: 0.2, sleep: async (ms) => { slept.push(ms); } });
+    }, { maxAttempts: 2, maxRetryAfterMs: 1000, jitterRatio: 0.2, now: () => baseTime });
   } finally {
     Math.random = realRandom;
   }
-  assert.ok(slept.length > 0, "a backoff happened");
-  assert.ok(slept.every((ms) => ms <= 1000), `sleeps stay within the 1000 ms cap (got ${slept.join(", ")})`);
+  const stored = readStoredEntries(filePath)[0];
+  assert.equal(stored.attempts, 1);
+  const delay = Date.parse(stored.nextAttemptAt ?? "") - baseTime;
+  assert.ok(delay <= 1000, `the persisted delay stays within the 1000 ms cap (got ${delay})`);
 });
 
-test("a non-finite jitterRatio still produces finite, capped sleeps", async () => {
-  const outbox = new ObserveOutbox(tmpOutboxPath("nan-jitter"));
+test("a non-finite jitterRatio still produces finite, capped persisted delays", async () => {
+  const filePath = tmpOutboxPath("nan-jitter");
+  const outbox = new ObserveOutbox(filePath);
   await outbox.enqueue(entryInput("kept"));
-  const slept: number[] = [];
+  const baseTime = 1_800_000_000_000;
   await outbox.drain(async () => {
     throw new RemnicHttpError(503, "busy", "buffer_admission_refused");
-  }, { maxAttempts: 3, backoffBaseMs: 100, maxRetryAfterMs: 1000, jitterRatio: Number.NaN, sleep: async (ms) => { slept.push(ms); } });
-  assert.ok(slept.length > 0, "a backoff happened");
-  assert.ok(slept.every((ms) => Number.isFinite(ms) && ms > 0 && ms <= 1000), `sleeps are finite and capped (got ${slept.join(", ")})`);
+  }, { maxAttempts: 3, backoffBaseMs: 100, maxRetryAfterMs: 1000, jitterRatio: Number.NaN, now: () => baseTime });
+  const stored = readStoredEntries(filePath)[0];
+  const delay = Date.parse(stored.nextAttemptAt ?? "") - baseTime;
+  assert.ok(Number.isFinite(delay) && delay > 0 && delay <= 1000, `the persisted delay is finite and capped (got ${delay})`);
 });
 
 test("a drain that finds another drain running reports skipped so callers do not warn about saturation", async () => {
@@ -682,6 +880,8 @@ test("read-only views of an unreadable outbox keep the last known entries instea
   assert.equal(await outbox.size(), 1);
   fs.chmodSync(file, 0o000);
   try {
+    // Force a re-read by changing the signature through another writer is not possible while the
+    // file is unreadable, so the cached view is what the live hook sees.
     assert.equal(await outbox.size(), 1);
     assert.deepEqual([...(await outbox.pendingHashes())], ["hash-known"]);
   } finally {
@@ -711,6 +911,7 @@ test("#3381: queued captures stay private: file 0600 and a created directory 070
   const outbox = new ObserveOutbox(nested);
   await outbox.enqueue(entryInput("secret"));
 
+  // Entries carry rawContent of tool results - private to the owner's account.
   assert.equal(fs.statSync(nested).mode & 0o777, 0o600, "the queue file must not be group/world readable");
   assert.equal(fs.statSync(path.dirname(nested)).mode & 0o777, 0o700, "a directory the outbox creates is private");
 });
@@ -723,6 +924,8 @@ test("#3381: a looser file is tightened on write; a pre-existing directory keeps
   await outbox.enqueue(entryInput("new"));
 
   assert.equal(fs.statSync(filePath).mode & 0o777, 0o600, "the rewritten queue file is owner-only");
+  // observeOutboxPath may point into a shared directory; the outbox must not
+  // chmod a parent it did not create (Codex P2 on #3503).
   assert.equal(fs.statSync(path.dirname(filePath)).mode & 0o777, 0o755, "a directory the outbox did not create is left alone");
 });
 
@@ -745,6 +948,8 @@ test("repeated 500 responses never discard a queued capture", async () => {
 });
 
 test("a drain only sends entries queued for its own daemon and leaves the rest for their destination", async () => {
+  // #3381 item 6: the outbox file is shared per machine; a pane repointed at a
+  // second daemon must not replay the first daemon's conversations to it.
   const filePath = tmpOutboxPath("destination");
   const outbox = new ObserveOutbox(filePath);
   await outbox.enqueue({ ...entryInput("foreign-capture"), destination: "http://daemon-a:4318" });
@@ -766,6 +971,8 @@ test("a drain only sends entries queued for its own daemon and leaves the rest f
 });
 
 test("a drain with no destination delivers every queued entry, including bound ones", async () => {
+  // The DrainOptions contract: omitting destination makes every entry
+  // eligible, same as before the field existed (coderabbit on #3504).
   const filePath = tmpOutboxPath("destination-omitted");
   const outbox = new ObserveOutbox(filePath);
   await outbox.enqueue({ ...entryInput("bound-capture"), destination: "http://daemon-a:4318" });
@@ -781,6 +988,9 @@ test("a drain with no destination delivers every queued entry, including bound o
 });
 
 test("enqueue bounds a large rawContent so the durable replay stays small but keeps its identity", async () => {
+  // #3381 item 11: rawContent is the original Pi message and can be megabytes;
+  // a 200-entry bound is not a byte bound, so the persisted representation is
+  // bounded while the replay identity (hashes + nonce) survives.
   const filePath = tmpOutboxPath("bounded");
   const outbox = new ObserveOutbox(filePath);
   const notifications: string[] = [];
@@ -794,6 +1004,7 @@ test("enqueue bounds a large rawContent so the durable replay stays small but ke
     },
     (message) => notifications.push(message)
   );
+  // SAFETY: this test's drain wrote the entry itself, so the file holds { messages, messageHashes }; the assertions below verify the shape.
   const persisted = JSON.parse(fs.readFileSync(filePath, "utf8").trim()) as { messages: ObserveMessage[]; messageHashes: string[] };
   assert.equal(persisted.messageHashes[0], "hash-big", "the replay identity is preserved");
   assert.equal(persisted.messages[0].content, "a turn with a huge tool result", "the rendered text still replays");
@@ -802,6 +1013,8 @@ test("enqueue bounds a large rawContent so the durable replay stays small but ke
 });
 
 test("pendingHashes only suppresses captures a drain on this destination would deliver", async () => {
+  // #3504 CodeRabbit: switching daemon URLs with a foreign entry queued must not
+  // suppress the new live capture — that entry is never delivered to this daemon.
   const outbox = new ObserveOutbox(tmpOutboxPath("pending-dest"));
   await outbox.enqueue({ ...entryInput("foreign-capture"), destination: "http://daemon-a:4318" });
   await outbox.enqueue({ ...entryInput("own-capture"), destination: "http://daemon-b:4318" });
@@ -906,4 +1119,105 @@ test("pendingHashes still resolves when the spill scan fails, and the chain keep
   failing = false;
   await outbox.enqueue(entryInput("second"));
   assert.deepEqual([...(await outbox.pendingHashes())].sort(), ["hash-first", "hash-second"], "the operation chain stays usable");
+});
+
+test("hasDueEntry answers for the next drain: backed-off heads mask fresh same-session tails", async () => {
+  const filePath = tmpOutboxPath("has-due-heads");
+  const outbox = new ObserveOutbox(filePath);
+  const baseTime = 1_800_000_000_000;
+  // hasDueEntry reads the SAME controlled clock as the drain: the deadline is
+  // baseTime + 30s (60s Retry-After capped), and the observed time stays
+  // inside it, so the assertions cannot flip with the wall clock.
+  const observeAt = () => baseTime + 29_000;
+  await outbox.enqueue({ ...entryInput("backed-off head"), sessionKey: "sess-backed" });
+  await outbox.enqueue({ ...entryInput("fresh tail"), sessionKey: "sess-backed" });
+  let attempts = 0;
+  await outbox.drain(
+    async () => {
+      attempts += 1;
+      throw new RemnicHttpError(503, "busy", "buffer_admission_refused", 60_000);
+    },
+    { jitterRatio: 0, now: observeAt }
+  );
+  assert.equal(attempts, 1, "only the session head was attempted");
+
+  // The head is backed off past the observed time; the fresh tail of the SAME
+  // session cannot be delivered, so the coalescer must see nothing due.
+  assert.equal(
+    await outbox.hasDueEntry(undefined, observeAt),
+    false,
+    "a fresh tail behind a backed-off same-session head does not make the queue due",
+  );
+
+  // A due head of ANOTHER session does.
+  await outbox.enqueue({ ...entryInput("other session"), sessionKey: "sess-other" });
+  assert.equal(await outbox.hasDueEntry(undefined, observeAt), true, "a due session head makes the queue due");
+});
+
+test("a permanently rejected capture persists its backoff: no resend or repeat warning before it is due", async () => {
+  const filePath = tmpOutboxPath("refused-backoff");
+  const outbox = new ObserveOutbox(filePath);
+  await outbox.enqueue({ ...entryInput("rejected"), sessionKey: "sess-rejected" });
+  const baseTime = 1_800_000_000_000;
+  let sends = 0;
+  const warnings: string[] = [];
+  const drainOnce = () =>
+    outbox.drain(
+      async () => {
+        sends += 1;
+        throw new RemnicHttpError(400, "invalid observe payload", "invalid_request");
+      },
+      {
+        jitterRatio: 0,
+        now: () => baseTime,
+        notify: (message, level) => {
+          if (level === "warning") warnings.push(message);
+        },
+      }
+    );
+
+  await drainOnce();
+  assert.equal(sends, 1);
+  const stored = readStoredEntries(filePath)[0];
+  assert.equal(stored.attempts, 1, "the refused attempt is persisted on the entry");
+  assert.equal(Date.parse(stored.nextAttemptAt ?? ""), baseTime + 500, "the refused entry earns the computed backoff");
+  assert.equal(await outbox.hasDueEntry(undefined, () => baseTime), false, "the coalescer no longer sees it as due");
+
+  await drainOnce();
+  assert.equal(sends, 1, "a refused capture is not re-sent on every observe before it is due");
+  assert.equal(
+    warnings.filter((message) => message.includes("permanently rejected")).length,
+    1,
+    "the rejection warning does not repeat on every turn",
+  );
+  assert.equal(await outbox.size(), 1, "the refused capture stays queued");
+});
+
+test("a credential-rejected head backs off and stops blocking other sessions' captures", async () => {
+  const filePath = tmpOutboxPath("blocked-backoff");
+  const outbox = new ObserveOutbox(filePath);
+  await outbox.enqueue({ ...entryInput("foreign principal"), sessionKey: "sess-foreign", principal: "revoked-writer" });
+  await outbox.enqueue({ ...entryInput("healthy"), sessionKey: "sess-healthy" });
+  const baseTime = 1_800_000_000_000;
+  const sent: string[] = [];
+  const drainOnce = () =>
+    outbox.drain(
+      async (entry) => {
+        sent.push(entry.messages[0].content);
+        if (entry.principal === "revoked-writer") throw new RemnicHttpError(403, "principal not allowed");
+      },
+      { jitterRatio: 0, now: () => baseTime }
+    );
+
+  await drainOnce();
+  assert.deepEqual(sent, ["foreign principal"], "a credential rejection still stops this drain");
+  assert.equal(readStoredEntries(filePath)[0].attempts, 1, "the rejected head persists its backoff");
+
+  await drainOnce();
+  assert.deepEqual(
+    sent,
+    ["foreign principal", "healthy"],
+    "the backed-off head steps aside, so other sessions deliver instead of waiting behind it forever",
+  );
+  assert.equal(await outbox.size(), 1, "only the rejected capture remains queued");
 });

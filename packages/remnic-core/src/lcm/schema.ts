@@ -6,7 +6,9 @@ import {
   type BetterSqlite3Database,
 } from "../runtime/better-sqlite.js";
 
-const LCM_SCHEMA_VERSION = 2;
+// v3: idx_lcm_summary_leaf_end and idx_lcm_summary_orphans (restart-scan and roll-up cost on large archives).
+// v4: lcm_summary_nodes.fallback_reason — explicit level-2 deterministic cause (issue #14751).
+const LCM_SCHEMA_VERSION = 4;
 
 export function openLcmDatabase(memoryDir: string): BetterSqlite3Database {
   const dbPath = path.join(memoryDir, "state", "lcm.sqlite");
@@ -40,7 +42,7 @@ function applySchema(db: BetterSqlite3Database): void {
     .get() as { name: string } | undefined;
 
   if (!versionRow) {
-    createTables(db);
+    createTables(db, { writeSchemaVersion: true });
     return;
   }
 
@@ -51,11 +53,42 @@ function applySchema(db: BetterSqlite3Database): void {
 
   if (currentVersion < LCM_SCHEMA_VERSION) {
     log.info(`LCM schema upgrade: v${currentVersion} → v${LCM_SCHEMA_VERSION}`);
-    createTables(db);
+    createTables(db, { writeSchemaVersion: false });
+    migrateSchema(db, currentVersion);
   }
 }
 
-function createTables(db: BetterSqlite3Database): void {
+function summaryNodesHasColumn(db: BetterSqlite3Database, column: string): boolean {
+  // SAFETY: PRAGMA table_info rows expose a `name` column for each field.
+  const rows = db.prepare("PRAGMA table_info(lcm_summary_nodes)").all() as Array<{
+    name: string;
+  }>;
+  return rows.some((row) => row.name === column);
+}
+
+function migrateSchema(db: BetterSqlite3Database, fromVersion: number): void {
+  const apply = db.transaction(() => {
+    if (fromVersion < 4) {
+      if (!summaryNodesHasColumn(db, "fallback_reason")) {
+        db.exec("ALTER TABLE lcm_summary_nodes ADD COLUMN fallback_reason TEXT");
+      }
+      if (!summaryNodesHasColumn(db, "fallback_reason")) {
+        throw new Error(
+          "LCM schema v4 migration failed: lcm_summary_nodes.fallback_reason missing",
+        );
+      }
+    }
+    db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(
+      String(LCM_SCHEMA_VERSION),
+    );
+  });
+  apply();
+}
+
+function createTables(
+  db: BetterSqlite3Database,
+  options: { writeSchemaVersion?: boolean } = {},
+): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS lcm_meta (
       key   TEXT PRIMARY KEY,
@@ -101,14 +134,19 @@ function createTables(db: BetterSqlite3Database): void {
       token_count   INTEGER NOT NULL,
       msg_start     INTEGER NOT NULL,
       msg_end       INTEGER NOT NULL,
-      escalation    INTEGER NOT NULL DEFAULT 0,
-      created_at    TEXT NOT NULL,
+      escalation      INTEGER NOT NULL DEFAULT 0,
+      fallback_reason TEXT,
+      created_at      TEXT NOT NULL,
       FOREIGN KEY (parent_id) REFERENCES lcm_summary_nodes(id)
     );
     CREATE INDEX IF NOT EXISTS idx_lcm_summary_session
       ON lcm_summary_nodes(session_id, depth);
     CREATE INDEX IF NOT EXISTS idx_lcm_summary_range
       ON lcm_summary_nodes(session_id, msg_start, msg_end);
+    CREATE INDEX IF NOT EXISTS idx_lcm_summary_leaf_end
+      ON lcm_summary_nodes(session_id, depth, msg_end);
+    CREATE INDEX IF NOT EXISTS idx_lcm_summary_orphans
+      ON lcm_summary_nodes(session_id, depth, msg_start) WHERE parent_id IS NULL;
 
     CREATE TABLE IF NOT EXISTS lcm_compaction_events (
       id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,7 +185,9 @@ function createTables(db: BetterSqlite3Database): void {
     `);
   }
 
-  db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(
-    String(LCM_SCHEMA_VERSION),
-  );
+  if (options.writeSchemaVersion !== false) {
+    db.prepare("INSERT OR REPLACE INTO lcm_meta (key, value) VALUES ('schema_version', ?)").run(
+      String(LCM_SCHEMA_VERSION),
+    );
+  }
 }

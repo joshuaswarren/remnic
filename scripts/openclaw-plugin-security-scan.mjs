@@ -61,7 +61,7 @@ function findScannerModule(openclawPackageDir) {
   }
 
   const candidates = fs.readdirSync(distDir)
-    .filter((entry) => /^(?:skill-)?scanner-.*\.js$/.test(entry))
+    .filter((entry) => /^(?:skill-)?scanner-.*\.m?js$/.test(entry))
     .sort()
     .map((entry) => path.join(distDir, entry));
 

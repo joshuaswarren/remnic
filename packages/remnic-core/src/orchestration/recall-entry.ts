@@ -11,15 +11,18 @@ import { ProfilingCollector } from "../profiling.js";
 import { trustResultFor, type TrustStageResultItem } from "../trust-score-stage.js";
 import type { RecallResultFormatter } from "./recall-result-formatter.js";
 import type { IdentityInjectionMode, PluginConfig, QmdSearchResult, RecallPlanMode } from "../types.js";
+import { UNKNOWN_UNLESS_ANSWERED } from "../entity-claim-confidence.js";
+import { reliableResults } from "../memory-worth.js";
 import { stateViewPacketActive } from "../recall-state-view-anchors.js";
 import { resultStateViewKey, stateViewPacketKeys } from "../recall-state-view.js";
 import { applyRecallStateViews } from "../recall-state-view-wire.js";
-import { composeRecallContext, type RecallContextComposition } from "../recall-context-composition.js";
+import { composeRecallContext } from "../recall-context-composition.js";
 import { clientDeadlineTimerMs, resolveClientDeadlineAtMs } from "../recall-qos.js";
 import {
   memoriesToStandingEntries,
   prefixStandingMemoryBlock,
   renderStandingMemoryBlock,
+  StandingBlockFreezeCache,
 } from "../standing-memory-recall.js";
 import {
   notifyContextComposition,
@@ -48,7 +51,7 @@ export interface RecallEntryDeps {
   readonly initPromise: Promise<void> | null;
   lastRecallFailureAtMs: number;
   lastRecallFailureLogAtMs: number;
-  logRecallFailure(err: unknown): void;
+  logRecallFailure(cause: unknown, traceId?: string): void;
   readonly profiler: ProfilingCollector;
   recallInternal(
     prompt: string,
@@ -64,6 +67,13 @@ export interface RecallEntryDeps {
 }
 
 export class RecallEntryCoordinator {
+  /**
+   * Workbook #238: the rendered standing block freezes per session for at
+   * most 24h so the upper recall payload stays byte-identical across turns
+   * and per-turn recall appends only to the volatile tail.
+   */
+  private readonly standingBlockFreeze = new StandingBlockFreezeCache();
+
   constructor(
     private readonly deps: RecallEntryDeps,
   ) {}
@@ -132,7 +142,7 @@ export class RecallEntryCoordinator {
         new Promise<"timeout">((resolve) => {
           initGateTimeoutHandle = setTimeout(
             () => resolve("timeout"),
-            this.deps.config.initGateTimeoutMs,
+            options.interactiveRecall ? Math.min(15, this.deps.config.initGateTimeoutMs) : this.deps.config.initGateTimeoutMs,
           );
         }),
         abortController.signal.aborted
@@ -152,7 +162,7 @@ export class RecallEntryCoordinator {
       // A fired client deadline is a timeout, not cancellation — the flow
       // below then degrades to the missing-note response instead of "".
       if (gateResult === "aborted" && !clientDeadlineFired) {
-        this.deps.logRecallFailure(abortRecallError("recall aborted before init"));
+        this.deps.logRecallFailure(abortRecallError("recall aborted before init"), options.traceId);
         if (clientDeadlineHandle) clearTimeout(clientDeadlineHandle);
         return "";
       }
@@ -190,14 +200,21 @@ export class RecallEntryCoordinator {
       } catch (err) {
         log.warn(`standing-memory plan callback failed: ${err}`);
       }
-      try {
-        const memories = await this.deps.storage.readAllMemories({ abortSignal: abortController.signal });
-        standingText = renderStandingMemoryBlock(
-          this.deps.config,
-          memoriesToStandingEntries(memories, { requestingConnector: options.sourceConnector }),
-        );
-      } catch (err) {
-        log.warn(`standing memory block skipped: ${err}`);
+      const freezeKey = StandingBlockFreezeCache.keyFor(sessionKey, options.sourceConnector);
+      const frozenStanding = this.standingBlockFreeze.get(freezeKey);
+      if (frozenStanding !== null) {
+        standingText = frozenStanding;
+      } else {
+        try {
+          const memories = await this.deps.storage.readAllMemories({ abortSignal: abortController.signal });
+          standingText = renderStandingMemoryBlock(
+            this.deps.config,
+            memoriesToStandingEntries(memories, { requestingConnector: options.sourceConnector }),
+          );
+          this.standingBlockFreeze.set(freezeKey, standingText);
+        } catch (err) {
+          log.warn(`standing memory block skipped: ${err}`);
+        }
       }
     }
     let innerBudget = options.budgetCharsOverride;
@@ -224,13 +241,13 @@ export class RecallEntryCoordinator {
         : undefined,
       onContextComposition:
         shouldReadStandingBlock
-          ? (composition: RecallContextComposition) =>
+          ? (composition, renderedMemories) =>
               innerObserver?.({
                 ...composition,
                 context: standingText.length > 0
                   ? prefixStandingMemoryBlock(composition.context ?? "", standingText, standingBudget)
                   : composition.context,
-              })
+              }, renderedMemories)
           : innerObserver,
     };
     // Forward the RESOLVED absolute deadline: a relative deadlineMs re-read
@@ -295,7 +312,7 @@ export class RecallEntryCoordinator {
 
       return prefixStandingMemoryBlock(recallResult, standingText, standingBudget);
     } catch (err) {
-      this.deps.logRecallFailure(err);
+      this.deps.logRecallFailure(err, options.traceId);
       this.deps.profiler.endTrace();
       // A fired client deadline is a timeout, not caller cancellation: the
       // caller still expects the degraded response, not "" (issue #3499).
@@ -319,9 +336,9 @@ export class RecallEntryCoordinator {
     }
   }
 
-  logRecallFailure(err: unknown): void {
+  logRecallFailure(cause: unknown, traceId?: string): void {
     const now = Date.now();
-    const errorMsg = err instanceof Error ? err.message : String(err);
+    const errorMsg = cause instanceof Error ? cause.message : String(cause);
     const LOG_WINDOW_MS = 60_000;
     const idleSinceLastFailureMs = now - this.deps.lastRecallFailureAtMs;
     this.deps.lastRecallFailureAtMs = now;
@@ -334,14 +351,14 @@ export class RecallEntryCoordinator {
         this.deps.suppressedRecallFailures > 0
           ? ` (suppressed ${this.deps.suppressedRecallFailures} similar failures in last minute)`
           : "";
-      log.warn(`recall timed out or failed: ${errorMsg}${suffix}`);
+      log.warn(`recall timed out or failed${traceId ? ` [${traceId}]` : ""}: ${errorMsg}${suffix}`);
       this.deps.lastRecallFailureLogAtMs = now;
       this.deps.suppressedRecallFailures = 0;
       return;
     }
 
     this.deps.suppressedRecallFailures += 1;
-    log.debug(`recall timed out or failed (suppressed): ${errorMsg}`);
+    log.debug(`recall timed out or failed (suppressed)${traceId ? ` [${traceId}]` : ""}: ${errorMsg}`);
   }
 
   queueEvalShadowRecall(
@@ -407,10 +424,22 @@ export class RecallEntryCoordinator {
   }): void {
     const sectionId = "memories";
     const trustByPath = options.trustByPath ?? null;
+    const trusted = trustByPath
+      ? options.results.filter((r) => !trustResultFor(trustByPath, r)?.quarantined)
+      : options.results;
+    // shortcut: runs after the top-K cut, so a dropped row leaves its slot empty;
+    // move it before the cut if gated recalls come back too short.
+    const reliable = reliableResults(trusted, resolveCapabilities(this.deps.config).recallConfidenceGate);
+    if (reliable.length === 0 && trusted.length > 0) {
+      this.deps.appendRecallSection(
+        options.sectionBuckets,
+        sectionId,
+        `## ${options.title}\n\nMemories matched, but none is reliable enough to state as fact. ${UNKNOWN_UNLESS_ANSWERED}`,
+      );
+      return;
+    }
     const injectable = applyRecallStateViews(
-      trustByPath
-        ? options.results.filter((r) => !trustResultFor(trustByPath, r)?.quarantined)
-        : options.results,
+      reliable,
       options.retrievalQuery,
       this.deps.config,
       options.stateViewActive === true,

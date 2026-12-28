@@ -33,10 +33,10 @@ test("evaluation harness config defaults off and derives store dir from memoryDi
   assert.equal(cfg.verifiedRecallEnabled, false);
   assert.equal(cfg.semanticRulePromotionEnabled, false);
   assert.equal(cfg.semanticRuleVerificationEnabled, false);
-  assert.equal(cfg.creationMemoryEnabled, false);
+  assert.equal(cfg.creationMemoryEnabled, true);
   assert.equal(cfg.memoryUtilityLearningEnabled, false);
   assert.equal(cfg.promotionByOutcomeEnabled, false);
-  assert.equal(cfg.commitmentLedgerEnabled, false);
+  assert.equal(cfg.commitmentLedgerEnabled, true);
   assert.equal(cfg.commitmentLifecycleEnabled, false);
   assert.equal(cfg.commitmentStaleDays, 14);
   assert.equal(cfg.resumeBundlesEnabled, false);

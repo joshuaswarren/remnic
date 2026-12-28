@@ -152,6 +152,10 @@ import {
   stagedMemorySyntheticV1Definition,
   runStagedMemoryBenchmark,
 } from "./benchmarks/remnic/staged-memory/runner.js";
+import {
+  niahPairedDefinition,
+  runNiahPairedBenchmark,
+} from "./benchmarks/remnic/niah-paired/runner.js";
 
 interface RegisteredBenchmark extends BenchmarkDefinition {
   run?: (options: ResolvedRunBenchmarkOptions) => Promise<BenchmarkResult>;
@@ -309,6 +313,10 @@ const REGISTERED_BENCHMARKS: RegisteredBenchmark[] = [
   {
     ...stagedMemorySyntheticV1Definition,
     run: runStagedMemoryBenchmark,
+  },
+  {
+    ...niahPairedDefinition,
+    run: runNiahPairedBenchmark,
   },
 ];
 

@@ -1,4 +1,5 @@
 import { sharedContextMcpTools } from "./access-mcp-shared-context-tools.js";
+import { allReadableMemorySearchArgs } from "./access-memory-search-fanout.js";
 import { correctionMcpTools } from "./access-mcp-correction-tools.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -7,6 +8,9 @@ import {
   MCP_GIT_CONTEXT_SCHEMA_PROPS_IGNORED,
 } from "./access-mcp-admin-tools.js";
 import { readFile } from "node:fs/promises";
+import { z } from "zod";
+import { writeFileAtomically } from "./maintenance/atomic-file.js";
+import { isNotFoundError } from "./utils/errno.js";
 import type { Readable, Writable } from "node:stream";
 // Importing access-operations registers the pilot boundary operations
 // (memory_get / memory_search / memory_store) as a side effect; callTool
@@ -62,7 +66,16 @@ import {
   toolNameSuffix,
   withToolAliases,
 } from "./access-mcp-tool-names.js";
-import { MCP_READ_ONLY_TOOL_SUFFIXES } from "./mcp-read-only-tools.js";
+import { MCP_READ_ONLY_CORE_TOOL_SUFFIXES, MCP_READ_ONLY_TOOL_SUFFIXES } from "./mcp-read-only-tools.js";
+import {
+  advertisedMcpTools,
+  CORE_SURFACE_MCP_TOOLS,
+  CORE_SURFACE_MIGRATED_OPERATIONS,
+  discoverMcpTools,
+  mcpToolsDiscoverArgsSchema,
+  type McpToolProfile,
+  resolveMcpToolProfile,
+} from "./mcp-tool-profile.js";
 import { MEETINGS_MCP_TOOLS } from "./meetings/mcp-tools.js";
 import { DEEP_RECALL_MCP_TOOLS } from "./deep-recall-mcp-tools.js";
 import { RECALL_NAVIGATION_MCP_TOOLS } from "./recall-navigation-mcp-tools.js";
@@ -74,6 +87,7 @@ import { STANDUP_MCP_TOOLS } from "./standup/mcp-tools.js";
 import { RECALL_WHY_MCP_TOOLS } from "./access-recall-diagnostics.js";
 import { PROMOTION_CANDIDATES_MCP_TOOLS } from "./memory-subject.js";
 import { EXTERNAL_WIKI_MCP_TOOLS } from "./external-wiki-mcp-tools.js";
+import { MEMORY_WRITE_MCP_KEYS, MEMORY_WRITE_MCP_PROPS } from "./memory-write-mcp-props.js";
 import { abortError, isAbortError } from "./abort-error.js";
 import { SUPPORT_PASSPORT_MCP_MIGRATED_OPERATIONS, SUPPORT_PASSPORT_MCP_TOOLS } from "./support-passport/mcp-tools.js";
 type JsonRpcId = string | number | null;
@@ -84,20 +98,17 @@ type JsonRpcRequest = {
   method?: string;
   params?: Record<string, unknown>;
 };
-
 /** tools/call failure envelope; admission backpressure adds a retryable code. */
 type McpToolErrorResult = {
   content: Array<{ type: string; text: string }>;
   isError: boolean;
   structuredContent?: { code: string; retryable: boolean };
 };
-
 function throwMcpAbort(signal: AbortSignal | undefined, message: string): void {
   if (!signal?.aborted) return;
   if (isAbortError(signal.reason)) throw signal.reason;
   throw abortError(message);
 }
-
 /**
  * Map tools/call failures to a client-safe message. Unexpected backend/fs
  * errors become a stable generic string; detail stays in the server log.
@@ -116,7 +127,6 @@ function mcpToolErrorMessage(err: Error): string {
   log.error("engram MCP tools/call internal error", err);
   return "internal error";
 }
-
 type McpRequestOptions = {
   principalOverride?: string;
   namespaceOverride?: string;
@@ -144,7 +154,6 @@ type McpRequestOptions = {
   /** HTTP request lifetime; absent for the standalone stdio transport. */
   abortSignal?: AbortSignal;
 };
-
 export type McpTool = {
   name: string;
   title?: string;
@@ -154,7 +163,6 @@ export type McpTool = {
   annotations?: Record<string, unknown>;
   _meta?: Record<string, unknown>;
 };
-
 type McpResource = {
   uri: string;
   name: string;
@@ -163,7 +171,6 @@ type McpResource = {
   mimeType: string;
   _meta?: Record<string, unknown>;
 };
-
 /**
  * MCP protocol versions this server understands, ordered newest → oldest.
  * Exported so the HTTP transport can validate the `MCP-Protocol-Version`
@@ -179,9 +186,11 @@ const MCP_DEFAULT_PROTOCOL_VERSION: string = MCP_SUPPORTED_PROTOCOL_VERSIONS[0] 
  */
 function isReadOnlyToolName(name: string): boolean {
   const suffix = toolNameSuffix(name);
-  return suffix !== null && MCP_READ_ONLY_TOOL_SUFFIXES[suffix] === true;
+  return (
+    suffix !== null &&
+    (MCP_READ_ONLY_TOOL_SUFFIXES[suffix] === true || MCP_READ_ONLY_CORE_TOOL_SUFFIXES.has(suffix))
+  );
 }
-
 export const MCP_MIGRATED_OPERATIONS: Readonly<Record<string, OperationName>> = {
   "engram.memory_get": "memory_get",
   "engram.memory_search": "memory_search",
@@ -189,6 +198,7 @@ export const MCP_MIGRATED_OPERATIONS: Readonly<Record<string, OperationName>> = 
   "engram.memory_store": "memory_store",
   "engram.coding_decision": "coding_decision",
   "engram.coding_architecture": "coding_architecture",
+  // codegraph parity tools (issue #1554) — each maps to its boundary op.
   "engram.codegraph_index": "codegraph_index",
   "engram.codegraph_list_projects": "codegraph_list_projects",
   "engram.codegraph_delete_project": "codegraph_delete_project",
@@ -204,8 +214,10 @@ export const MCP_MIGRATED_OPERATIONS: Readonly<Record<string, OperationName>> = 
   "engram.codegraph_manage_adr": "codegraph_manage_adr",
   "engram.codegraph_ingest_traces": "codegraph_ingest_traces",
   "engram.coding_delta": "coding_delta",
+  // Correction Contract (issue #1580) — one plan/apply pipeline.
   "engram.memory_correct_plan": "memory_correct_plan",
   "engram.memory_correct_apply": "memory_correct_apply",
+  // Fully migrated through the strict-schema boundary (#1668).
   "engram.recall": "recall",
   "engram.recall_explain": "recall_explain",
   "engram.set_coding_context": "set_coding_context",
@@ -311,7 +323,10 @@ export const MCP_MIGRATED_OPERATIONS: Readonly<Record<string, OperationName>> = 
   "engram.memory_find": "memory_find",
   "engram.memory_chat": "chat_message",
 };
-
+// Core-surface tools (Workbook #204) dispatch through the same boundary ops;
+// the fragment lives in mcp-tool-profile.ts so the literal above stays
+// byte-identical for the surface-catalog test's static extraction.
+const MCP_ALL_MIGRATED_OPERATIONS = Object.assign({}, MCP_MIGRATED_OPERATIONS, CORE_SURFACE_MIGRATED_OPERATIONS);
 function resolveChatGptInspectorRecallSessionKey(
   explicitSessionKey: string | undefined,
   authenticatedPrincipal: string | undefined
@@ -320,56 +335,14 @@ function resolveChatGptInspectorRecallSessionKey(
   if (!authenticatedPrincipal) return undefined;
   return `remnic:chatgpt-memory-inspector:${randomUUID()}`;
 }
-
-const STRICT_MCP_SCHEMA_KEYS: Partial<Record<SchemaName, readonly string[]>> = {
-  daySummary: ["memories", "includeLocation", "sessionKey", "namespace", "timeZone", "cwd", "projectTag"],
-  memoryStore: [
-    "schemaVersion",
-    "idempotencyKey",
-    "dryRun",
-    "sessionKey",
-    "content",
-    "category",
-    "confidence",
-    "namespace",
-    "tags",
-    "entityRef",
-    "ttl",
-    "sourceReason",
-    "cwd",
-    "projectTag",
-  ],
-  suggestionSubmit: [
-    "schemaVersion",
-    "idempotencyKey",
-    "dryRun",
-    "sessionKey",
-    "content",
-    "category",
-    "confidence",
-    "namespace",
-    "tags",
-    "entityRef",
-    "ttl",
-    "sourceReason",
-    "cwd",
-    "projectTag",
-  ],
-  capsuleExport: [
-    "name",
-    "namespace",
-    "since",
-    "includeKinds",
-    "peerIds",
-    "includeTranscripts",
-    "encrypt",
-    "cwd",
-    "projectTag",
-  ],
-  capsuleImport: ["archivePath", "namespace", "mode", "passphrase", "cwd", "projectTag"],
-  capsuleList: ["namespace", "sessionKey", "cwd", "projectTag"],
-};
-
+const STRICT_MCP_SCHEMA_KEYS = new Map<SchemaName, readonly string[]>([
+  ["daySummary", ["memories", "includeLocation", "sessionKey", "namespace", "timeZone", "cwd", "projectTag"]],
+  ["memoryStore", MEMORY_WRITE_MCP_KEYS],
+  ["suggestionSubmit", MEMORY_WRITE_MCP_KEYS],
+  ["capsuleExport", ["name", "namespace", "since", "includeKinds", "peerIds", "includeTranscripts", "encrypt", "sessionKey", "cwd", "projectTag"]],
+  ["capsuleImport", ["archivePath", "namespace", "mode", "passphrase", "sessionKey", "cwd", "projectTag"]],
+  ["capsuleList", ["namespace", "sessionKey", "cwd", "projectTag"]],
+]);
 // Tools whose envelope parses through the canonical zod wire schema (issue
 // #2482) — the SAME validation the HTTP transport runs. Every other migrated
 // tool passes raw args; its boundary op schema validates them.
@@ -387,7 +360,6 @@ const MCP_WIRE_SCHEMAS: Partial<Record<string, SchemaName>> = {
   extraction_force_flush: "extractionForceFlush",
   lcm_compaction_record: "lcmCompactionRecord",
 };
-
 // Shared JSON-schema fragments for the client-injected git/project context
 // fields (#1434). Declared once to avoid drift across tool definitions.
 // `_SCOPED` is for write tools that resolve a project namespace from these
@@ -405,9 +377,8 @@ const MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED: Record<string, unknown> = {
       "Optional project tag for non-git project scoping. When no explicit namespace is given, routes this write to the tagged project namespace.",
   },
 };
-
 function parseMcpRequest<N extends SchemaName>(schemaName: N, args: Record<string, unknown>): SchemaTypeFor<N> {
-  const allowedKeys = STRICT_MCP_SCHEMA_KEYS[schemaName];
+  const allowedKeys = STRICT_MCP_SCHEMA_KEYS.get(schemaName);
   if (allowedKeys) {
     const allowed = new Set(allowedKeys);
     const unexpected = Object.keys(args).filter((key) => !allowed.has(key));
@@ -424,7 +395,6 @@ function parseMcpRequest<N extends SchemaName>(schemaName: N, args: Record<strin
     details.length > 0 ? `${validation.error.error}: ${details}` : validation.error.error
   );
 }
-
 /**
  * Strict optional-string MCP argument: absent/null/"" → undefined,
  * non-string → loud error (CLAUDE.md rule 51 — no silent coercion).
@@ -472,6 +442,10 @@ async function getMcpServerVersion(): Promise<string> {
   }
 }
 
+const sessionClientInfo = z.object({ name: z.string(), version: z.string().optional() });
+type McpSessionClientInfo = z.infer<typeof sessionClientInfo>;
+const sessionStore = z.object({ sessions: z.record(z.string(), sessionClientInfo.optional().catch(undefined)) });
+
 export class EngramMcpServer {
   private readonly frames = new McpFrameReader();
   /** The form of the first frame on this connection. Replies use the same form. */
@@ -488,7 +462,10 @@ export class EngramMcpServer {
    * metadata. Subsequent requests from the same client include this header,
    * allowing per-session clientInfo lookup without cross-session leaks.
    */
-  private clientInfoBySession = new Map<string, { name: string; version?: string }>();
+  private clientInfoBySession = new Map<string, McpSessionClientInfo>();
+  private readonly sessionStorePath?: string;
+  private sessionStoreLoad?: Promise<void>;
+  private sessionStoreWriteQueue: Promise<void> = Promise.resolve();
   /**
    * Session IDs generated during initialize, keyed by caller-supplied correlation
    * ID (unique per HTTP request) to avoid collisions when multiple clients send
@@ -508,6 +485,8 @@ export class EngramMcpServer {
    * set false to halve the advertised `tools/list` surface.
    */
   private readonly emitLegacyTools: boolean;
+  /** MCP tools/list surface profile (Workbook #204). Default "full". */
+  private readonly toolProfile: McpToolProfile;
   /**
    * Whether the `coding_decision` tool should appear in `tools/list`. Gated on
    * `codingKnowledge.enabled && codingKnowledge.decisionRecords` (issue #1548
@@ -542,7 +521,6 @@ export class EngramMcpServer {
    * byte-identical to pre-feature (rule 39).
    */
   private readonly chatVisible: boolean;
-
   constructor(
     private readonly service: EngramAccessService,
     options: {
@@ -550,17 +528,21 @@ export class EngramMcpServer {
       citationsEnabled?: boolean;
       citationsAutoDetect?: boolean;
       emitLegacyTools?: boolean;
+      toolProfile?: McpToolProfile;
       codingDecisionVisible?: boolean;
       architectureCardVisible?: boolean;
       codegraphVisible?: boolean;
       sessionDeltaVisible?: boolean;
       correctionVisible?: boolean;
       chatVisible?: boolean;
+      sessionStorePath?: string;
     } = {}
   ) {
+    this.sessionStorePath = options.sessionStorePath;
     this.citationsEnabled = options.citationsEnabled === true;
     this.citationsAutoDetect = options.citationsAutoDetect !== false;
     this.emitLegacyTools = options.emitLegacyTools !== false;
+    this.toolProfile = resolveMcpToolProfile(options.toolProfile);
     this.codingDecisionVisible = options.codingDecisionVisible === true;
     this.architectureCardVisible = options.architectureCardVisible === true;
     this.codegraphVisible = options.codegraphVisible === true;
@@ -616,9 +598,9 @@ export class EngramMcpServer {
             },
             asOf: {
               type: "string",
-              description:
-                "Historical recall pin (issue #680). ISO 8601 timestamp; when set, the recall returns the corpus as it existed at this instant.",
+              description: "Historical recall pin (issue #680). ISO 8601 timestamp; when set, the recall returns the corpus as it existed at this instant.",
             },
+            asOfTs: { type: "string", description: "Ingestion rewind anchor (issue #3878). ISO 8601 timestamp; drops hits created after it." },
             tags: {
               type: "array",
               items: { type: "string" },
@@ -631,10 +613,20 @@ export class EngramMcpServer {
             },
             stateView: {
               type: "boolean",
-              description:
-                "Opt in to state-aware recall views (issue #1952); ORs with the recallStateViews config flag.",
+              description: "Opt in to state-aware recall views (issue #1952); ORs with the recallStateViews config flag.",
             },
+            qcq: { type: "boolean", description: "Opt in to QCQ framing: the query is stated before and after the recalled context (Workbooks #273)." },
+            holdoutRate: { type: "number", minimum: 0.1, maximum: 0.15, description: "Opt in to the PAWL holdout (Workbook #363): withhold this share of the session's injectable facts and record both arms; needs sessionKey." },
+            watercooler: { type: "boolean", description: "Opt in to the watercooler (G27): also report patterns that recur in other projects you may already search; context and results are unchanged." },
             searchOptions: engramRecallSearchOptionsMcpProperty,
+            deadlineMs: {
+              type: "number", minimum: 0,
+              description: "Client deadline (issue #3499): epoch-absolute or ms budget from now; clamps the recall outer deadline.",
+            },
+            traceId: {
+              type: "string", maxLength: 128, pattern: "^[\\w:.-]+$",
+              description: "Caller-known trace ID (issue #3499); echoed on response + daemon timing lines for timeout correlation.",
+            },
           },
           required: ["query"],
           additionalProperties: false,
@@ -715,9 +707,9 @@ export class EngramMcpServer {
         },
       },
       {
+        // `withToolAliases` emits the canonical `remnic.recall_xray` alias (dual-naming invariant for every new MCP tool).
         name: "engram.recall_xray",
-        description:
-          "Run a recall with X-ray capture enabled and return the unified per-result attribution snapshot (tier + audit + MMR + filters in one view). Issue #570.",
+        description: "Run a recall with X-ray capture enabled and return the unified per-result attribution snapshot (tier + audit + MMR + filters in one view). Issue #570.",
         inputSchema: {
           type: "object",
           properties: {
@@ -731,19 +723,22 @@ export class EngramMcpServer {
             },
             namespace: {
               type: "string",
-              description:
-                "Optional namespace. Enforced against the caller's principal; a mismatch yields snapshotFound:false.",
+              description: "Optional namespace enforced against the caller's principal; a mismatch yields snapshotFound:false.",
             },
             budget: {
-              type: "integer",
-              minimum: 1,
+              type: "integer", minimum: 1,
               description: "Optional positive-integer override for the recall character budget.",
             },
             disclosure: {
-              type: "string",
-              enum: ["chunk", "section", "raw"],
-              description:
-                "Optional disclosure depth for X-ray telemetry (issue #677). When set, populates the per-disclosure token-spend summary on each result.",
+              type: "string", enum: ["chunk", "section", "raw"],
+              description: "Optional disclosure depth for X-ray telemetry (issue #677); populates the per-disclosure token-spend summary on each result.",
+            },
+            attribution: {
+              type: "string", enum: ["counterfactual-logprob", "counterfactual-answer"],
+              description: "Opt-in diagnostic, never on the hot path. counterfactual-logprob: leave-one-out score drop + share per result, no model. counterfactual-answer: also asks the fast model again without each suspect memory, reports which memory the answer hangs on, and flags one that a newer recalled memory contradicts.",
+            },
+            attributionAnswer: {
+              type: "string", description: "Optional answer to explain. Absent: counterfactual-logprob measures against the query, counterfactual-answer explains the model's own answer. Requires attribution.",
             },
           },
           required: ["query"],
@@ -971,18 +966,7 @@ export class EngramMcpServer {
         inputSchema: {
           type: "object",
           properties: {
-            schemaVersion: { type: "number" },
-            idempotencyKey: { type: "string" },
-            dryRun: { type: "boolean" },
-            sessionKey: { type: "string" },
-            content: { type: "string" },
-            category: { type: "string" },
-            confidence: { type: "number" },
-            namespace: { type: "string" },
-            tags: { type: "array", items: { type: "string" } },
-            entityRef: { type: "string" },
-            ttl: { type: "string" },
-            sourceReason: { type: "string" },
+            ...MEMORY_WRITE_MCP_PROPS,
             ...MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED,
           },
           required: ["content"],
@@ -995,18 +979,7 @@ export class EngramMcpServer {
         inputSchema: {
           type: "object",
           properties: {
-            schemaVersion: { type: "number" },
-            idempotencyKey: { type: "string" },
-            dryRun: { type: "boolean" },
-            sessionKey: { type: "string" },
-            content: { type: "string" },
-            category: { type: "string" },
-            confidence: { type: "number" },
-            namespace: { type: "string" },
-            tags: { type: "array", items: { type: "string" } },
-            entityRef: { type: "string" },
-            ttl: { type: "string" },
-            sourceReason: { type: "string" },
+            ...MEMORY_WRITE_MCP_PROPS,
             ...MCP_GIT_CONTEXT_SCHEMA_PROPS_SCOPED,
           },
           required: ["content"],
@@ -1182,6 +1155,7 @@ export class EngramMcpServer {
           additionalProperties: false,
         },
       },
+      // ── Continuity / Identity tools ─────────────────────────────────────
       {
         name: "engram.continuity_audit_generate",
         description: "Generate a deterministic identity continuity audit report (weekly/monthly).",
@@ -1316,6 +1290,7 @@ export class EngramMcpServer {
           additionalProperties: false,
         },
       },
+      // ── Work Layer tools ─────────────────────────────────────────────────
       {
         name: "engram.work_task",
         description:
@@ -1375,6 +1350,8 @@ export class EngramMcpServer {
           additionalProperties: false,
         },
       },
+      // ── Shared Context tools (extracted; access-mcp.ts is at its ratchet
+      // ceiling — issue #2920) ─────────────────────────────────────────
       ...sharedContextMcpTools,
       {
         name: "engram.compounding_weekly_synthesize",
@@ -1402,6 +1379,7 @@ export class EngramMcpServer {
           additionalProperties: false,
         },
       },
+      // ── Compression Guidelines tools ────────────────────────────────────
       {
         name: "engram.compression_guidelines_optimize",
         description: "Run compression guideline optimizer, optionally persisting new guidelines.",
@@ -1429,25 +1407,24 @@ export class EngramMcpServer {
       ...EXTERNAL_WIKI_MCP_TOOLS,
       {
         name: "engram.memory_search",
-        description:
-          "Direct semantic search over memory files using the QMD index. Returns matching memories with relevance scores.",
+        description: "Search memory files using the QMD index.",
         inputSchema: {
           type: "object",
           properties: {
             query: { type: "string" },
             namespace: { type: "string" },
             maxResults: { type: "number" },
+            scope: { type: "string", enum: ["all"], description: "Search the readable namespace inventory." },
             collection: {
               type: "string",
-              description:
-                "QMD collection. With namespaces enabled, omitted, base, and 'global' searches stay scoped to readable namespaces; namespace-derived collections require matching namespace access.",
+              description: "QMD collection. Namespace-derived collections require namespace access.",
             },
             mode: {
               type: "string",
               enum: ["search", "hybrid", "bm25", "vector"],
-              description:
-                "Ranking mode; omitted uses the backend default. Not supported with 'collection' on a flat corpus.",
+              description: "Omitted uses the backend default. Incompatible with collection on a flat corpus.",
             },
+            asOfTs: { type: "string", description: "Ingestion rewind anchor (issue #3878). ISO 8601 timestamp; drops hits created after it." },
           },
           required: ["query"],
           additionalProperties: false,
@@ -1553,7 +1530,7 @@ export class EngramMcpServer {
           properties: {
             memoryId: { type: "string" },
             vote: { type: "string", enum: ["up", "down"] },
-            note: { type: "string" },
+            note: { type: "string" }, namespace: { type: "string" }, sessionKey: { type: "string" },
           },
           required: ["memoryId", "vote"],
           additionalProperties: false,
@@ -1586,6 +1563,8 @@ export class EngramMcpServer {
           properties: {
             memoryId: { type: "string" },
             outcome: { type: "string", enum: ["success", "failure"] },
+            reason: { type: "string", description: "Optional failure reason or lesson to promote into an active behavioral rule." },
+            lesson: { type: "string", description: "Optional explicit behavioral lesson from a task failure." },
             namespace: { type: "string" },
             sessionKey: { type: "string" },
             timestamp: { type: "string", description: "Optional ISO-8601 timestamp of the observation." },
@@ -1645,6 +1624,10 @@ export class EngramMcpServer {
           additionalProperties: false,
         },
       },
+      // ── Daily Context Briefing (#370) ───────────────────────────────────
+      // Uses the legacy "engram.*" prefix like every other tool in this array;
+      // withToolAliases (applied via .flatMap below) generates the canonical
+      // "remnic.briefing" alias automatically.
       ...(service.briefingEnabled
         ? [
             {
@@ -1676,6 +1659,7 @@ export class EngramMcpServer {
             },
           ]
         : []),
+      // ── Contradiction Review (issue #520) ────────────────────────────────
       {
         name: "engram.review_list",
         description: "List contradiction review items pending user resolution.",
@@ -1794,6 +1778,7 @@ export class EngramMcpServer {
           additionalProperties: false,
         },
       },
+      // ── Peer Registry tools (issue #679 PR 4/5) ─────────────────────────
       {
         name: "engram.peer_list",
         description:
@@ -1883,6 +1868,7 @@ export class EngramMcpServer {
           additionalProperties: false,
         },
       },
+      // ── Operator Console state (issue #688 PR 2/3) ─────────────────────────
       {
         name: "engram.console_state",
         description:
@@ -1898,6 +1884,7 @@ export class EngramMcpServer {
           additionalProperties: false,
         },
       },
+      // ── Dreams telemetry (issue #678 PR 3+4) ─────────────────────────────
       {
         name: "engram.dreams_status",
         description:
@@ -1943,6 +1930,7 @@ export class EngramMcpServer {
         },
       },
     ].flatMap((tool) => withToolAliases(tool, this.emitLegacyTools));
+    this.tools.push(...CORE_SURFACE_MCP_TOOLS.flatMap((tool) => withToolAliases(tool, this.emitLegacyTools)));
     if (this.codingDecisionVisible) {
       const codingDecisionTools = withToolAliases(
         {
@@ -2025,6 +2013,10 @@ export class EngramMcpServer {
       this.tools = [...this.tools, ...architectureTools];
     }
     if (this.codegraphVisible) {
+      // The 14 codegraph parity tools (issue #1554). Each delegates to its
+      // boundary operation; the MCP dispatch injects the `tool` field from
+      // the operation name. The inputSchema is intentionally permissive —
+      // the boundary's zod schema owns validation (rule 51).
       const codegraphToolDefs: Array<{ suffix: string; description: string; required?: string[] }> = [
         { suffix: "index", description: "Index a repository into the code graph.", required: ["repoRoot"] },
         { suffix: "list_projects", description: "List code graph projects for the principal." },
@@ -2175,12 +2167,62 @@ export class EngramMcpServer {
       );
       this.tools = [...this.tools, ...chatTools];
     }
+    // Apply `readOnlyHint` annotations to the conservative read-only
+    // allowlist. Done as a final pass so every spread (chat, codegraph,
+    // coding_*, correction, etc.) inherits the annotation without
+    // scattering the same logic across every `withToolAliases` call site.
+    // Suffix-based matching covers both the `remnic_*` and `engram.*`
+    // naming forms emitted by `withToolAliases`.
     this.tools = this.tools.map((tool) =>
       isReadOnlyToolName(tool.name) && tool.annotations?.readOnlyHint !== true
         ? { ...tool, annotations: { ...(tool.annotations ?? {}), readOnlyHint: true } }
         : tool
     );
+    // Apply `outputSchema` declarations from the registry. Like the
+    // readOnlyHint pass above, this is a final suffix-based pass so every
+    // tool (including both `remnic_*` and `engram.*` aliases) gets a
+    // schema. Tools that already declare an outputSchema (e.g.
+    // chatgpt_memory_inspector) are left untouched.
     this.tools = applyToolOutputSchemas(this.tools, CANONICAL_MCP_PREFIX, LEGACY_MCP_PREFIX);
+  }
+
+  async ensureSessionStoreLoaded(): Promise<void> {
+    const storePath = this.sessionStorePath;
+    if (!storePath) return;
+    this.sessionStoreLoad ??= (async () => {
+      let raw: string;
+      try {
+        raw = await readFile(storePath, "utf8");
+      } catch (err) {
+        if (!isNotFoundError(err)) {
+          log.warn(`MCP session store unreadable; starting with in-memory sessions only: ${err}`);
+        }
+        return;
+      }
+      try {
+        const { sessions } = sessionStore.parse(JSON.parse(raw));
+        for (const [sessionId, info] of Object.entries(sessions)) {
+          if (this.clientInfoBySession.size >= 1000) break;
+          if (info) this.clientInfoBySession.set(sessionId, info);
+        }
+      } catch (err) {
+        log.warn(`MCP session store invalid; starting with in-memory sessions only: ${err}`);
+      }
+    })();
+    await this.sessionStoreLoad;
+  }
+
+  private async persistSessionStore(): Promise<void> {
+    if (!this.sessionStorePath) return;
+    const storePath = this.sessionStorePath;
+    this.sessionStoreWriteQueue = this.sessionStoreWriteQueue.then(async () => {
+      const sessions = Object.fromEntries(this.clientInfoBySession);
+      await writeFileAtomically(storePath, JSON.stringify({ version: 1, sessions }), undefined, 0o600);
+    }).catch((err) => {
+      // Session metadata is reconstructible; a failed write must not fail initialize.
+      log.warn(`MCP session store persist failed; continuing with in-memory sessions: ${err}`);
+    });
+    await this.sessionStoreWriteQueue;
   }
 
   /** Get clientInfo for a specific MCP session. Returns undefined for non-MCP requests. */
@@ -2190,15 +2232,14 @@ export class EngramMcpServer {
     }
     return undefined;
   }
-
   /** Pop the session ID generated during an initialize handshake, keyed by correlation ID. */
   popInitSessionId(correlationId: string): string | undefined {
     const sid = this.initSessionIds.get(correlationId);
     if (sid !== undefined) this.initSessionIds.delete(correlationId);
     return sid;
   }
-
   async handleRequest(request: JsonRpcRequest, options?: McpRequestOptions): Promise<Record<string, unknown> | null> {
+    await this.ensureSessionStoreLoaded();
     const id = request.id ?? null;
     const method = request.method ?? "";
 
@@ -2208,6 +2249,12 @@ export class EngramMcpServer {
     }
     if (method === "initialize") {
       const params = request.params ?? {};
+      // MCP initialize REQUIRES params.protocolVersion (string). Reject a
+      // missing/mistyped field with JSON-RPC invalid params instead of
+      // silently negotiating (repo rule: never reinterpret invalid input).
+      // An unsupported-but-well-formed version gets the spec-mandated
+      // counter-offer below instead: the server answers with the newest
+      // version it supports and the client decides whether to proceed.
       if (typeof params.protocolVersion !== "string" || params.protocolVersion.length === 0) {
         return {
           jsonrpc: "2.0",
@@ -2219,17 +2266,22 @@ export class EngramMcpServer {
         };
       }
       const rawClientInfo = params.clientInfo as { name?: string; version?: string } | undefined;
+      // Generate a server-side session ID for this MCP session.
       // The caller should send this back as Mcp-Session-Id on subsequent requests.
       const newSessionId = randomUUID();
       if (rawClientInfo && typeof rawClientInfo.name === "string") {
         const info = { name: rawClientInfo.name, version: rawClientInfo.version as string | undefined };
         this.clientInfoBySession.set(newSessionId, info);
+        // Evict oldest sessions if map exceeds limit
         if (this.clientInfoBySession.size > 1000) {
           const firstKey = this.clientInfoBySession.keys().next().value;
           if (firstKey) this.clientInfoBySession.delete(firstKey);
         }
+        await this.persistSessionStore();
       }
       const version = await getMcpServerVersion();
+      // Store session ID keyed by correlation ID (unique per HTTP request) so
+      // concurrent initializes with the same JSON-RPC id don't collide.
       const corrId = options?.correlationId;
       if (corrId) this.initSessionIds.set(corrId, newSessionId);
       return {
@@ -2251,11 +2303,12 @@ export class EngramMcpServer {
       };
     }
     if (method === "tools/list") {
+      // Issue #1850 round 5 (finding 3): a scoped/deny-all token must not
+      // enumerate the full tool surface — filter advertised tools by the
+      // token's ops allow-list via the same map callTool uses. Unrestricted
+      // tokens (ops axis absent) see everything; unmapped tool ⇒ "" ⇒ hidden.
       const caps = tokenCapabilityStore.getStore();
-      const tools =
-        caps?.ops === undefined
-          ? this.tools
-          : this.tools.filter((t) => capabilityAllowsOp(caps, MCP_MIGRATED_OPERATIONS[toLegacyToolName(t.name)] ?? ""));
+      const tools = advertisedMcpTools(this.tools, caps, MCP_ALL_MIGRATED_OPERATIONS, this.toolProfile);
       return { jsonrpc: "2.0", id, result: { tools } };
     }
     if (method === "resources/list") {
@@ -2330,6 +2383,7 @@ export class EngramMcpServer {
         }
         if (
           !("namespace" in argumentsObject) &&
+          !(toLegacyToolName(name) === "engram.memory_search" && allReadableMemorySearchArgs.safeParse(argumentsObject).success) &&
           options?.namespaceOverride &&
           this.toolAcceptsArgument(name, "namespace")
         ) {
@@ -2413,7 +2467,6 @@ export class EngramMcpServer {
       },
     };
   }
-
   async runStdio(input: Readable, output: Writable): Promise<void> {
     input.on("data", (chunk) => {
       this.frames.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -2427,7 +2480,6 @@ export class EngramMcpServer {
       await this.flushTask;
     }
   }
-
   private scheduleFlush(output: Writable): void {
     if (this.flushTask) return;
     const task = this.flushBuffer(output)
@@ -2451,7 +2503,6 @@ export class EngramMcpServer {
       });
     this.flushTask = task;
   }
-
   private async flushBuffer(output: Writable): Promise<void> {
     for (let frame = this.frames.next(); frame; frame = this.frames.next()) {
       if (frame.kind === "too-large") {
@@ -2473,7 +2524,6 @@ export class EngramMcpServer {
       }
     }
   }
-
   private writeMessage(output: Writable, payload: Record<string, unknown>): void {
     output.write(this.frameBody(JSON.stringify(payload), this.replyForm));
   }
@@ -2489,8 +2539,11 @@ export class EngramMcpServer {
       ? `${body}\n`
       : `Content-Length: ${Buffer.byteLength(body, "utf-8")}\r\n\r\n${body}`;
   }
-
   private toolAcceptsArgument(name: string, key: string): boolean {
+    // Match by canonical name so argument validation resolves whether the
+    // caller used `engram.*`, `remnic.*`, or `remnic_*` and regardless of
+    // whether legacy aliases are advertised (issue #1427) — a tool stays
+    // callable under those names even when only remnic_* appears in tools/list.
     const target = toCanonicalToolName(name);
     const tool = this.tools.find((entry) => toCanonicalToolName(entry.name) === target);
     const inputSchema = getObjectProperties(tool?.inputSchema);
@@ -2500,7 +2553,6 @@ export class EngramMcpServer {
     }
     return inputSchema?.additionalProperties === true;
   }
-
   /**
    * Whether a tool accepts a `namespace` argument — i.e. it is a
    * namespace-scoped operation whose effective namespace MUST be gated by the
@@ -2528,6 +2580,7 @@ export class EngramMcpServer {
     if (this.citationsEnabled) return true;
     if (!this.citationsAutoDetect) return false;
 
+    // Direct session lookup (HTTP transport with mcp-session-id header).
     if (mcpSessionId) {
       const info = this.clientInfoBySession.get(mcpSessionId);
       if (!info) return false;
@@ -2543,13 +2596,11 @@ export class EngramMcpServer {
 
     return false;
   }
-
   /** Check whether a clientInfo record identifies a Codex adapter client. */
   private isCodexClient(info: { name: string; version?: string }): boolean {
     const lowerName = info.name.toLowerCase();
     return lowerName === "codex-mcp-client" || lowerName.includes("codex");
   }
-
   /**
    * Build citation metadata for each recall result that has a path.
    * Line range defaults to 1-1 when not determinable from the summary.
@@ -2577,13 +2628,21 @@ export class EngramMcpServer {
     sourceConnector?: string,
     abortSignal?: AbortSignal
   ): Promise<unknown> {
-    const migrated = MCP_MIGRATED_OPERATIONS[toLegacyToolName(name)];
+    const migrated = MCP_ALL_MIGRATED_OPERATIONS[toLegacyToolName(name)];
     if (!migrated) {
+      // Teaching rejection (#3035): name the nearest registered tool instead
+      // of a bare "unknown tool". Semantics are unchanged — this still throws
+      // and never executes a guessed correction.
+      //
+      // Candidates are the SAME capability-filtered set `tools/list` shows
+      // (issue #1850 finding 3). Enumerating the global map here would let a
+      // scoped or deny-all token recover the full tool surface through the
+      // error path, re-opening the leak that fix closed.
       const caps = tokenCapabilityStore.getStore();
       const visible = this.tools
         .filter(
           (t) =>
-            caps?.ops === undefined || capabilityAllowsOp(caps, MCP_MIGRATED_OPERATIONS[toLegacyToolName(t.name)] ?? "")
+            caps?.ops === undefined || capabilityAllowsOp(caps, MCP_ALL_MIGRATED_OPERATIONS[toLegacyToolName(t.name)] ?? "")
         )
         .map((t) => t.name);
       throw new EngramAccessInputError(unknownToolError(name, visible));
@@ -2599,6 +2658,7 @@ export class EngramMcpServer {
     } else if (migrated.startsWith("codegraph_")) {
       envelope = { ...args, tool: migrated.slice("codegraph_".length) };
     } else if (migrated === "chat_message") {
+      // memory_chat bypasses op.run(); gate op + resumed-session namespace like the HTTP route (#1850 r6).
       assertOperationAllowed(tokenCapabilityStore.getStore(), migrated);
       const message = typeof args.message === "string" ? args.message : "";
       if (!message) throw new EngramAccessInputError("message is required");
@@ -2606,6 +2666,15 @@ export class EngramMcpServer {
       if (chatSessionId) {
         await enforceChatSessionNamespace(this.service, chatSessionId);
       } else {
+        // NEW chat session (no chatSessionId): processChatMessage mints a fresh
+        // session under the EFFECTIVE namespace (scope.namespace OR server
+        // default). Unlike the HTTP chat handler (which forwards no namespace),
+        // the MCP scope CAN carry one (Thread 17), so route it through the SAME
+        // effective-namespace chokepoint as the HTTP new-chat path
+        // (enforceNamespaceAllowList maps undefined → default) — a namespace-
+        // scoped token CANNOT start a chat in a namespace outside its allow-
+        // list, including an unconfigured/forbidden server default. Fail closed;
+        // no-op for unrestricted/legacy tokens (issue #1850 round 8).
         enforceNamespaceAllowList(
           tokenCapabilityStore.getStore(),
           scope?.namespace,
@@ -2627,9 +2696,17 @@ export class EngramMcpServer {
         return wireResult;
       }
       return chatResult;
+    } else if (migrated === "tools_discover") {
+      // Marker op (Workbook #204): the transport computes the hidden-tool list
+      // so it sees exactly the capability-filtered set tools/list advertises.
+      assertOperationAllowed(tokenCapabilityStore.getStore(), migrated);
+      const parsedArgs = mcpToolsDiscoverArgsSchema.safeParse(args);
+      if (!parsedArgs.success) throw new EngramAccessInputError("tools_discover: query must be a string when provided");
+      return discoverMcpTools(this.tools, tokenCapabilityStore.getStore(), MCP_ALL_MIGRATED_OPERATIONS, this.toolProfile, parsedArgs.data.query ?? undefined);
     } else {
       envelope = args;
     }
+    // recall citation guidance (MCP-specific post-processing).
     if (migrated === "recall") {
       const result = (await op.run(envelope, {
         service: this.service,
@@ -2645,7 +2722,7 @@ export class EngramMcpServer {
         if (guidance.length > 0) {
           return {
             ...response,
-            context: (((response as Record<string, unknown>).context as string) ?? "") + guidance,
+            context: (response.context ?? "") + guidance,
             citations,
           };
         }

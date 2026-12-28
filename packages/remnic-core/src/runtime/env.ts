@@ -38,7 +38,10 @@ export function readCompatEnv(primary: string, legacy: string): string | undefin
 }
 
 export function resolveHomeDir(): string {
-  return readEnvVar("HOME") || os.homedir();
+  // USERPROFILE covers Windows-style environments with no HOME (issue #3802:
+  // without it, tests that delete HOME and set USERPROFILE resolved through
+  // os.homedir() to the real user home and clobbered ~/.remnic/tokens.json).
+  return readEnvVar("HOME") || readEnvVar("USERPROFILE") || os.homedir();
 }
 
 function cloneEnv(): NodeJS.ProcessEnv {

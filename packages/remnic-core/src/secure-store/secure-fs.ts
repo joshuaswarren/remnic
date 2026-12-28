@@ -44,8 +44,12 @@
  */
 
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { lstat, mkdir, open as openFile, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+
+/** Decoded-chunk size for {@link readMaybeEncryptedFileChunks} (1 MiB). */
+const CHUNK_DECODE_BYTES = 1 << 20;
 
 import {
   AUTH_TAG_LENGTH,
@@ -289,6 +293,101 @@ export async function readMaybeEncryptedFile(
   memoryDir?: string
 ): Promise<string> {
   return (await readMaybeEncryptedFileBuffer(filePath, key, memoryDir)).toString("utf8");
+}
+
+/**
+ * Read `filePath` as decoded UTF-8 TEXT CHUNKS (plain: streamed straight off
+ * disk; encrypted: decrypted to a Buffer, then decoded slice by slice), so a
+ * consumer never materializes the whole content as one string. V8 caps string
+ * length at ~536 MB, so any file that big (e.g. a runaway drain-claim inbox)
+ * is unreadable through {@link readMaybeEncryptedFile} forever, even though
+ * its bytes are perfectly addressable. Chunk order preserves file order; the
+ * final chunk flushes any pending multi-byte sequence. Throws the same errors
+ * as {@link readMaybeEncryptedFileBuffer} (ENOENT, locked store, unsafe path).
+ */
+export async function readMaybeEncryptedFileChunks(
+  filePath: string,
+  key: Buffer | null,
+  memoryDir: string | undefined,
+  onChunk: (chunk: string) => void | Promise<void>
+): Promise<void> {
+  if (await probeEncryptedRegularFileHeader(filePath)) {
+    if (key === null) {
+      throw new SecureStoreLockedError(
+        `secure-store is locked — cannot read encrypted file at ${filePath}. Run \`remnic secure-store unlock\` to decrypt.`
+      );
+    }
+    const buf = memoryDir
+      ? await readStoreFileBuffer(filePath, memoryDir)
+      : await readFile(filePath);
+    const plain = decryptFileBodyForPath(buf, key, filePath, memoryDir);
+    const decoder = new TextDecoder("utf-8");
+    for (let offset = 0; offset < plain.length; offset += CHUNK_DECODE_BYTES) {
+      await onChunk(decoder.decode(plain.subarray(offset, offset + CHUNK_DECODE_BYTES), { stream: true }));
+    }
+    await onChunk(decoder.decode());
+    return;
+  }
+  const stream = createReadStream(filePath, { encoding: "utf8", highWaterMark: CHUNK_DECODE_BYTES });
+  for await (const chunk of stream) await onChunk(chunk);
+}
+
+/**
+ * Write text CHUNKS in order to `filePath` without ever building one string:
+ * the whole point is content that must not exist as a single string (V8 caps
+ * strings at ~536.87 MB; a bigger claim body was unwritable and unreadable —
+ * 2026-12-08 P0). Encrypted stores have no streaming cipher, so the chunks
+ * are accumulated as BYTES and sealed by the whole-buffer writer; plain
+ * stores are written chunk by chunk to a temp file, fsynced, renamed —
+ * the same atomic temp+rename contract as {@link writeMaybeEncryptedFile}.
+ */
+export async function writeMaybeEncryptedFileChunks(
+  filePath: string,
+  chunks: Iterable<string>,
+  key: Buffer | null,
+  memoryDir?: string
+): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  if (key !== null) {
+    const parts: Buffer[] = [];
+    for (const chunk of chunks) parts.push(Buffer.from(chunk, "utf8"));
+    await writeMaybeEncryptedFile(filePath, Buffer.concat(parts), key, {}, memoryDir);
+    return;
+  }
+  const temp = uniqueAtomicTempPath(filePath, "chunks");
+  // 0o600 like every other store write (writeMaybeEncryptedFile's default): the
+  // content is buffered conversation text and must not fall back to a umask-widened mode.
+  const handle = await openFile(temp, "w", 0o600);
+  try {
+    for (const chunk of chunks) {
+      // A single write() may write fewer bytes than the chunk: always finish
+      // the chunk before advancing (a short write followed by sync+rename
+      // would land truncated JSON and writeClaimBody would then delete the inbox).
+      const data = Buffer.from(chunk, "utf8");
+      let offset = 0;
+      while (offset < data.length) {
+        const { bytesWritten } = await handle.write(data, offset);
+        if (bytesWritten <= 0) throw new Error(`short write to ${temp}`);
+        offset += bytesWritten;
+      }
+    }
+    await handle.sync();
+    await handle.close();
+  } catch (err) {
+    // An aborted chunk stream (e.g. the body-bound refusal) leaks no fd and
+    // leaves no temp behind: close FIRST, then remove.
+    await handle.close().catch(() => {});
+    await unlink(temp).catch(() => {});
+    throw err;
+  }
+  try {
+    // Rename only after the handle is closed and the data is synced; a failed
+    // rename removes the temp like every other atomic writer here.
+    await rename(temp, filePath);
+  } catch (err) {
+    await unlink(temp).catch(() => {});
+    throw err;
+  }
 }
 
 export interface WriteMaybeEncryptedFileOptions {

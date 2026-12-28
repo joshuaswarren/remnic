@@ -1,5 +1,9 @@
+// Request/response schema validation for the Remnic HTTP API.
+// Uses zod for runtime validation — returns structured 400 errors with
+// field-level detail so consumers get clear feedback on malformed requests.
 
 import { z } from "zod";
+import { composeKnowledgeRecord, KnowledgeKindSchema } from "./knowledge-record.js";
 
 import { EngramAccessInputError, rejectReservedArgumentKey } from "./access-errors.js";
 import type { MemoryCategory } from "./types.js";
@@ -16,6 +20,9 @@ import {
   OFFLINE_SYNC_MAX_MTIME_MS,
 } from "./offline-sync.js";
 
+// ---------------------------------------------------------------------------
+// Error formatting
+// ---------------------------------------------------------------------------
 
 export interface SchemaValidationError {
   error: string;
@@ -35,6 +42,7 @@ export function formatZodError(error: z.ZodError): SchemaValidationError {
 }
 
 // ---------------------------------------------------------------------------
+// Shared fields
 // ---------------------------------------------------------------------------
 
 const namespaceSchema = z.string().trim().max(256).optional();
@@ -65,6 +73,7 @@ const timeZoneSchema = z
   }, "must be a valid IANA timezone");
 
 // ---------------------------------------------------------------------------
+// Recall
 // ---------------------------------------------------------------------------
 
 /**
@@ -147,6 +156,12 @@ export const recallRequestSchema = z.object({
    */
   asOf: z.string().trim().min(1, "asOf must be a non-empty ISO 8601 timestamp").max(64).optional(),
   /**
+   * Ingestion-rewind anchor.  ISO 8601 timestamp; drops every memory
+   * whose `created` is after it — the checkpoint-replay corpus view.
+   * Same boundary-validation contract as `asOf`.
+   */
+  asOfTs: z.string().trim().min(1, "asOfTs must be a non-empty ISO 8601 timestamp").max(64).optional(),
+  /**
    * Free-form recall tag filter (issue #689). When provided, recall results
    * whose frontmatter `tags` do not match the filter are removed before the
    * response is returned. Comparison is case-sensitive exact match.
@@ -169,6 +184,20 @@ export const recallRequestSchema = z.object({
    * effect, so this can never perturb ordinary recalls.
    */
   stateView: z.boolean().optional(),
+  /** Per-call QCQ framing opt-in (Workbooks #273): query before and after the recalled context. */
+  qcq: z.boolean().optional(),
+  /**
+   * Per-call PAWL holdout opt-in (Workbook #363): the share of injectable
+   * `fact` memories withheld from this session, 0.10 to 0.15. Needs a
+   * `sessionKey`; see `recall-holdout.ts`.
+   */
+  holdoutRate: z.number().min(0.1).max(0.15).optional(),
+  /**
+   * Per-call watercooler opt-in (G27): also report patterns that recur in
+   * other projects the caller may already search. The recalled context and
+   * results are unchanged; see `watercooler-recall.ts`.
+   */
+  watercooler: z.boolean().optional(),
   /** QMD search options for this recall only (`query` tool path). */
   searchOptions: recallQmdSearchOptionsSchema.optional(),
   /**
@@ -180,6 +209,14 @@ export const recallRequestSchema = z.object({
    * instead of an answer it can no longer use.
    */
   deadlineMs: deadlineMsSchema,
+  /**
+   * Caller-known recall trace ID (issue #3499).  When present it becomes
+   * the recall's `traceId`, echoed on the response and the daemon's
+   * request/timing lines, so a call that times out client-side can still
+   * be matched to daemon logs without timestamp correlation.  Restricted
+   * to word/colon/dot/hyphen characters because it lands in log lines.
+   */
+  traceId: z.string().min(1, "traceId is required").max(128).regex(/^[\w:.-]+$/, "traceId may only contain word characters, colon, dot and hyphen").optional(),
 });
 
 export const recallExplainRequestSchema = z.object({
@@ -214,6 +251,7 @@ export const setCodingContextRequestSchema = z
   });
 
 // ---------------------------------------------------------------------------
+// Observe
 // ---------------------------------------------------------------------------
 
 const messageSchema = z.object({
@@ -276,6 +314,7 @@ export const observeRequestSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// Deep recall (issue #2332)
 // ---------------------------------------------------------------------------
 
 export const deepRecallRequestSchema = z.object({
@@ -287,10 +326,12 @@ export const deepRecallRequestSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// Memory store / suggestion submit
 // ---------------------------------------------------------------------------
 
 const writeContentSchema = z.string().min(1, "content is required").max(50000);
 // ---------------------------------------------------------------------------
+// Category wire contract (issue #2829): truthful input/output modeling.
 // ---------------------------------------------------------------------------
 
 /** Canonical input spellings — exactly the `MemoryCategory` union. */
@@ -401,7 +442,7 @@ const entityRefSchema = z.string().trim().max(512).optional();
 const ttlSchema = z.string().trim().max(128).optional();
 const sourceReasonSchema = z.string().trim().max(2000).optional();
 
-const memoryStoreRequestShape = z.object({
+const memoryStoreRequestFields = z.object({
   schemaVersion: schemaVersionSchema,
   idempotencyKey: idempotencyKeySchema,
   dryRun: dryRunSchema,
@@ -414,8 +455,28 @@ const memoryStoreRequestShape = z.object({
   entityRef: entityRefSchema,
   ttl: ttlSchema,
   sourceReason: sourceReasonSchema,
+  // A knowledge record (knowledge-record.ts): `content` is the claim, and
+  // `evidence` says how it was confirmed or ruled out.
+  knowledge: KnowledgeKindSchema.optional(),
+  evidence: z.string().trim().min(1, "evidence must not be empty").max(2000).optional(),
+  // Git/project context for project-scoped writes (#1434). When no explicit
+  // `namespace` is given, these route the write to the same project namespace
+  // recall/observe resolve from `cwd`/`projectTag` (issue #569, rule 42). Also
+  // lets MCP clients that auto-inject `cwd` (e.g. Pi MCPorter) call write tools.
   cwd: cwdSchema,
   projectTag: projectTagSchema,
+}).superRefine((request, ctx) => {
+  const refuse = (path: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
+  if (request.knowledge && !request.evidence) {
+    refuse("evidence", `knowledge "${request.knowledge}" needs evidence: how the claim was confirmed or ruled out`);
+  }
+  if (request.evidence && !request.knowledge) {
+    refuse("knowledge", 'evidence needs knowledge: "know_fact" or "know_fail"');
+  }
+  // Readers trust these tags, so only a complete record of that kind may carry one.
+  if (KnowledgeKindSchema.options.some((kind) => kind !== request.knowledge && request.tags?.includes(kind))) {
+    refuse("tags", "know_fact and know_fail are reserved tags: they are set by a matching knowledge value with evidence");
+  }
 });
 
 /**
@@ -426,14 +487,22 @@ const memoryStoreRequestShape = z.object({
  * (zod strips it from client bodies), for the write surface's coercion note
  * and idempotent-replay rebuild.
  */
-export type MemoryStoreParsedRequest = Omit<z.infer<typeof memoryStoreRequestShape>, "category"> & {
+export type MemoryStoreParsedRequest = Omit<z.infer<typeof memoryStoreRequestFields>, "category" | "knowledge" | "evidence"> & {
   category?: MemoryCategory;
   rawCategory?: MemoryCategoryAlias;
 };
 
-export const memoryStoreRequestSchema = memoryStoreRequestShape.transform(
-  (request): MemoryStoreParsedRequest => {
+export const memoryStoreRequestSchema = memoryStoreRequestFields.transform(
+  ({ knowledge, evidence, ...fields }): MemoryStoreParsedRequest => {
+    // Folded into the text and tags here, once, so that every later step (dedup,
+    // idempotency, secret scan, review queue) sees the record as it is stored.
+    const request =
+      knowledge && evidence
+        ? { ...fields, ...composeKnowledgeRecord({ kind: knowledge, claim: fields.content, evidence, tags: fields.tags }) }
+        : fields;
     if (request.category === undefined || !isMemoryCategoryAlias(request.category)) {
+      // Spread so the narrowed canonical category, not the wide wire union,
+      // becomes the output type.
       return { ...request, category: request.category };
     }
     return {
@@ -447,6 +516,7 @@ export const memoryStoreRequestSchema = memoryStoreRequestShape.transform(
 export const suggestionSubmitRequestSchema = memoryStoreRequestSchema;
 
 // ---------------------------------------------------------------------------
+// Review disposition
 // ---------------------------------------------------------------------------
 
 export const reviewDispositionRequestSchema = z.object({
@@ -459,6 +529,7 @@ export const reviewDispositionRequestSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// Trust-zone promote
 // ---------------------------------------------------------------------------
 
 export const trustZonePromoteRequestSchema = z.object({
@@ -474,6 +545,7 @@ export const trustZonePromoteRequestSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// Trust-zone demo-seed
 // ---------------------------------------------------------------------------
 
 export const trustZoneDemoSeedRequestSchema = z.object({
@@ -484,6 +556,7 @@ export const trustZoneDemoSeedRequestSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// LCM search
 // ---------------------------------------------------------------------------
 
 export const lcmSearchRequestSchema = z.object({
@@ -542,6 +615,7 @@ export const lcmCompactionRecordRequestSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// Day summary
 // ---------------------------------------------------------------------------
 
 export const daySummaryRequestSchema = z.object({
@@ -553,6 +627,7 @@ export const daySummaryRequestSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// Capsule export
 // ---------------------------------------------------------------------------
 
 const capsuleTopLevelSegmentSchema = z
@@ -619,6 +694,7 @@ export const capsuleListRequestSchema = z
   });
 
 // ---------------------------------------------------------------------------
+// Offline sync
 // ---------------------------------------------------------------------------
 
 function isValidOfflineSyncPath(value: string): boolean {
@@ -692,6 +768,7 @@ export const offlineSyncFileContentRequestSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// Action confidence
 // ---------------------------------------------------------------------------
 
 // Outer .optional() keeps the inferred property optional: a transform-typed
@@ -739,6 +816,7 @@ export const actionConfidenceRequestSchema = z
   .strict();
 
 // ---------------------------------------------------------------------------
+// Inferred types
 // ---------------------------------------------------------------------------
 
 export type RecallRequest = z.infer<typeof recallRequestSchema>;
@@ -765,6 +843,7 @@ export type OfflineSyncFileContentRequest = z.infer<typeof offlineSyncFileConten
 export type ActionConfidenceRequest = z.infer<typeof actionConfidenceRequestSchema>;
 
 // ---------------------------------------------------------------------------
+// Validation helper
 // ---------------------------------------------------------------------------
 
 export type SchemaName =
@@ -865,6 +944,10 @@ export function validateRequest<T = unknown>(
   try {
     parseResult = schema.safeParse(stripNullsExceptCodingContext(body));
   } catch (error) {
+    // A reserved argument key (__proto__/constructor/prototype, issue #3225
+    // B1) is an ordinary client input fault: return the same documented
+    // failure shape a failed parse returns instead of throwing past the
+    // callers. Anything else keeps propagating.
     if (error instanceof EngramAccessInputError) {
       return {
         success: false,
@@ -878,6 +961,8 @@ export function validateRequest<T = unknown>(
     throw error;
   }
   if (parseResult.success) {
+    // SAFETY: T is the type each caller associates with schemaName, and the
+    // schema registered under schemaName is that type's canonical parser.
     return { success: true, data: parseResult.data as T };
   }
   return { success: false, error: formatZodError(parseResult.error) };
@@ -885,6 +970,9 @@ export function validateRequest<T = unknown>(
 
 function stripNullsExceptCodingContext(data: unknown): unknown {
   if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+  // Object.create(null): a plain {} lets a copied own `__proto__` member
+  // invoke the prototype setter, so an inherited field could reach the wire
+  // schema parse (issue #3225 B1).
   const cleaned = Object.create(null);
   for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
     rejectReservedArgumentKey(key);

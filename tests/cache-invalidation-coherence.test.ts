@@ -22,7 +22,8 @@ import path from "node:path";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 
 import { StorageManager } from "@remnic/core/storage";
-import { ALL_CACHE_LAYERS, clearMemoryCache } from "@remnic/core/memory-cache";
+import { ALL_CACHE_LAYERS, clearMemoryCache, entityCacheStats } from "@remnic/core/memory-cache";
+import { searchableTokenSet } from "@remnic/core/direct-answer";
 import {
   buildQmdRecallCacheKey,
   getCachedQmdRecall,
@@ -30,6 +31,9 @@ import {
 } from "@remnic/core/qmd-recall-cache";
 import {
   getCachedEntities,
+  getCachedEpisodeMap,
+  getCachedRuleMemories,
+  reusableReadsFor,
   setCachedMemories,
   setCachedArchivedMemories,
   setCachedEntities,
@@ -39,6 +43,8 @@ import {
 } from "@remnic/core/memory-cache";
 import { parseConfig } from "@remnic/core/config";
 import type { EntityFile, MemoryFile } from "@remnic/core/types";
+import { ContentHashIndex } from "../packages/remnic-core/src/storage/content-hash-index.js";
+import { offerFactHashIndex } from "../packages/remnic-core/src/storage/fact-hash-index-handover.js";
 
 const RECALL_TTLS = { freshTtlMs: 60_000, staleTtlMs: 600_000 };
 
@@ -72,29 +78,47 @@ function makeEntity(name: string): EntityFile {
   };
 }
 
+/** String-keyed lookup over the inferred seeder map; the boundary carries the Record contract. */
+function seederRecordFor(
+  seeders: Record<string, (baseDir: string) => void>,
+  name: string,
+): ((baseDir: string) => void) | undefined {
+  return Object.hasOwn(seeders, name) ? seeders[name] : undefined;
+}
+
 /** Seed every registered cache layer for `dir`. Fails loudly when a layer
  *  has no seeder, so adding a cache layer forces updating this test. */
 function seedAllLayers(dir: string): void {
-  const seeders: Record<string, (baseDir: string) => void> = {
+  const seeders = {
     // Seed the hot layer at a version that cannot collide with the small
     // corpus-version sentinel these tiny tests produce (issue #1902): reads
     // must miss this fake entry (version mismatch) and rescan real disk data,
     // so read-then-mutate paths (e.g. invalidateMemory) find the real memory.
-    "hot-memories": (baseDir) => setCachedMemories(baseDir, [makeMemory("h1", `${baseDir}/facts/h1.md`)], 1_000_000),
-    "archive-memories": (baseDir) =>
+    "hot-memories": (baseDir: string) => setCachedMemories(baseDir, [makeMemory("h1", `${baseDir}/facts/h1.md`)], 1_000_000),
+    "archive-memories": (baseDir: string) =>
       setCachedArchivedMemories(baseDir, [makeMemory("a1", `${baseDir}/archive/a1.md`)], 1),
-    entities: (baseDir) => {
-      setCachedEntities(baseDir, [makeEntity("Alice")], 1);
-      setCachedEntities(baseDir, [makeEntity("Bob")], 1, "schema-v2");
+    entities: (baseDir: string) => {
+      setCachedEntities(baseDir, [makeEntity("Alice")], "cos825-key-a", new Map());
+      setCachedEntities(baseDir, [makeEntity("Bob")], "cos825-key-b", new Map());
     },
-    "derived-episode-map": (baseDir) => void setCachedEpisodeMap(baseDir, [makeMemory("e1", `${baseDir}/facts/e1.md`)], 1),
-    "derived-rule-memories": (baseDir) =>
+    "derived-episode-map": (baseDir: string) => void setCachedEpisodeMap(baseDir, [makeMemory("e1", `${baseDir}/facts/e1.md`)], 1),
+    "derived-rule-memories": (baseDir: string) =>
       void setCachedRuleMemories(baseDir, [makeMemory("r1", `${baseDir}/facts/r1.md`)], 1),
-    "qmd-search": (baseDir) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),
-    "qmd-recall": (baseDir) => setCachedQmdRecall(`qmd-recall:${baseDir}`, { bundle: baseDir }, { maxEntries: 16 }),
+    "reusable-reads": (baseDir: string) =>
+      void reusableReadsFor(baseDir, "").set(`${baseDir}/rules/r1.md`, { stamp: "1", readAtMs: 0, memory: makeMemory("r1", `${baseDir}/rules/r1.md`) }),
+    "fact-hash-index-offer": (baseDir: string) =>
+      offerFactHashIndex(baseDir, {
+        index: new WeakRef(new ContentHashIndex(`${baseDir}/state`)),
+        basis: "1",
+        corpus: { hot: new WeakRef(new Map()), cold: new WeakRef([]) },
+        changeCount: 0,
+      }),
+    "qmd-search": (baseDir: string) => setCachedQmdSearch(`qmd-search:${baseDir}`, [{ path: `${baseDir}/facts/h1.md` }]),
+    "qmd-recall": (baseDir: string) => setCachedQmdRecall(`qmd-recall:${baseDir}`, { bundle: baseDir }, { maxEntries: 16 }),
+    "searchable-token-sets": (baseDir: string) => searchableTokenSet(`seed text for ${baseDir} alpha beta`),
   };
   for (const layer of ALL_CACHE_LAYERS) {
-    const seeder = seeders[layer.name];
+    const seeder = seederRecordFor(seeders, layer.name);
     assert.ok(seeder, `no seeder for cache layer "${layer.name}" — add one to this test`);
     seeder(dir);
     assert.equal(layer.hasEntriesFor(dir), true, `seeding layer "${layer.name}" had no effect`);
@@ -123,7 +147,8 @@ function assertAllLayersEmpty(dir: string, mutation: string): void {
  * version-dependent given the fake seed version).
  */
 function assertOnlyDerivedAndGlobalCleared(dir: string, mutation: string): void {
-  const keptWarm = ["entities", "archive-memories"];
+  // reusable-reads: each file is checked with a stat before it is used again.
+  const keptWarm = ["entities", "archive-memories", "reusable-reads"];
   for (const layer of ALL_CACHE_LAYERS) {
     if (layer.name === "hot-memories") continue;
     if (keptWarm.includes(layer.name)) {
@@ -151,7 +176,12 @@ function assertOnlyDerivedAndGlobalCleared(dir: string, mutation: string): void 
  * every fact write). hot is not asserted (patched in place, version-dependent).
  */
 function assertCreateScopeCleared(dir: string, mutation: string): void {
-  const keptWarm = ["entities", "archive-memories", "qmd-search", "qmd-recall"];
+  // derived-rule-memories is patched in place + re-keyed by the single-file
+  // write path (issue #15477): a create does not evict the rule view, it adds
+  // the written memory to it, so a warm store never re-scans the corpus for it.
+  // searchable-token-sets is content-keyed (the key IS the searchable text), so
+  // a create cannot stale an entry; it is evicted on memory-mutate and on lock.
+  const keptWarm = ["entities", "archive-memories", "qmd-search", "qmd-recall", "derived-rule-memories", "reusable-reads", "searchable-token-sets"];
   for (const layer of ALL_CACHE_LAYERS) {
     if (layer.name === "hot-memories") continue;
     if (keptWarm.includes(layer.name)) {
@@ -284,21 +314,102 @@ test("scope matrix: supersedeMemory clears every cache layer and evicts QMD", as
   });
 });
 
-test("scope matrix: writeEntity clears entities + QMD (entity-write scope)", async () => {
+test("scope matrix: writeEntity clears entities + QMD and keeps the memory views (entity-write scope)", async () => {
   await withStorage(async (storage, dir) => {
     seedAllLayers(dir);
+    const corpusBefore = storage.getMemoryCorpusVersion();
+    const statusBefore = storage.getMemoryStatusVersion();
     await storage.writeEntity("Test Person", "person", ["Test Person is a test entity"], {
       source: "test",
     });
-    // writeEntity bumps memory-status (the correctness backstop kept full per
-    // #1904 Step 3.4), so it clears every layer — a superset of the entity-write
-    // scope. The entity-write guarantee (entities + QMD cleared) is what matters.
-    for (const name of ["entities", "qmd-search", "qmd-recall"]) {
-      const layer = ALL_CACHE_LAYERS.find((l) => l.name === name);
-      assert.ok(layer);
-      assert.equal(layer.hasEntriesFor(dir), false, `entity-write must clear "${name}"`);
+    const cleared = ["entities", "qmd-search", "qmd-recall"];
+    for (const layer of ALL_CACHE_LAYERS) {
+      const expected = !cleared.includes(layer.name);
+      assert.equal(
+        layer.hasEntriesFor(dir),
+        expected,
+        `entity-write must ${expected ? "keep" : "clear"} "${layer.name}"`,
+      );
     }
-    assertAllLayersEmpty(dir, "writeEntity");
+    assert.equal(storage.getMemoryCorpusVersion(), corpusBefore, "no memory file changed");
+    assert.ok(storage.getMemoryStatusVersion() > statusBefore, "entity views keyed on memory-status must rebuild");
+  });
+});
+
+test("scope matrix: writeEntity clears every cache layer when scoped invalidation is off", async () => {
+  await withStorage(async (storage, dir) => {
+    StorageManager.setScopedCacheInvalidationDefault(dir, false);
+    seedAllLayers(dir);
+    const lifecycleBefore = storage.getMemoryLifecycleVersion();
+    await storage.writeEntity("Test Person", "person", ["Test Person is a test entity"], { source: "test" });
+    assertAllLayersEmpty(dir, "writeEntity with scopedCacheInvalidationEnabled=false");
+    assert.ok(storage.getMemoryLifecycleVersion() > lifecycleBefore);
+  });
+});
+
+test("memory lifecycle version ignores entity writes and moves on a supersede, across instances", async () => {
+  await withStorage(async (storage, dir) => {
+    const { id: oldId } = await storage.writeMemory("fact", "old fact", { source: "test" });
+    const { id: newId } = await storage.writeMemory("fact", "new fact", { source: "test" });
+    const peer = new StorageManager(dir);
+    const before = peer.getMemoryLifecycleVersion();
+    await storage.writeEntity("Test Person", "person", ["Test Person is a test entity"], { source: "test" });
+    await storage.writeEntity("Test Person", "person", ["Test Person has a second fact"], { source: "test" });
+    assert.equal(peer.getMemoryLifecycleVersion(), before, "an entity write changes no memory");
+    assert.equal(await storage.supersedeMemory(oldId, newId, "newer replaces older"), true);
+    assert.ok(peer.getMemoryLifecycleVersion() > before, "a superseded memory must be seen by peers");
+  });
+});
+
+test("an access-count flush keeps the QMD rows and serves the new counts from the kept rule view", async () => {
+  await withStorage(async (storage, dir) => {
+    const { id: ruleId } = await storage.writeMemory("rule", "IF a deploy fails THEN roll back", { source: "test" });
+    const memories = await storage.readAllMemories();
+    const version = storage.getMemoryCorpusVersion();
+    setCachedRuleMemories(dir, memories, version);
+    const episodes = memories.map((memory): MemoryFile => ({
+      ...memory,
+      frontmatter: { ...memory.frontmatter, memoryKind: "episode" },
+    }));
+    setCachedEpisodeMap(dir, episodes, version);
+    setCachedQmdSearch(`qmd-search:${dir}`, [{ path: `${dir}/facts/h1.md` }]);
+    setCachedQmdRecall(`qmd-recall:${dir}`, { bundle: dir }, { maxEntries: 16 });
+
+    await storage.flushAccessTracking([
+      { memoryId: ruleId, newCount: 9, lastAccessed: "2026-07-16T00:00:00.000Z" },
+    ]);
+
+    const after = storage.getMemoryCorpusVersion();
+    assert.ok(after > version, "peers must still see the flush");
+    for (const name of ["qmd-search", "qmd-recall"]) {
+      assert.equal(ALL_CACHE_LAYERS.find((layer) => layer.name === name)?.hasEntriesFor(dir), true, name);
+    }
+    const rules = getCachedRuleMemories(dir, after);
+    assert.equal(rules?.byId.get(ruleId)?.frontmatter.accessCount, 9);
+    assert.equal(rules?.all.find((memory) => memory.frontmatter.id === ruleId)?.frontmatter.accessCount, 9);
+    assert.equal(getCachedEpisodeMap(dir, after)?.get(ruleId)?.frontmatter.accessCount, 9);
+  });
+});
+
+test("an access-count flush evicts the QMD rows when scoped invalidation is off", async () => {
+  await withStorage(async (storage, dir) => {
+    const { id } = await storage.writeMemory("fact", "trackable", { source: "test" });
+    StorageManager.setScopedCacheInvalidationDefault(dir, false);
+    seedAllLayers(dir);
+    await storage.flushAccessTracking([{ memoryId: id, newCount: 3, lastAccessed: "2026-07-16T00:00:00.000Z" }]);
+    assertOnlyDerivedAndGlobalCleared(dir, "flushAccessTracking with scopedCacheInvalidationEnabled=false");
+  });
+});
+
+test("an access-count flush evicts the derived views when their version is not the one it patched", async () => {
+  await withStorage(async (storage, dir) => {
+    const { id } = await storage.writeMemory("fact", "trackable", { source: "test" });
+    seedAllLayers(dir);
+    await storage.flushAccessTracking([{ memoryId: id, newCount: 3, lastAccessed: "2026-07-16T00:00:00.000Z" }]);
+    const derived = ["derived-episode-map", "derived-rule-memories"];
+    for (const layer of ALL_CACHE_LAYERS) {
+      if (derived.includes(layer.name)) assert.equal(layer.hasEntriesFor(dir), false, layer.name);
+    }
   });
 });
 
@@ -346,7 +457,7 @@ test("#1904: concurrent creates leave a warmed QMD recall entry and the entity c
       memoryDir: dir,
     });
     setCachedQmdRecall(recallKey, { bundle: "on-call rotation" }, { maxEntries: 32 });
-    setCachedEntities(dir, [makeEntity("Alice")], storage.getMemoryStatusVersion());
+    setCachedEntities(dir, [makeEntity("Alice")], "cos825-warm", new Map());
 
     const entitiesLayer = ALL_CACHE_LAYERS.find((l) => l.name === "entities");
     assert.ok(entitiesLayer);
@@ -396,30 +507,33 @@ test("#1904: a superseded memory cannot be served from a pre-supersede recall bu
   });
 });
 
-test("#1904: entity cache survives 1000 sequential fact creates without a status bump", async () => {
+test("#1904+COS-825: entity cache survives 1000 sequential fact creates without a re-read", async () => {
   await withStorage(async (storage, dir) => {
-    // Establish a non-zero memory-status version (the entity cache never caches
-    // at version 0). writeEntity bumps memory-status and clears the entity cache.
     await storage.writeEntity("Alice", "person", ["Alice is a test entity"], { source: "test" });
     const v1 = storage.getMemoryStatusVersion();
     assert.ok(v1 > 0, "writeEntity must bump memory-status above 0");
-    // Warm the entity cache at that version, the way readAllEntityFiles()/
-    // buildKnowledgeIndex() do.
-    setCachedEntities(dir, [makeEntity("Alice"), makeEntity("Bob")], v1);
-    assert.ok(getCachedEntities(dir, v1), "entity cache warm before the create burst");
+    // Warm the parsed entity cache through the real read path (COS-825: the
+    // cache is validated by an entities-dir listing snapshot, not the
+    // memory-status version).
+    await storage.readAllEntityFiles();
+    const rebuildsBefore = entityCacheStats.rebuilds;
+    const hitsBefore = entityCacheStats.hits;
 
     for (let i = 0; i < 1000; i++) {
       await storage.writeMemory("fact", `bulk create ${i}`, { source: "test" });
     }
 
-    // Creates do NOT bump memory-status (issue #1902/#1904), so the version the
-    // entity cache keys on is unchanged and the cache is never invalidated —
-    // no per-create re-read of the ~1,800-file entity dir.
+    // Creates do NOT touch entity files and do not bump memory-status
+    // (issue #1902/#1904): the listing snapshot is unchanged, so the parsed
+    // cache survives with zero re-reads of the entities dir.
     assert.equal(storage.getMemoryStatusVersion(), v1, "a fact create must not bump memory-status");
-    assert.ok(
-      getCachedEntities(dir, v1),
+    await storage.readAllEntityFiles();
+    assert.equal(
+      entityCacheStats.rebuilds,
+      rebuildsBefore,
       "entity cache must survive 1000 creates without a re-read (create scope does not evict entities)",
     );
+    assert.equal(entityCacheStats.hits, hitsBefore + 1, "the warmed entry validated and served");
   });
 });
 
@@ -526,6 +640,8 @@ test("fitness: every module-level cache store is registered in ALL_CACHE_LAYERS 
   const cacheModules = [
     new URL("../packages/remnic-core/src/memory-cache.ts", import.meta.url),
     new URL("../packages/remnic-core/src/qmd-recall-cache.ts", import.meta.url),
+    new URL("../packages/remnic-core/src/storage/fact-hash-index-handover.ts", import.meta.url),
+    new URL("../packages/remnic-core/src/direct-answer.ts", import.meta.url),
   ];
   let moduleLevelStores = 0;
   for (const moduleUrl of cacheModules) {
@@ -537,7 +653,7 @@ test("fitness: every module-level cache store is registered in ALL_CACHE_LAYERS 
   assert.equal(
     moduleLevelStores,
     ALL_CACHE_LAYERS.length,
-    "a module-level cache store in memory-cache.ts / qmd-recall-cache.ts is not registered in " +
+    "a module-level cache store in one of the modules above is not registered in " +
       "ALL_CACHE_LAYERS (or a layer was removed without deleting its store). Register the layer " +
       "and add a seeder to the mutation-matrix tests in this file.",
   );

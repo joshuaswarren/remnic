@@ -8,6 +8,11 @@ import {
 } from "./lcm-fallback-read.js";
 import { unifiedDedupeAndRank } from "./recall-pipeline-stages.js";
 import {
+  hasReferenceLabelPrefix,
+  matchesAnyMetName,
+  parseTrajectoryLabelPrefix,
+} from "./explicit-cue-patterns.js";
+import {
   lcmArchiveRowId,
   lcmEvidenceIdentity,
 } from "./lcm/evidence-identity.js";
@@ -1019,11 +1024,7 @@ function contentHasReferenceLabel(
   referenceNumber: number,
 ): boolean {
   const label = labelKind === "action" ? "Action" : "Observation";
-  const escapedNumber = String(referenceNumber).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(
-    `^\\s*\\[\\s*${label}\\s+${escapedNumber}\\s*\\]\\s*(?::\\s*)?`,
-    "i",
-  ).test(content);
+  return hasReferenceLabelPrefix(content, label, referenceNumber);
 }
 
 function isReferenceLabelRole(
@@ -1293,19 +1294,7 @@ function parseTrajectoryLabel(
   content: string,
   label: "Action" | "Observation",
 ): { step: number; value: string } | undefined {
-  const match = new RegExp(
-    `^\\s*\\[\\s*${label}\\s+(\\d+)\\s*\\]\\s*(?::\\s*)?([\\s\\S]*)$`,
-    "i",
-  ).exec(content);
-  if (!match) {
-    return undefined;
-  }
-  const step = parseNonNegativeIntegerToken(match[1] ?? "");
-  if (step === undefined) {
-    return undefined;
-  }
-  const value = (match[2] ?? "").trim();
-  return { step, value };
+  return parseTrajectoryLabelPrefix(content, label);
 }
 
 function getOrCreateTrajectoryStep(
@@ -4877,11 +4866,10 @@ function scoreMeetingFactResult(
 
 function isNamedMeetingFactEvidence(content: string, query: string): boolean {
   const normalizedContent = content.toLowerCase();
-  return extractMeetingFactNames(query).some((name) =>
-    new RegExp(`\\b(?:i\\s+)?met\\s+${escapeRegExp(name.toLowerCase())}\\b`).test(
-      normalizedContent,
-    )
-  );
+  if (!normalizedContent.includes("met")) {
+    return false;
+  }
+  return matchesAnyMetName(normalizedContent, extractMeetingFactNames(query));
 }
 
 function extractMeetingFactNames(query: string): string[] {
@@ -4891,10 +4879,6 @@ function extractMeetingFactNames(query: string): string[] {
     if (name) names.add(name);
   }
   return [...names].sort((left, right) => left.localeCompare(right));
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export function collectQuestionSlotCues(query: string): string[] {

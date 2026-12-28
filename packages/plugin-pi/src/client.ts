@@ -35,6 +35,23 @@ export interface McpTool {
   inputSchema?: Record<string, unknown>;
 }
 
+interface RecordOutcomeBody {
+  memoryId: string;
+  outcome: "success" | "failure";
+  reason?: string;
+  lesson?: string;
+  sessionKey?: string;
+  namespace?: string;
+}
+
+interface RecordFeedbackBody {
+  memoryId: string;
+  vote: "up" | "down";
+  note?: string;
+  sessionKey?: string;
+  namespace?: string;
+}
+
 export interface RequestOptions {
   timeoutMs?: number;
   /** Optional caller abort signal (e.g. shared breaker trip). */
@@ -123,6 +140,50 @@ const RETRY_BASE_DELAY_MS = 200;
 const STORE_JITTER_MS = 250;
 const MAX_COOLDOWN_MS = 60_000;
 const TRUNCATION_MARKER = "\n\n[Remnic observe truncated: payload exceeded client size cap]";
+
+/** Response-egress reserve subtracted from the published recall deadline so the
+ * daemon's degraded answer (or its deadline error) reaches the client BEFORE
+ * the client's own AbortController fires at the full budget (#3499). */
+const RECALL_DEADLINE_EGRESS_RESERVE_MS = 1_000;
+
+/** The daemon reads an absolute `deadlineMs` as the answer-by instant and a
+ * small value as a relative budget (force-flush convention, #3140), so the
+ * client publishes the absolute deadline its socket timeout implies. */
+function publishableRecallDeadlineMs(budgetMs: number | undefined): number | undefined {
+  if (budgetMs === undefined || !Number.isFinite(budgetMs) || budgetMs <= 0) return undefined;
+  return Date.now() + Math.max(1, budgetMs - RECALL_DEADLINE_EGRESS_RESERVE_MS);
+}
+
+/** MCP tool names whose arguments validate into the recall request schema —
+ * the only surface where `deadlineMs` is accepted (recall_xray's strict schema
+ * and the write tools reject it). */
+function isRecallDeadlineTool(name: string): boolean {
+  return name.replace(/^(?:remnic|engram)[._]/, "") === "recall";
+}
+
+/** Epoch-ms floor separating the two `deadlineMs` readings: at or above it
+ * the value is an absolute timestamp, below it a relative budget from now —
+ * the daemon applies the same convention in resolveClientDeadlineAtMs
+ * (force-flush, issue #3140). */
+const CLIENT_DEADLINE_EPOCH_FLOOR_MS = 1e11;
+
+/** A caller-supplied `deadlineMs` tighter than the client budget wins; a
+ * looser (or invalid/missing) one is capped at the client deadline (#3499 —
+ * the client's socket closes at its own timeout, so a later deadline would
+ * only waste daemon work nobody is waiting for). Relative budgets are
+ * normalized to absolute before comparing, like the daemon does. */
+function capRecallDeadlineMs(callerDeadlineMs: number | undefined, clientDeadlineMs: number, now = Date.now()): number {
+  if (
+    callerDeadlineMs === undefined ||
+    !Number.isFinite(callerDeadlineMs) ||
+    callerDeadlineMs < 0
+  ) {
+    return clientDeadlineMs;
+  }
+  const callerAbsolute =
+    callerDeadlineMs > CLIENT_DEADLINE_EPOCH_FLOOR_MS ? callerDeadlineMs : now + callerDeadlineMs;
+  return Math.min(callerAbsolute, clientDeadlineMs);
+}
 
 export class RemnicClient {
   private requestId = 0;
@@ -274,19 +335,19 @@ export class RemnicClient {
       timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs,
       maxRetries: options.maxRetries ?? this.config.observeMaxRetries,
     };
-    return this.requestWithRetry(
-      "POST",
-      "/engram/v1/recall",
-      {
-        query,
-        sessionKey,
-        cwd,
-        namespace: this.config.namespace,
-        topK: this.config.recallTopK,
-        mode: this.config.recallMode,
-      },
-      merged,
-    );
+    return this.requestWithRetry("POST", "/engram/v1/recall", {
+      query,
+      sessionKey,
+      cwd,
+      namespace: this.config.namespace,
+      topK: this.config.recallTopK,
+      mode: this.config.recallMode,
+      // Issue #3499: the daemon clamps its outer deadline to the client's
+      // published budget, so a cold recall (QMD warmup etc.) degrades inside
+      // the window the client is actually waiting on. `undefined` here drops
+      // out of the JSON body — a missing/invalid budget publishes nothing.
+      deadlineMs: publishableRecallDeadlineMs(merged.timeoutMs),
+    }, merged);
   }
 
   async recallExplain(sessionKey: string, options: RequestOptions = {}): Promise<Record<string, unknown>> {
@@ -372,6 +433,58 @@ export class RemnicClient {
     );
   }
 
+  async recordOutcome(
+    input: {
+      memoryId?: string;
+      outcome: "success" | "failure";
+      reason?: string;
+      lesson?: string;
+      sessionKey?: string;
+      namespace?: string;
+    },
+    options: RequestOptions = {},
+  ): Promise<{ ok?: boolean; memoryId?: string; promotedRuleId?: string; reason?: string }> {
+    const body: RecordOutcomeBody = {
+      memoryId: input.memoryId ?? "",
+      outcome: input.outcome,
+      namespace: input.namespace ?? this.config.namespace,
+    };
+    if (input.reason) body.reason = input.reason;
+    if (input.lesson) body.lesson = input.lesson;
+    if (input.sessionKey) body.sessionKey = input.sessionKey;
+    return this.requestWithRetry(
+      "POST",
+      "/engram/v1/memories/outcome",
+      body,
+      { ...options, timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs, maxRetries: options.maxRetries ?? 0 },
+    );
+  }
+
+  async recordFeedback(
+    input: {
+      memoryId: string;
+      vote: "up" | "down";
+      note?: string;
+      sessionKey?: string;
+      namespace?: string;
+    },
+    options: RequestOptions = {},
+  ): Promise<{ recorded?: boolean; enabled?: boolean; promotedRuleId?: string; reason?: string }> {
+    const body: RecordFeedbackBody = {
+      memoryId: input.memoryId,
+      vote: input.vote,
+      namespace: input.namespace ?? this.config.namespace,
+    };
+    if (input.note) body.note = input.note;
+    if (input.sessionKey) body.sessionKey = input.sessionKey;
+    return this.requestWithRetry(
+      "POST",
+      "/engram/v1/memories/feedback",
+      body,
+      { ...options, timeoutMs: options.timeoutMs ?? this.config.turnRequestTimeoutMs, maxRetries: options.maxRetries ?? 0 },
+    );
+  }
+
   async storeMemory(content: string, sessionKey: string, options: RequestOptions = {}): Promise<Record<string, unknown>> {
     const body = {
       idempotencyKey: randomUUID(),
@@ -445,9 +558,24 @@ export class RemnicClient {
         arguments: storeArgs,
       }, options), options);
     }
+    let callArgs = args;
+    if (isRecallDeadlineTool(name)) {
+      // Issue #3499: explicit remnic_recall after a cold start burned the
+      // daemon's unclamped ceiling while the client's socket already closed.
+      // Publish the request budget so the daemon degrades inside it.
+      const budgetMs = options.timeoutMs ?? this.config.requestTimeoutMs;
+      const deadlineMs = publishableRecallDeadlineMs(budgetMs);
+      if (deadlineMs !== undefined) {
+        // SAFETY: tool arguments arrive as untyped decoded JSON; a non-numeric
+        // or non-finite deadlineMs fails the cap helper's finite check and
+        // falls back to the client deadline.
+        const callerDeadlineMs = args.deadlineMs as number | undefined;
+        callArgs = { ...args, deadlineMs: capRecallDeadlineMs(callerDeadlineMs, deadlineMs) };
+      }
+    }
     return this.mcpRequest("tools/call", {
       name,
-      arguments: args,
+      arguments: callArgs,
     }, options);
   }
 
@@ -520,15 +648,18 @@ export class RemnicClient {
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
+        // Fail closed: a daemon redirect (including an https -> http downgrade
+        // or a bounce to another host) must never carry the bearer token.
+        redirect: "error",
       });
       const text = await response.text();
       let payload: unknown = {};
-      let parseError: unknown;
+      let parseError: Error | undefined;
       if (text) {
         try {
           payload = JSON.parse(text);
         } catch (err) {
-          parseError = err;
+          parseError = err instanceof Error ? err : new Error(String(err));
         }
       }
       if (!response.ok) {
@@ -664,6 +795,27 @@ export function isTransientNetworkError(err: unknown): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Retry-budget or per-turn-budget exhaustion inside requestWithRetry / chunked
+ * observe means the daemon is effectively unreachable for this turn, so the
+ * breaker should trip and cool down instead of burning another full budget on
+ * the next hook (codex review). These errors only arise from transient
+ * connection failures, never from a semantic HTTP response.
+ */
+// Moved unchanged from index.ts (re-exported from the package entry): callers
+// may pass an `unknown` catch variable straight in, so the public input
+// contract stays `unknown` and the instanceof guard below classifies it.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
+export function isDaemonUnreachableError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (/Remnic request timed out/.test(err.message)) return true;
+  if (/Remnic request exceeded the \d+ms budget before retry/.test(err.message)) return true;
+  // Multi-chunk observe throws its own budget-exceeded message when the shared
+  // per-turn deadline is exhausted across chunks (cursor).
+  if (/Remnic observe exceeded the per-turn budget of \d+ms/.test(err.message)) return true;
+  return isTransientNetworkError(err);
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

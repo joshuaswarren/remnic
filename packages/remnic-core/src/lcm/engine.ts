@@ -10,6 +10,8 @@ import {
 } from "./recall.js";
 import { LcmWorkQueue, type LcmObserveMessage } from "./queue.js";
 import type { PluginConfig } from "../types.js";
+import { raceAbort } from "../abort-error.js";
+import { yieldToEventLoop } from "../recall-qos.js";
 import { estimateTokenCount } from "../token-estimate.js";
 import { log } from "../logger.js";
 import { nativeBindingRecoveryHint } from "../native-binding-hint.js";
@@ -96,8 +98,14 @@ const EMPTY_LCM_STATS = {
   maxDepth: -1,
 } as const;
 
+/**
+ * Upper bound on leaf batches summarized by one background job. Keeps a single
+ * job's archive read and wall time bounded; leftover batches stay durable and
+ * the job re-queues itself.
+ */
 const LCM_SUMMARIZE_MAX_LEAF_BATCHES_PER_JOB = 16;
 
+/** Retry pacing for a failed summary pass: base delay and backoff ceiling. */
 const LCM_SUMMARIZE_RETRY_BASE_MS = 500;
 const LCM_SUMMARIZE_RETRY_MAX_MS = 30_000;
 
@@ -108,6 +116,8 @@ export class LcmEngine {
   private summarizer: LcmSummarizer | null = null;
   private observeQueue: LcmWorkQueue | null = null;
   private closed = false;
+  /** The restart-resume walk while it runs. `claimed` sessions were resumed ahead of it. */
+  private resumeWalk: { claimed: Set<string>; done: Promise<void> } | null = null;
   private readonly config: LcmEngineConfig;
   private readonly memoryDir: string;
   private initPromise: Promise<void> | null = null;
@@ -216,7 +226,7 @@ export class LcmEngine {
     this.dag = dag;
     this.summarizer = summarizer;
     this.observeQueue = observeQueue;
-    this.resumeOutstandingSummaries();
+    this.startResumeWalk(archive, observeQueue);
     log.info("LCM engine initialized");
   }
 
@@ -224,15 +234,44 @@ export class LcmEngine {
    * Restart resume: sessions whose durable archive still holds complete
    * unsummarized batches get a summary job without any new observe call.
    * Only session references are queued — the content already lives in SQLite.
+   *
+   * The walk runs behind init and lets other work run after every session: on a
+   * cold 25 GB archive its disk reads add up to half a minute.
    */
-  private resumeOutstandingSummaries(): void {
-    if (!this.archive || !this.observeQueue) return;
-    const sessions = this.archive.listSessionsWithUnsummarizedTurns(
-      this.config.leafBatchSize,
-    );
-    if (sessions.length === 0) return;
-    for (const sessionId of sessions) this.observeQueue.enqueue(sessionId);
-    log.info(`LCM resume scheduled summary jobs: sessions=${sessions.length}`);
+  private startResumeWalk(archive: LcmArchive, observeQueue: LcmWorkQueue): void {
+    const claimed = new Set<string>();
+    const walk = async (): Promise<void> => {
+      let scheduled = 0;
+      for (const sessionId of archive.walkUnsummarizedSessions(this.config.leafBatchSize)) {
+        if (sessionId !== null && !claimed.has(sessionId)) {
+          observeQueue.enqueue(sessionId);
+          scheduled += 1;
+        }
+        await yieldToEventLoop();
+        // close() has closed the database: the walk must not take another step.
+        if (this.closed) return;
+      }
+      if (scheduled > 0) log.info(`LCM resume scheduled summary jobs: sessions=${scheduled}`);
+    };
+    const done = walk()
+      .catch((err) => {
+        // The turns stay durable; the next observe of a session or the next restart picks them up.
+        log.error(`LCM resume walk failed: ${err}`);
+      })
+      .finally(() => {
+        this.resumeWalk = null;
+      });
+    this.resumeWalk = { claimed, done };
+  }
+
+  /**
+   * Resume one session ahead of the walk. A caller that waits for a session to go
+   * idle then works on it directly, so the walk must not queue that session later.
+   */
+  private claimFromResumeWalk(sessionId: string): void {
+    if (!this.resumeWalk || this.resumeWalk.claimed.has(sessionId)) return;
+    this.resumeWalk.claimed.add(sessionId);
+    if (this.hasCompleteBatchPending(sessionId)) this.observeQueue?.enqueue(sessionId);
   }
 
   /**
@@ -299,19 +338,24 @@ export class LcmEngine {
     sessionId: string,
     messages: LcmObserveMessage[],
   ): number {
-    const currentMax = this.archive!.getMaxTurnIndex(sessionId);
+    const archive = this.archive!;
     const { messagePartsEnabled } = this.config;
-    const rows = messages.map((m, i) => ({
-      turnIndex: currentMax + 1 + i,
-      role: m.role,
-      content: m.content,
-      parts: messagePartsEnabled ? m.parts : undefined,
-      rawContent: messagePartsEnabled ? m.rawContent : undefined,
-      sourceFormat: messagePartsEnabled ? m.sourceFormat : undefined,
-    }));
+    // Reserve the WAL write lock before reading the session's turn index.
+    // Another process must not append a batch between allocation and insert.
+    return this.db!.transaction(() => {
+      const currentMax = archive.getMaxTurnIndex(sessionId);
+      const rows = messages.map((m, i) => ({
+        turnIndex: currentMax + 1 + i,
+        role: m.role,
+        content: m.content,
+        parts: messagePartsEnabled ? m.parts : undefined,
+        rawContent: messagePartsEnabled ? m.rawContent : undefined,
+        sourceFormat: messagePartsEnabled ? m.sourceFormat : undefined,
+      }));
 
-    this.archive!.appendMessages(sessionId, rows, { messagePartsEnabled });
-    return rows.length;
+      archive.appendMessages(sessionId, rows, { messagePartsEnabled });
+      return rows.length;
+    }).immediate();
   }
 
   /**
@@ -385,10 +429,13 @@ export class LcmEngine {
       retry.resolve();
     }, delayMs);
     // Pure background: unreferenced, so a one-shot host is never kept alive
+    // by a retry loop. An explicit idle waiter (see waitForSessionObserveIdle)
+    // references it for the duration of the wait, and close() clears all.
     timer.unref?.();
     this.summarizeRetryTimers.set(sessionId, timer);
   }
 
+  /** True when the session still holds a complete unsummarized batch. */
   private hasCompleteBatchPending(sessionId: string): boolean {
     if (!this.archive) return false;
     return (
@@ -397,6 +444,7 @@ export class LcmEngine {
     );
   }
 
+  /** Drop a pending retry, its attempt counter, and release idle waiters. */
   private clearSummarizeRetry(sessionId: string): void {
     const timer = this.summarizeRetryTimers.get(sessionId);
     if (timer) {
@@ -427,6 +475,7 @@ export class LcmEngine {
     if (this.closed) return;
     for (;;) {
       abortSignal?.throwIfAborted();
+      if (this.resumeWalk) await raceAbort(this.resumeWalk.done, abortSignal, "LCM idle wait aborted");
       await this.waitForPendingObserveInitIdle(undefined, abortSignal);
       await this.observeQueue?.whenIdle(abortSignal);
       abortSignal?.throwIfAborted();
@@ -445,6 +494,9 @@ export class LcmEngine {
     await this.ensureInitialized();
     abortSignal?.throwIfAborted();
     if (this.closed) return;
+    this.claimFromResumeWalk(normalizedSessionId);
+    // Serialize with pending summary retries: a direct flush (pre-compaction)
+    // must not run beside a retry pass for the same session.
     for (;;) {
       await this.waitForPendingObserveInitIdle(normalizedSessionId, abortSignal);
       await this.observeQueue?.whenSessionIdle(normalizedSessionId, abortSignal) ?? Promise.resolve();
@@ -547,6 +599,7 @@ export class LcmEngine {
     });
   }
 
+  /** Build the compressed history recall section for a session. */
   async assembleRecall(
     sessionId: string,
     budgetChars: number,
@@ -554,6 +607,7 @@ export class LcmEngine {
     return (await this.assembleRecallWithTrace(sessionId, budgetChars)).text;
   }
 
+  /** Build compressed recall plus content-free selected-summary receipts. */
   async assembleRecallWithTrace(
     sessionId: string,
     budgetChars: number,
@@ -649,6 +703,7 @@ export class LcmEngine {
     );
   }
 
+  /** Verify archive coverage after compaction. */
   async verifyPostCompaction(sessionId: string): Promise<void> {
     if (!this.config.enabled) return;
     const normalizedSessionId = normalizeLcmSessionId(sessionId);
@@ -662,7 +717,9 @@ export class LcmEngine {
     );
   }
 
+  // ── MCP Tool implementations ──
 
+  /** Search across all conversation history via FTS (snippet mode). */
   async searchContext(
     query: string,
     limit: number,
@@ -685,6 +742,7 @@ export class LcmEngine {
     return this.archive!.search(query, limit, normalizedSessionId, normalizedSessionPrefix);
   }
 
+  /** Search via FTS returning full message content (not snippets). */
   async searchContextFull(
     query: string,
     limit: number,
@@ -715,6 +773,7 @@ export class LcmEngine {
     );
   }
 
+  /** Get a compressed summary of a turn range. */
   async describeContext(
     sessionId: string,
     fromTurn: number,
@@ -727,6 +786,7 @@ export class LcmEngine {
 
     const nodes = this.dag!.getCoveringNodes(normalizedSessionId, fromTurn, toTurn);
     if (nodes.length === 0) {
+      // No summary exists — build a description from raw messages
       const messages = this.archive!.getMessages(normalizedSessionId, fromTurn, toTurn);
       if (messages.length === 0) return null;
       const preview = messages
@@ -740,6 +800,7 @@ export class LcmEngine {
       };
     }
 
+    // Use the deepest covering node
     const best = nodes[0]; // Already sorted by depth DESC
     return {
       summary: best.summary_text,
@@ -765,6 +826,7 @@ export class LcmEngine {
     return this.archive!.getMessages(normalizedSessionId, fromTurn, toTurn);
   }
 
+  /** Retrieve raw messages for a turn range (lossless expansion). */
   async expandContext(
     sessionId: string,
     fromTurn: number,
@@ -779,6 +841,7 @@ export class LcmEngine {
     const messages = this.archive!.getMessages(normalizedSessionId, fromTurn, toTurn);
     if (messages.length === 0) return [];
 
+    // Enforce the token budget while keeping the existing first/last shape.
     const tokenBudget = Math.max(0, Math.floor(maxTokens));
     if (tokenBudget === 0) return [];
     const totalTokens = messages.reduce(
@@ -837,6 +900,7 @@ export class LcmEngine {
   }
 
 
+  /** Get statistics about the LCM archive. */
   async getStats(sessionId?: string): Promise<{
     totalMessages: number;
     totalSummaryNodes: number;
@@ -867,28 +931,38 @@ export class LcmEngine {
     };
   }
 
+  /** Clear all LCM archive and summary state for one session. */
   async clearSession(sessionId: string, abortSignal?: AbortSignal): Promise<void> {
     if (!this.config.enabled || this.closed) return;
     const normalizedSessionId = normalizeLcmSessionId(sessionId);
     if (!normalizedSessionId) return;
     await this.ensureInitialized();
-    if (this.closed || !this.archive || !this.dag) return;
     await this.waitForSessionObserveIdle(normalizedSessionId, abortSignal);
     abortSignal?.throwIfAborted();
-    this.dag.deleteSession(normalizedSessionId);
-    this.archive.deleteSession(normalizedSessionId);
+    const { db, dag, archive } = this;
+    if (!db || !dag || !archive) return;
+    // A peer publishing a summary must see both halves of the clear or neither.
+    db.transaction(() => {
+      dag.deleteSession(normalizedSessionId);
+      archive.deleteSession(normalizedSessionId);
+    }).immediate();
   }
 
+  /** Clear all LCM archive and summary state without closing the engine. */
   async clearAll(abortSignal?: AbortSignal): Promise<void> {
     if (!this.config.enabled || this.closed) return;
     await this.ensureInitialized();
-    if (this.closed || !this.archive || !this.dag) return;
     await this.waitForObserveQueueIdle(abortSignal);
     abortSignal?.throwIfAborted();
-    this.dag.deleteAll();
-    this.archive.deleteAll();
+    const { db, dag, archive } = this;
+    if (!db || !dag || !archive) return;
+    db.transaction(() => {
+      dag.deleteAll();
+      archive.deleteAll();
+    }).immediate();
   }
 
+  /** Prune old data beyond retention period. */
   async prune(): Promise<{ messagesPruned: number; nodesPruned: number }> {
     if (!this.config.enabled) return { messagesPruned: 0, nodesPruned: 0 };
     await this.ensureInitialized();
@@ -902,6 +976,7 @@ export class LcmEngine {
     return { messagesPruned, nodesPruned };
   }
 
+  /** Close the database connection. */
   close(): void {
     this.closed = true;
     for (const timer of this.summarizeRetryTimers.values()) clearTimeout(timer);

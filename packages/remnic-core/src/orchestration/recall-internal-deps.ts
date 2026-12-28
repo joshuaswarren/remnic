@@ -14,7 +14,7 @@ import type { ObjectiveStateSearchResult } from "../objective-state.js";
 import type { IntentDebugSnapshot, QmdRecallSnapshot, QueryAwarePrefilter } from "../orchestrator.js";
 import type { CorpusReadOptions } from "../corpus-read-cancellation.js";
 import type { ProfilingCollector } from "../profiling.js";
-import type { GraphRecallExpandedEntry, IncludedMemory, LastRecallBudgetSummary, LastRecallStore, RecallHandleHistoryStore } from "../recall-state.js";
+import type { GraphRecallExpandedEntry, LastRecallBudgetSummary, LastRecallStore, RecallHandleHistoryStore } from "../recall-state.js";
 import type { RecallXraySnapshot } from "../recall-xray.js";
 import type { RerankCache } from "../rerank.js";
 import type { SearchBackend, SearchDegradation, SearchQueryOptions } from "../search/port.js";
@@ -32,7 +32,7 @@ import type { WorkProductLedgerSearchResult } from "../work-product-ledger.js";
 import type { GraphRecallExpansionOptions, GraphRecallExpansionResult, GraphRecallRankedResult, GraphRecallShadowComparison } from "./graph-recall-coordinator.js";
 import type { RecallRerankCoordinator, RecallResultPartitionSink } from "./recall-rerank-coordinator.js";
 import type { ArtifactRecallOptions } from "./recall-search-prefilter.js";
-import type { RecallSectionAppendOptions, RecallSectionBuckets } from "./recall-section-coordinator.js";
+import type { RecallSectionAppendOptions, RecallSectionAssembly, RecallSectionBuckets } from "./recall-section-coordinator.js";
 
 export interface RecallInternalDeps {
   readonly _recallWorkspaceOverrides: Map<string, string>;
@@ -61,6 +61,8 @@ export interface RecallInternalDeps {
     onDegradation?: (degradation: SearchDegradation) => void;
     /** Issue #680 — historical recall point in ms-since-epoch. */
     asOfMs?: number;
+    /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+    asOfTsMs?: number;
     requestingConnector?: string;
     /** #1952 state-view admission — resolved by the caller from config/override + change intent. */
     stateViewActive?: boolean;
@@ -101,18 +103,7 @@ export interface RecallInternalDeps {
   assembleRecallSections(
     sectionBuckets: RecallSectionBuckets,
     budgetOverride?: number,
-  ): {
-    sections: string[];
-    includedIds: string[];
-    omittedIds: string[];
-    truncated: boolean;
-    finalChars: number;
-    includedMemories: IncludedMemory[];
-    includedMemoryIds: string[];
-    includedMemoryPaths: string[];
-    includedMemoryNamespaces: Array<string | undefined>;
-    omittedMemoryIds: string[];
-  };
+  ): RecallSectionAssembly;
   boostSearchResults(
     results: QmdSearchResult[],
     _recallNamespaces: string[],
@@ -129,8 +120,12 @@ export interface RecallInternalDeps {
        * string at the input boundary (CLI / HTTP / MCP).
        */
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       /** #1952 state-view admission — see RecallSearchPipelineCoordinator. */
       stateViewActive?: boolean;
+      /** Forwarded to filterSearchResultsForRecall — drop hits with no loadable memory (set under an active rewind anchor: fail-closed). */
+      dropUnresolved?: boolean;
       requestingConnector?: string;
     },
   ): Promise<QmdSearchResult[]>;
@@ -198,7 +193,7 @@ export interface RecallInternalDeps {
   readonly fastLlmForRerank: {
     chatCompletion: (
       messages: Array<{ role: string; content: string }>,
-      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background" },
+      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background"; signal?: AbortSignal },
     ) => Promise<{ content: string } | null>;
   };
   fetchQmdMemoryResultsWithArtifactTopUp(
@@ -226,6 +221,8 @@ export interface RecallInternalDeps {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       deadlineAtMs?: number | null;
       abortSignal?: AbortSignal;
       dropUnresolved?: boolean;
@@ -329,6 +326,8 @@ export interface RecallInternalDeps {
     stateViewActive?: boolean;
     /** #1952 — historical recall pin (epoch ms); asOf-mode annotation. */
     asOfMs?: number;
+    /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+    asOfTsMs?: number;
   }): void;
   readonly qmd: SearchBackend;
   queueEvalShadowRecall(

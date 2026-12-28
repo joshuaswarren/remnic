@@ -12,10 +12,15 @@ import type { Orchestrator } from "../orchestrator.js";
 import { headerConnector, renderExtractionConversation, resolveSourceConnector } from "../source-agent-qualifier.js";
 import type { BufferDrainClaims, DrainLease } from "../storage/buffer-drain-claims.js";
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig } from "../types.js";
-import { ExtractionDrain } from "./extraction-drain.js";
+import { ExtractionDrain, SLICE_ENDED_REASON } from "./extraction-drain.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
+import { withDrainFactLockBudget } from "./fact-dedup-window.js";
 import { selfDeps } from "./self-deps.js";
 import { TurnIngestionCoordinator, type TurnIngestionDeps } from "./turn-ingestion.js";
+
+/** Bounds of one claim pass, see `StuckChunkPolicy`. The claim keeps its place in the rotation for the rest. */
+const MAX_CHUNK_FAILURES_IN_ROW = 3;
+const CLAIM_SLICE_MS = 10 * 60_000;
 
 export type DrainSessionStatus = "drained" | "deferred" | "failed" | "skipped";
 
@@ -45,6 +50,8 @@ const DENIED_SCOPE_REASONS: ReadonlySet<string> = new Set([
   // The resolved profile has no writable layer: the same current-policy
   // refusal family, surfaced from inside the shared runExtraction gate.
   "scope_profile_no_writable_layer",
+  // captureMode=explicit: ordinary buffered conversation turns never create
+  // memories; only deliberately accepted captures drain.
   "capture_mode_explicit",
 ]);
 
@@ -53,6 +60,8 @@ export interface BufferDrainRunnerOptions {
   ownerId: string;
   /** Lease lifetime in ms. The heartbeat keeps it alive while draining. */
   leaseMs?: number;
+  /** The pass ends at the first chunk boundary after this long. */
+  sliceMs?: number;
   /** Cancels the run at the next chunk boundary. */
   signal?: AbortSignal;
   /** Progress callback (per session, and per claim transition). */
@@ -84,14 +93,15 @@ export class ClaimBufferStorage implements BufferStorage {
     private readonly claims: BufferDrainClaims,
     private readonly key: string,
     private readonly ownerId: string,
-    entry: BufferEntryState
+    entry: BufferEntryState,
+    private readonly sessionKey = key
   ) {
     this.seen = entry;
   }
 
   async loadBuffer(): Promise<BufferState> {
     const entries: NonNullable<BufferState["entries"]> = Object.create(null);
-    entries[this.key] = {
+    entries[this.sessionKey] = {
       turns: this.seen.turns,
       retainedTurns: this.seen.retainedTurns,
       lastExtractionAt: this.seen.lastExtractionAt,
@@ -106,12 +116,13 @@ export class ClaimBufferStorage implements BufferStorage {
   }
 
   async saveBuffer(state: BufferState): Promise<void> {
-    const entry = state.entries?.[this.key];
+    // Whole-state fallback (the claim covers one session): persist the entry.
+    const entry = state.entries?.[this.sessionKey];
     await this.writeProgress(entry ?? { turns: [], lastExtractionAt: null, extractionCount: 0 });
   }
 
   async saveBufferSession(key: string, entry: BufferEntryState): Promise<void> {
-    if (key !== this.key) {
+    if (key !== this.sessionKey) {
       await this.claims.writeEntry(key, this.ownerId, entry, undefined);
       return;
     }
@@ -120,6 +131,7 @@ export class ClaimBufferStorage implements BufferStorage {
 
   private async writeProgress(entry: BufferEntryState): Promise<void> {
     await this.claims.writeEntry(this.key, this.ownerId, entry, this.seen);
+    // Copy the lists: the buffer keeps mutating its own arrays after a save.
     this.seen = { ...entry, turns: [...entry.turns], retainedTurns: entry.retainedTurns ? [...entry.retainedTurns] : undefined };
   }
 
@@ -159,7 +171,7 @@ async function loadClaimedSession(
   key: string
 ): Promise<
   | { kind: "notClaimed"; notClaimed: DrainSessionOutcome }
-  | { kind: "claimed"; claim: { entry: BufferEntryState }; turnsAtStart: number }
+  | { kind: "claimed"; claim: { entry: BufferEntryState; overflowSessionKey?: string }; turnsAtStart: number }
 > {
   const claim = await claims.load(key);
   if (!claim) {
@@ -230,6 +242,10 @@ function assembleOutcome(
   return outcome;
 }
 
+/** Ack an EMPTY claim. The ack verdict is the truth: live ingress can merge
+ *  between the empty read and the ack — a not_empty ack means pending work
+ *  exists; reload it, release OUR lease, report deferred, never a false
+ *  drained. */
 async function ackEmptyClaim(
   claims: BufferDrainClaims,
   key: string,
@@ -270,6 +286,9 @@ function startLeaseHeartbeat(
           if (state === "lost") abort.abort(new Error(`buffer drain: lease lost for session ${key}`));
         })
         .catch((err: Error) => {
+          // A heartbeat that cannot be renewed is a lease that cannot be held:
+          // stop this run cleanly at the next chunk boundary (the next run
+          // resumes it).
           abort.abort(new Error(`buffer drain: lease heartbeat failed for session ${key}: ${describeError(err)}`));
         });
     },
@@ -285,13 +304,19 @@ function buildClaimExecution(
   claims: BufferDrainClaims,
   key: string,
   ownerId: string,
-  claim: { entry: BufferEntryState }
+  claim: { entry: BufferEntryState; overflowSessionKey?: string },
+  sliceEndMs: number,
+  finishedParts: Set<string>
 ): ClaimDrainExecution {
-  const claimBuffer = new SmartBuffer(orchestrator.config, new ClaimBufferStorage(claims, key, ownerId, claim.entry));
+  const claimBuffer = new SmartBuffer(
+    orchestrator.config, new ClaimBufferStorage(claims, key, ownerId, claim.entry, claim.overflowSessionKey)
+  );
   const isolatedRun = orchestrator.extractionRunCoordinatorForBuffer(claimBuffer);
   const coordinator = new TurnIngestionCoordinator(selfDeps<TurnIngestionDeps>(orchestrator));
   const config = orchestrator.config;
   const ingestionDeps = selfDeps<TurnIngestionDeps>(orchestrator);
+  // No-drop: a repeatedly failing chunk stays in the claim as durable
+  // retryable backlog — never side-filed, never counted as processed.
   const executionDrain = new ExtractionDrain(
     {
       config: {
@@ -301,6 +326,11 @@ function buildClaimExecution(
         extractionChunkDropAfterFailures: config.extractionChunkDropAfterFailures,
       },
       extractionWindowBudgetChars: () => ingestionDeps.extractionWindowBudgetChars?.() ?? Number.POSITIVE_INFINITY,
+      // Render-exact chunk sizing: the model clamp bounds the CONVERSATION
+      // (truncateLocalExtractionConversation), so measure exactly that —
+      // with the SAME source-classification gate extract() applies when it
+      // prepends the connector header (header margin included when the
+      // engine would render it).
       measureRenderedTurns: (turns) => {
         const sourceConnector = resolveMemoryLifecycleCapabilities(config).extractionScopeClassification
           ? resolveSourceConnector(turns)
@@ -310,11 +340,11 @@ function buildClaimExecution(
           headerConnector(sourceConnector)
         ).conversation.length;
       },
-      runExtraction: (turns, runOptions) => isolatedRun.runExtraction(turns, runOptions),
+      runExtraction: (turns, runOptions) => withDrainFactLockBudget(() => isolatedRun.runExtraction(turns, runOptions)),
       getStorage: () => ingestionDeps.getStorage(),
       buffer: claimBuffer,
     },
-    { dropFailedChunks: false }
+    { dropFailedChunks: false, stuckChunks: { maxFailuresInRow: MAX_CHUNK_FAILURES_IN_ROW, sliceEndMs, finishedParts } }
   );
   return { claimBuffer, coordinator, executionDrain };
 }
@@ -329,6 +359,8 @@ function planOptionForGroup(group: ExtractionScopeGroup): GroupPlanOption {
   return {};
 }
 
+/** captureMode=explicit: ordinary buffered conversation turns never create
+ *  memories — only deliberately accepted captures drain. */
 function explicitModeDenied(group: ExtractionScopeGroup, config: PluginConfig): boolean {
   return shouldSkipImplicitExtraction(config) && !group.turns.some((turn) => turn.acceptedCapture === true);
 }
@@ -345,6 +377,7 @@ interface ScopeDrainContext {
   claimBuffer: SmartBuffer;
   coordinator: TurnIngestionCoordinator;
   executionDrain: ExtractionDrain;
+  sliceEndMs: number;
   turns: BufferTurn[];
 }
 
@@ -361,6 +394,13 @@ async function drainScopeGroups(
   let groupError: DrainExtractionError | undefined;
   for (const group of groupTurnsByExtractionScope(ctx.turns)) {
     if (ctx.signal.aborted) break;
+    if (groupOutcomes.length > 0 && Date.now() >= ctx.sliceEndMs) {
+      groupOutcomes.push({
+        turns: group.turns.length,
+        result: { status: "skipped", reason: SLICE_ENDED_REASON, persistedCount: 0, durableOutputCount: 0 },
+      });
+      break;
+    }
     if (explicitModeDenied(group, ctx.config)) {
       log.warn(
         `buffer drain: session ${ctx.key} denied capture_mode_explicit (${group.turns.length} ordinary turn(s) retained)`
@@ -378,6 +418,10 @@ async function drainScopeGroups(
       done = true;
       settleGate.resolve({ cause, result });
     };
+    // Settlement and callback EXIT are tracked separately: the lease is
+    // released only after BOTH the queued closure settled and fully exited
+    // (an abort settles through its listener while the closure may still be
+    // persisting).
     const exited = Promise.withResolvers<void>();
     void ctx.coordinator
       .queueBufferedExtraction(group.turns, "trigger_mode", {
@@ -387,6 +431,8 @@ async function drainScopeGroups(
         skipDedupeCheck: true,
         skipCharThreshold: true,
         skipUserTurnThreshold: true,
+        // Automatic background work yields to fail-closed foreground flushes
+        // (preemptRunning), same as the live trigger path.
         preemptable: true,
         abortSignal: ctx.signal,
         writeNamespaceOverride: group.writeNamespaceOverride,
@@ -400,6 +446,9 @@ async function drainScopeGroups(
     const [verdict] = await Promise.all([settleGate.promise, exited.promise]);
     const settled = verdict;
     if (settled.cause !== undefined) {
+      // SAFETY: settle captures whatever the queued closure rejected with;
+      // every drain rejection site throws Error values, and a rejection is
+      // always a DrainExtractionError in this path.
       groupError = settled.cause as Error;
       break;
     }
@@ -527,9 +576,11 @@ async function runClaimDrain(
     claims: BufferDrainClaims;
     key: string;
     ownerId: string;
+    overflowSessionKey?: string;
     claimBuffer: SmartBuffer;
     coordinator: TurnIngestionCoordinator;
     executionDrain: ExtractionDrain;
+    sliceEndMs: number;
     turns: BufferTurn[];
     turnsAtStart: number;
     config: PluginConfig;
@@ -538,27 +589,41 @@ async function runClaimDrain(
   options: BufferDrainRunnerOptions,
   heartbeat: NodeJS.Timeout
 ): Promise<DrainSessionOutcome> {
+  // Reconcile only identities recorded as durably extracted under this
+  // owner's claim lease. The claim lock is released before entering the live
+  // buffer mutation queue, preserving the buffer→claim lock order used by
+  // concurrent ingress saves.
   const reconcileDrainedTurns = async (): Promise<void> => {
+    if (ctx.overflowSessionKey !== undefined) return; // No live copy; never subtract matching live occurrences.
     const drained = await ctx.claims.drainedTurnsForOwner(ctx.key, ctx.ownerId);
     if (drained !== null) await ctx.orchestrator.buffer.save({ key: ctx.key, drained });
   };
 
+  // An emptied claim acks here: the ack verdict is the truth (drained), or
+  // live ingress merged between the read and the ack — deferred, source kept.
   if (ctx.turns.length === 0) {
     await reconcileDrainedTurns();
     const outcome = await ackEmptyClaim(ctx.claims, ctx.key, ctx.ownerId, ctx.turnsAtStart);
     options.onEvent?.({ type: "session_finished", key: ctx.key, outcome });
     return outcome;
   }
-  const { groupOutcomes, groupError } = await drainScopeGroups(ctx);
+  // Only the storage/lease boundary uses a segment's physical key. Extraction,
+  // same-session queue exclusion, attribution and policy use the original key.
+  const { groupOutcomes, groupError } = await drainScopeGroups({ ...ctx, key: ctx.overflowSessionKey ?? ctx.key });
   await reconcileDrainedTurns();
-  const remaining = await ctx.claims.load(ctx.key);
+  // Heartbeat cleared on EVERY exit path: a rejected drain must not keep
+  // renewing the lease forever (cleared in the caller's finally).
+  // Counting what is left must not re-parse a claim that can be hundreds of MB; a zero here is only a
+  // proposal, the ack inside settleDrainVerdict is still the truth.
+  const remainingTurns =
+    (await ctx.claims.pendingTurnCountIfCached(ctx.key)) ?? pendingTurnCount((await ctx.claims.load(ctx.key))?.entry);
   const { status, reason, turnsRemaining } = await settleDrainVerdict(
     ctx.claims,
     ctx.key,
     ctx.ownerId,
     groupOutcomes,
     groupError,
-    pendingTurnCount(remaining?.entry)
+    remainingTurns
   );
   const outcome = assembleOutcome(
     ctx.key,
@@ -573,8 +638,12 @@ async function runClaimDrain(
 }
 
 export class BufferDrainRunner {
+  /** Per claim: the extracted parts of split turns it still holds. In memory only: a restart extracts them again. */
+  private readonly finishedParts = new Map<string, Set<string>>();
+
   constructor(private readonly orchestrator: Orchestrator) {}
 
+  /** The claim store of this orchestrator's memory root. */
   get claims(): BufferDrainClaims {
     return this.orchestrator.storage.bufferDrainClaims();
   }
@@ -591,6 +660,7 @@ export class BufferDrainRunner {
     const { claim, turnsAtStart } = claimed;
     options.onEvent?.({ type: "session_started", key, turns: turnsAtStart });
 
+    // Take the lease unless this drainer already holds it.
     const busy = await adoptLease(claims, key, options.ownerId, leaseMs);
     if (busy !== null) {
       const outcome = busy;
@@ -598,17 +668,27 @@ export class BufferDrainRunner {
       return outcome;
     }
 
+    // The claim is the buffer for this run: every successful chunk is removed
+    // from it, so a kill leaves exactly the un-extracted turns.
+    const finishedParts = this.finishedParts.get(key) ?? new Set<string>();
+    // One end time for the whole claim: its scope groups share the slice.
+    const sliceEndMs = Date.now() + (options.sliceMs ?? CLAIM_SLICE_MS);
     const { claimBuffer, coordinator, executionDrain } = buildClaimExecution(
       this.orchestrator,
       claims,
       key,
       options.ownerId,
-      claim
+      claim,
+      sliceEndMs,
+      finishedParts
     );
     await claimBuffer.load();
 
+    // The claim's turns (retained first, like the live buffer's order).
     const turns = [...(claim.entry.retainedTurns ?? []), ...claim.entry.turns];
 
+    // A lost lease means another drainer took the claim: stop instead of
+    // writing progress into a claim this run no longer owns.
     const abort = new AbortController();
     const signal = drainAbortSignal(options.signal, abort);
     const heartbeat = startLeaseHeartbeat(claims, key, options.ownerId, leaseMs, abort);
@@ -619,9 +699,11 @@ export class BufferDrainRunner {
           claims,
           key,
           ownerId: options.ownerId,
+          overflowSessionKey: claim.overflowSessionKey,
           claimBuffer,
           coordinator,
           executionDrain,
+          sliceEndMs,
           turns,
           turnsAtStart,
           config: this.orchestrator.config,
@@ -632,6 +714,8 @@ export class BufferDrainRunner {
       );
     } finally {
       clearInterval(heartbeat);
+      if (finishedParts.size > 0) this.finishedParts.set(key, finishedParts);
+      else this.finishedParts.delete(key);
     }
   }
 

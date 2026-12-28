@@ -32,7 +32,7 @@
       "packages/remnic-core/src/access-recall-surface.ts": 1412,
       "packages/remnic-core/src/access-service.ts": 5910,
       "packages/remnic-core/src/briefing.ts": 1494,
-      "packages/remnic-core/src/capabilities.ts": 1292,
+      "packages/remnic-core/src/capabilities.ts": 1296,
       "packages/remnic-core/src/cli.ts": 9428,
       "packages/remnic-core/src/coding/codegraph-runtime.ts": 1311,
       "packages/remnic-core/src/compounding/engine.ts": 1722,

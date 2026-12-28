@@ -52,5 +52,3 @@ export class CommittedWriteFinalization {
     }
   }
 }
-
-export type ArgsAfterFinalization<Params> = Params extends [CommittedWriteFinalization, ...infer Rest] ? Rest : never;

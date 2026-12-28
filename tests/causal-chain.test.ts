@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -380,6 +380,118 @@ test("stitchCausalChain serializes concurrent index updates", async () => {
   const destinations = new Set(Object.values(index.edges).map((edge) => edge.toTrajectoryId));
   assert.ok(destinations.has("traj-new-a"));
   assert.ok(destinations.has("traj-new-b"));
+});
+
+// ─── Chain index recovery ────────────────────────────────────────────────────
+
+async function recordAuthTrajectory(memoryDir: string): Promise<void> {
+  await recordCausalTrajectory({
+    memoryDir,
+    record: {
+      schemaVersion: 1,
+      trajectoryId: "traj-old",
+      recordedAt: new Date(Date.now() - 3_600_000).toISOString(),
+      sessionKey: "session-1",
+      goal: "Fix authentication error handling in login flow",
+      actionSummary: "Added try-catch blocks to login handler",
+      observationSummary: "Errors now caught but not reported to user",
+      outcomeKind: "partial",
+      outcomeSummary: "Error handling works but needs user-facing messages",
+      followUpSummary: "Add user-facing error messages to authentication flow",
+      entityRefs: ["module:auth", "repo:main"],
+      tags: ["auth", "error-handling"],
+    },
+  });
+}
+
+async function stitchFollowUp(memoryDir: string, trajectoryId: string, sessionKey: string): Promise<CausalEdge> {
+  const [edge] = await stitchCausalChain({
+    memoryDir,
+    newTrajectory: {
+      schemaVersion: 1,
+      trajectoryId,
+      recordedAt: new Date().toISOString(),
+      sessionKey,
+      goal: "Add user-facing error messages to authentication flow",
+      actionSummary: "Created error message components for login page",
+      observationSummary: "Error messages display correctly",
+      outcomeKind: "success",
+      outcomeSummary: "Authentication flow now shows proper error messages",
+      entityRefs: ["module:auth", "repo:main"],
+      tags: ["auth", "error-handling", "ux"],
+    },
+    config: { lookbackDays: 7, minScore: 1.0, maxEdgesPerTrajectory: 3 },
+  });
+  assert.ok(edge, `stitch for ${trajectoryId} writes an edge`);
+  return edge;
+}
+
+test("a torn chain index is rebuilt from the edge files and the next stitch keeps every edge", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-chain-torn-"));
+  const chainsDir = resolveChainsDir(memoryDir);
+  await recordAuthTrajectory(memoryDir);
+  const first = await stitchFollowUp(memoryDir, "traj-new-a", "session-2");
+  const indexPath = path.join(chainsDir, "chain-index.json");
+  const bytes = await readFile(indexPath);
+  await writeFile(indexPath, bytes.subarray(0, Math.floor(bytes.length / 2)));
+
+  assert.deepEqual(Object.keys((await readChainIndex(chainsDir)).edges), [first.edgeId]);
+
+  const second = await stitchFollowUp(memoryDir, "traj-new-b", "session-3");
+  const index = await readChainIndex(chainsDir);
+  const expected = [first.edgeId, second.edgeId].sort();
+  assert.deepEqual(Object.keys(index.edges).sort(), expected);
+  assert.deepEqual([...(index.outgoing["traj-old"] ?? [])].sort(), expected);
+});
+
+test("a missing chain index is rebuilt from edge files written before it", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-chain-missing-"));
+  const chainsDir = resolveChainsDir(memoryDir);
+  await recordAuthTrajectory(memoryDir);
+  const edge = await stitchFollowUp(memoryDir, "traj-new-a", "session-2");
+  await rm(path.join(chainsDir, "chain-index.json"));
+
+  const index = await readChainIndex(chainsDir);
+
+  // Compared as persisted: validateCausalEdge sets an explicit `metadata: undefined`.
+  assert.deepEqual(JSON.parse(JSON.stringify(index.edges[edge.edgeId])), edge);
+  assert.deepEqual(index.incoming["traj-new-a"], [edge.edgeId]);
+});
+
+test("an index rebuild skips an unreadable edge file and keeps the valid ones", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-chain-bad-edge-"));
+  const chainsDir = resolveChainsDir(memoryDir);
+  await recordAuthTrajectory(memoryDir);
+  const edge = await stitchFollowUp(memoryDir, "traj-new-a", "session-2");
+  await rm(path.join(chainsDir, "chain-index.json"));
+  await mkdir(path.join(chainsDir, "edges", "2026-01-01"), { recursive: true });
+  await writeFile(path.join(chainsDir, "edges", "2026-01-01", "edge-torn.json"), '{"schemaVersion": 1, "edgeId');
+
+  const index = await readChainIndex(chainsDir);
+
+  assert.deepEqual(Object.keys(index.edges), [edge.edgeId]);
+});
+
+test("an index rebuild fails instead of returning an empty index when the edge files cannot be listed", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-chain-unlistable-"));
+  const chainsDir = resolveChainsDir(memoryDir);
+  await mkdir(chainsDir, { recursive: true });
+  await writeFile(path.join(chainsDir, "edges"), "not a directory");
+
+  await assert.rejects(readChainIndex(chainsDir), { code: "ENOTDIR" });
+});
+
+test("an index rebuild refuses a symlinked edges directory instead of importing its edges", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-chain-symlink-"));
+  const chainsDir = resolveChainsDir(memoryDir);
+  await recordAuthTrajectory(memoryDir);
+  await stitchFollowUp(memoryDir, "traj-new-a", "session-2");
+  const foreignEdges = path.join(memoryDir, "foreign-edges");
+  await rename(path.join(chainsDir, "edges"), foreignEdges);
+  await symlink(foreignEdges, path.join(chainsDir, "edges"));
+  await rm(path.join(chainsDir, "chain-index.json"));
+
+  await assert.rejects(readChainIndex(chainsDir), /symlinked edges directory/);
 });
 
 test("stitchCausalChain skips same-session trajectories", async () => {

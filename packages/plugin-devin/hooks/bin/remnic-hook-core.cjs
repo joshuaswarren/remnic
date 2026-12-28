@@ -35,6 +35,7 @@ const http = require("http");
 const https = require("https");
 const { execFileSync, spawn, spawnSync } = require("child_process");
 
+// The detached observe worker re-spawns the HOST WRAPPER (not this core) so
 // it re-enters through the same per-host config. When the core is required
 // by a wrapper, `require.main` is the wrapper's module.
 const ENTRY_FILE = (require.main && require.main.filename) || __filename;
@@ -47,6 +48,7 @@ function run(config) {
   const LOG_FILES = config.logFiles;
   const LOG_TAGS = config.logTags;
   const DEFAULT_LOG_FILE = config.defaultLogFile;
+  // Host-configured project-directory env var (e.g. "AGY_PROJECT_DIR" for
   // agy, "DEVIN_PROJECT_DIR" for Devin). The active host's variable wins so
   // a stray cross-host variable cannot reroute another host's recall; the
   // shared fallbacks below only apply when the host's own variable is unset.
@@ -54,6 +56,7 @@ function run(config) {
 
   const HOME = process.env.HOME || process.env.USERPROFILE || os.homedir();
 
+  // Daemon base URL resolution (issue #1571 — remote/network parity with
   // @remnic/plugin-pi's `remnicDaemonUrl`). A full REMNIC_DAEMON_URL
   // (e.g. "http://host.tailnet:4318" or "https://remnic.internal:443")
   // takes precedence and lets a host talk to a shared central daemon over
@@ -64,6 +67,7 @@ function run(config) {
   const HOST = process.env.REMNIC_HOST || process.env.ENGRAM_HOST || "127.0.0.1";
   const PORT = process.env.REMNIC_PORT || process.env.ENGRAM_PORT || "4318";
 
+  // Parse once. `protocol` is "http:" or "https:" so https.request is selected
   // for TLS daemons (common for remote/private deployments behind a proxy).
   //
   // An EXPLICIT but invalid REMNIC_DAEMON_URL (missing scheme, typo, e.g.
@@ -74,17 +78,29 @@ function run(config) {
   // operator fixes the URL rather than debugging silent cross-store writes
   // (#1571 review).
   let DAEMON_CONFIG_ERROR = "";
-  const DAEMON_URL = (function resolveDaemonUrl() {
+  let DAEMON_URL = (function resolveDaemonUrl() {
     if (RAW_DAEMON_URL) {
       try {
         const parsed = new URL(RAW_DAEMON_URL);
+        // Require an explicit scheme — a bare "host:4318" parses with
         // protocol "host:" and would otherwise silently route to localhost.
         if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed;
       } catch {
         /* handled below */
       }
+      // RAW_DAEMON_URL can carry credentials or query tokens (a pasted URL
+      // with secrets); log protocol+hostname only, never the raw value — it
+      // reaches stderr AND the host model context via additionalContext.
+      let redacted = "<unparseable URL>";
+      try {
+        const rp = new URL(RAW_DAEMON_URL);
+        redacted = `${rp.protocol}//${rp.hostname}${rp.port ? ":" + rp.port : ""}`;
+      } catch {
+        const scheme = /^\s*([a-z][a-z0-9+.-]*):/i.exec(RAW_DAEMON_URL);
+        if (scheme) redacted = `${scheme[1]}://<unparseable>`;
+      }
       DAEMON_CONFIG_ERROR =
-        'REMNIC_DAEMON_URL="' + RAW_DAEMON_URL + '" is not a valid http(s) URL — ' +
+        'REMNIC_DAEMON_URL=' + redacted + ' is not a valid http(s) URL — ' +
         "daemon disabled (recall/observe/flush will no-op). Set a valid " +
         "http(s):// URL or unset REMNIC_DAEMON_URL to use REMNIC_HOST/REMNIC_PORT.";
       if (process.env.REMNIC_HOOK_QUIET !== "1") {
@@ -99,31 +115,51 @@ function run(config) {
     }
   })();
 
+  // Base path from the daemon URL (for reverse-proxy subpath mounts, e.g.
   // REMNIC_DAEMON_URL=http://gw/remnic). Mirrors plugin-pi's daemon-URL +
   // route concatenation — without this, a path-qualified base URL has its
   // prefix silently dropped and requests hit the host root (#1571 review).
   // Trailing slashes are stripped so "/remnic/" + "/engram/v1/observe"
   // becomes "/remnic/engram/v1/observe"; a bare root ("/") yields "".
-  const DAEMON_BASE_PATH = DAEMON_URL ? DAEMON_URL.pathname.replace(/\/+$/, "") : "";
+  let DAEMON_BASE_PATH = DAEMON_URL ? DAEMON_URL.pathname.replace(/\/+$/, "") : "";
 
   // URL.hostname keeps the brackets on IPv6 literals ("[::1]"); Node's
   // http(s).request options.hostname does not accept them, so strip them
   // once here for every request path below.
-  const DAEMON_HOSTNAME = DAEMON_URL
+  let DAEMON_HOSTNAME = DAEMON_URL
     ? DAEMON_URL.hostname.replace(/^\[|\]$/g, "")
     : "";
 
-  // cleartext. Remote-daemon-over-http is a supported deployment shape
-  // (trusted LAN/Tailscale), so this warns rather than refuses — but the
-  // operator should see the exposure once per hook invocation batch.
+  // Plain-http daemon URLs to non-loopback hosts send the bearer token AND
+  // the observe/recall bodies cleartext. The MCP proxy refuses this outright
+  // unless REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1; the hook must not be the loose
+  // link, so it now fails closed the same way: daemon disabled (recall/
+  // observe/flush no-op) with the opt-in named, warn-and-proceed only when
+  // the opt-in is explicitly set. Migration: switch REMNIC_DAEMON_URL to
+  // https:// or a loopback address, or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1
+  // in the host session's environment on a trusted network.
   if (DAEMON_URL && DAEMON_URL.protocol === "http:" && !isLoopbackHost(DAEMON_HOSTNAME)) {
-    if (process.env.REMNIC_HOOK_QUIET !== "1") {
-      try {
-        process.stderr.write(
-          `[${PROG_NAME}] REMNIC_DAEMON_URL uses plain http:// to a non-loopback host; ` +
-            "the bearer token will be sent cleartext — prefer https:// for remote daemons.\n",
-        );
-      } catch {}
+    if (process.env.REMNIC_MCP_ALLOW_CLEARTEXT_HTTP === "1") {
+      if (process.env.REMNIC_HOOK_QUIET !== "1") {
+        try {
+          process.stderr.write(
+            `[${PROG_NAME}] REMNIC_DAEMON_URL uses plain http:// to a non-loopback host; ` +
+              "the bearer token will be sent cleartext because REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 is set.\n",
+          );
+        } catch {}
+      }
+    } else {
+      DAEMON_URL = null;
+      DAEMON_BASE_PATH = "";
+      DAEMON_HOSTNAME = "";
+      DAEMON_CONFIG_ERROR =
+        'REMNIC_DAEMON_URL uses plain http:// to a non-loopback host — daemon disabled ' +
+        "(recall/observe/flush will no-op) because the bearer token would travel cleartext. " +
+        "Migration: use https:// or a loopback address (http://localhost / http://127.0.0.x), " +
+        "or set REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1 on a trusted network.";
+      if (process.env.REMNIC_HOOK_QUIET !== "1") {
+        try { process.stderr.write(`[${PROG_NAME}] ${DAEMON_CONFIG_ERROR}\n`); } catch {}
+      }
     }
   }
 
@@ -131,20 +167,69 @@ function run(config) {
     const h = (hostname || "").toLowerCase();
     if (h === "localhost") return true;
     if (h === "::1") return true;
-    return /^127(?:\.\d{1,3}){3}$/.test(h);
+    // IPv4-mapped IPv6: Node's URL parser normalizes [::ffff:127.0.0.1] to
+    // [::ffff:7f00:1], so classify by the embedded IPv4 in either its dotted
+    // or hex form. "::" (unspecified) is deliberately NOT loopback — dialing
+    // it means "any interface", which can leave the host.
+    const mapped = /^::ffff:(.+)$/.exec(h);
+    if (mapped) return isIPv4LoopbackText(mapped[1]);
+    return isIPv4LoopbackText(h);
   }
 
+  function isIPv4LoopbackText(s) {
+    if (/^127(?:\.\d{1,3}){3}$/.test(s)) return true;
+    // Hex pair form ("7f00:1"): the high 16-bit group carries the first two
+    // bytes of the embedded IPv4.
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(s);
+    if (hex) return parseInt(hex[1], 16) >>> 8 === 127;
+    return false;
+  }
+
+  // Internal re-entrant mode: post-tool-observe spawns a detached copy of
   // itself so the (slow) observe runs in the background and never blocks the
   // host past the short PostToolUse timeout — mirroring the original
   // `( … ) & disown`.
   const OBSERVE_WORKER = "__observe-worker__";
 
+  const envInt = (name, fallback) => {
+    const raw = process.env[name];
+    const n = raw != null && raw !== "" ? Number.parseInt(raw, 10) : fallback;
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+
+  // Per-POST body budget for /engram/v1/observe (#10689). The daemon's
+  // readJsonBody rejects bodies past server.maxBodyBytes (default 128 KiB)
+  // with 413; batch well under it and leave room for the JSON envelope.
+  const OBSERVE_MAX_BODY_BYTES = 96 * 1024;
+  // The daemon's readJsonBody cap is server-configured (server.maxBodyBytes,
+  // default 128 KiB). REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES pins the real
+  // limit; when it is unset the worker LEARNS the cap from 413 responses and
+  // tries each oversized message solo once before dropping it, so a daemon
+  // configured wider than the default still receives the archival data.
+  const OBSERVE_HARD_BODY_BYTES = envInt("REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES", 128 * 1024);
+  const _obsHardRaw = process.env.REMNIC_OBSERVE_SERVER_MAX_BODY_BYTES;
+  const OBSERVE_BODY_LIMIT_PINNED =
+    _obsHardRaw != null &&
+    _obsHardRaw !== "" &&
+    Number.isFinite(Number.parseInt(_obsHardRaw, 10)) &&
+    Number.parseInt(_obsHardRaw, 10) > 0;
+  // One aggregate budget for the whole batch drain (the pre-batching bound
+  // was a single ≤120s POST). Per-batch timeouts clip to what remains so the
+  // session lock is released inside the SessionEnd handoff window.
+  const OBSERVE_DRAIN_BUDGET_MS = envInt("REMNIC_OBSERVE_DRAIN_BUDGET_MS", 110000);
+  // Rate-limited (429) drains hand off to a detached retry that waits OUTSIDE
+  // the session lock, then reacquires and resumes from the saved cursor.
+  const OBSERVE_RATE_LIMIT_DELAY_MS = envInt("REMNIC_OBSERVE_RATE_LIMIT_DELAY_MS", 30000);
+  const OBSERVE_RETRY_MAX = envInt("REMNIC_OBSERVE_RETRY_MAX", 2);
+
+  // Detached worker that retries the SessionEnd tail drain after lock
   // contention. The foreground session-end hook gives up after ~5s so the
   // host is never blocked; this worker waits longer for a still-running
   // observe worker to release the session lock, then performs the same
   // drain + cursor cleanup.
   const SESSION_END_DRAIN = "__session-end-drain__";
 
+  // Lock-wait budget (100ms each → ~120s) for the detached session-end
   // drain: an in-flight observe worker's /engram/v1/observe can take up to
   // 120s, so the drain waits roughly that long before giving up and leaving
   // cursor state for the stale-lock reaper.
@@ -152,6 +237,7 @@ function run(config) {
   const _sedParsed = _sedRaw != null && _sedRaw !== "" ? Number.parseInt(_sedRaw, 10) : 1200;
   const SESSION_END_DRAIN_LOCK_RETRIES = Number.isFinite(_sedParsed) && _sedParsed >= 0 ? _sedParsed : 1200;
 
+  // PreCompact tail-drain lock-wait budget (100ms each → ~15s). Bounds how
   // long handlePreCompact waits for a detached PostToolUse observe worker
   // (whose own /observe can run up to 120s) to release the session lock
   // before skipping the drain+flush. 15s covers a typical observe round-trip
@@ -159,6 +245,7 @@ function run(config) {
   // left for the next cycle rather than blocking compaction indefinitely.
   const _pcRaw = process.env.REMNIC_PRECOMPACT_LOCK_RETRIES;
   const _pcParsed = _pcRaw != null && _pcRaw !== "" ? Number.parseInt(_pcRaw, 10) : 150;
+  // 0 is honored (immediate busy-skip); NaN/negative falls back to the 150 default.
   const PRECOMPACT_LOCK_RETRIES = Number.isFinite(_pcParsed) && _pcParsed >= 0 ? _pcParsed : 150;
 
   function makeLogger(event) {
@@ -186,6 +273,7 @@ function run(config) {
   }
 
   function readStdin() {
+    // Always read the real stdin. The foreground hook gets its payload from
     // the host on fd 0; the detached observe worker gets it from the pipe the
     // foreground writes. We deliberately do NOT consult an env var here — an
     // inherited REMNIC_HOOK_INPUT in the parent environment would otherwise
@@ -230,6 +318,7 @@ function run(config) {
     }
   }
 
+  // ── engram → remnic migration (CLAUDE.md rule #9) ──────────────────────────
   function ensureMigrated() {
     try {
       if (fs.existsSync(path.join(HOME, ".remnic", ".migrated-from-engram"))) return;
@@ -292,6 +381,8 @@ function run(config) {
     return false;
   }
 
+  // ── token resolution (per-plugin token store, then env) ────────────────────
+  // Env precedence is primary-before-legacy per AGENTS.md §9: the two current
   // names (OPENCLAW_REMNIC_ACCESS_TOKEN, REMNIC_AUTH_TOKEN) before the two
   // legacy aliases (OPENCLAW_ENGRAM_ACCESS_TOKEN, ENGRAM_AUTH_TOKEN), so a
   // stale leftover from a pre-rename install cannot outrank the credential
@@ -310,6 +401,7 @@ function run(config) {
         const store = JSON.parse(fs.readFileSync(file, "utf8"));
         const tokens = Array.isArray(store.tokens) ? store.tokens : [];
         const byConnector = (c) => tokens.find((t) => t && t.connector === c);
+        // Two-pass precedence, host priority first: all connector-keyed
         // lookups in TOKEN_CONNECTORS order, then the same order against the
         // legacy flat store keys.
         let tok = "";
@@ -342,6 +434,7 @@ function run(config) {
     );
   }
 
+  // ── HTTP helpers — return a real success signal (2xx) so callers can decide
   // whether to advance/clear the cursor (fixes the data-loss bug in #1442).
   //
   // All requests route through the parsed DAEMON_URL (#1571), so a host can
@@ -370,6 +463,7 @@ function run(config) {
 
   function httpPost(urlPath, token, bodyObj, timeoutMs) {
     if (DAEMON_URL === null) {
+      // Explicit-but-invalid REMNIC_DAEMON_URL — disabled, fail open (see
       // resolveDaemonUrl). Callers treat this like a dead daemon.
       return Promise.resolve({ ok: false, status: 0, body: "" });
     }
@@ -394,6 +488,13 @@ function run(config) {
           port: DAEMON_URL.port || (DAEMON_URL.protocol === "https:" ? 443 : 80),
           path: DAEMON_BASE_PATH + urlPath,
           method: "POST",
+          // Never pool this socket: a daemon that rejects a body mid-read
+          // (413) answers early and must close the connection, and the
+          // keep-alive agent can hand that dying socket to the very next
+          // batch POST — which then fails without a response and wedges the
+          // drain on its saved cursor. One connection per post keeps a
+          // rejected batch from poisoning its successor.
+          agent: false,
           headers: {
             Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
@@ -423,6 +524,7 @@ function run(config) {
     });
   }
 
+  // `token` is the caller's already-resolved credential, NOT a second
   // resolveToken() call: the probe must authenticate with the exact bearer
   // the operation it gates will send. Re-resolving could pick up a rotated
   // tokens.json (or an inherited REMNIC_HOOK_TOKEN the foreground handlers
@@ -451,6 +553,9 @@ function run(config) {
           port: DAEMON_URL.port || (DAEMON_URL.protocol === "https:" ? 443 : 80),
           path: DAEMON_BASE_PATH + path,
           method: "GET",
+          // Same unpooled transport as httpPost: a pooled socket the daemon
+          // closed after an early rejection would fail this probe closed.
+          agent: false,
           headers,
         },
         (res) => {
@@ -470,6 +575,7 @@ function run(config) {
     });
   }
 
+  // ── git coding-context (mirrors @remnic/core git-context.ts) ───────────────
   function git(args, cwd) {
     try {
       return execFileSync("git", args, {
@@ -548,6 +654,7 @@ function run(config) {
     }
   }
 
+  // ── transcript parsing ─────────────────────────────────────────────────────
   // JSONL hosts (Claude Code, Codex): one JSON object per line with
   // {type:"user"|"assistant", message:{role, content}}.
   function parseJsonlTranscript(transcriptPath) {
@@ -702,8 +809,10 @@ function run(config) {
     return "";
   }
 
+  // Hosts that omit cwd from the hook payload still export a project-dir
   // env var (Devin: DEVIN_PROJECT_DIR; Claude Code compat: CLAUDE_PROJECT_DIR;
   // Antigravity: AGY_PROJECT_DIR).
+  // Hosts that omit cwd from the hook payload still export a project-dir
   // env var. The active host's variable (config.projectDirEnv) wins; the
   // shared fallbacks preserve the pre-existing hosts' behavior when the
   // host's own variable is unset. AGY_PROJECT_DIR is intentionally absent
@@ -718,6 +827,7 @@ function run(config) {
     return process.env.DEVIN_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || "";
   }
 
+  // ── cursor / lock state hardening (post-tool + session-end) ────────────────
   const SELF_UID = typeof process.getuid === "function" ? process.getuid() : null;
 
   function ownedByUs(info) {
@@ -807,6 +917,30 @@ function run(config) {
     }
   }
 
+  // A failed rename leaves the on-disk cursor behind the daemon's accepted
+  // progress; retry a transient failure once, then stop rather than send
+  // more batches while progress cannot be recorded (the next worker would
+  // re-post the accepted prefix).
+  function checkpointCursor(cursorFile, value, log) {
+    if (writeCursor(cursorFile, value, log)) return true;
+    sleepSync(50);
+    if (writeCursor(cursorFile, value, log)) return true;
+    log(`cursor checkpoint failed at ${value} — stopping observe drain`);
+    return false;
+  }
+
+  // Envelope bytes of the exact request body httpPost serializes for
+  // /engram/v1/observe — including the namespace it prepends — so the batch
+  // budget measures the wire body, not just the messages array (the server
+  // trims the namespace only AFTER reading the body).
+  function observeEnvelopeBytes(sessionId) {
+    const ns = process.env.REMNIC_NAMESPACE || process.env.ENGRAM_NAMESPACE;
+    const body = ns
+      ? { namespace: ns, sessionKey: sessionId, messages: [] }
+      : { sessionKey: sessionId, messages: [] };
+    return Buffer.byteLength(JSON.stringify(body));
+  }
+
   function removeCursor(cursorFile, log) {
     if (!cursorSafe(cursorFile)) {
       log(`refusing unsafe cursor file ${cursorFile}`);
@@ -820,6 +954,7 @@ function run(config) {
     return true;
   }
 
+  // Completion tombstone: written by the session-end drain once the final
   // flush succeeds (or there is nothing left to flush). Its content is the
   // observed-message checkpoint, which handleSessionStart restores into the
   // cursor when a session resumes under the same id. Detached observe
@@ -882,6 +1017,7 @@ function run(config) {
     }
   }
 
+  // mkdir-based mutex with stale-lock reaping (10 min). Returns true if acquired.
   // `retries` bounds the synchronous wait (100ms each). The default (50 → ~5s)
   // suits foreground hooks; PreCompact's tail drain passes a larger budget so it
   // can outlast a detached PostToolUse observe worker holding the lock, ensuring
@@ -895,11 +1031,32 @@ function run(config) {
     for (let i = 0; i < attempts; i++) {
       try {
         fs.mkdirSync(lockFile);
-        return true;
       } catch {
         if (i === 0) reapStaleLock(lockFile);
         sleepSync(100);
+        continue;
       }
+      // Ownership sidecar: a worker whose lock was reaped and retaken must
+      // not remove a successor's lock or checkpoint under it. The write is
+      // part of acquisition — without it ownsLock() reports "not owned" and
+      // releaseLock() leaks the dir until the stale reaper frees it.
+      try {
+        fs.writeFileSync(`${lockFile}.owner`, `${process.pid}\n`, { mode: 0o600 });
+      } catch {
+        // Roll back the dir we just made. If the rollback itself fails the
+        // leftover dir would EEXIST every later attempt — report failure now
+        // so callers take their acquisition-failed path instead of spinning
+        // out the whole retry budget on a dir nobody can take.
+        try {
+          fs.rmSync(lockFile, { recursive: true, force: true });
+        } catch (rollbackErr) {
+          log(`observe lock rollback failed: ${rollbackErr && rollbackErr.message}`);
+          return false;
+        }
+        sleepSync(100);
+        continue;
+      }
+      return true;
     }
     return false;
   }
@@ -909,7 +1066,34 @@ function run(config) {
       const info = fs.lstatSync(lockFile);
       if (info.isSymbolicLink() || !info.isDirectory() || !ownedByUs(info)) return;
       if (Date.now() - info.mtimeMs < 10 * 60 * 1000) return;
+      fs.rmSync(`${lockFile}.owner`, { force: true });
       fs.rmSync(lockFile, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+
+  // True while this process still owns the lock: the owner sidecar carries
+  // our pid, or the dir is gone entirely (reaped, never retaken — nothing
+  // else holds it). A dir another worker retook has THEIR sidecar → false.
+  function ownsLock(lockFile) {
+    try {
+      return fs.readFileSync(`${lockFile}.owner`, "utf8").trim() === String(process.pid);
+    } catch {
+      try {
+        return !fs.existsSync(lockFile);
+      } catch {
+        return true;
+      }
+    }
+  }
+
+  // Renew the lock's mtime during a long drain so the 10-minute stale-lock
+  // reaper cannot hand a live lock to a second worker.
+  function refreshLock(lockFile) {
+    try {
+      const now = new Date();
+      fs.utimesSync(lockFile, now, now);
     } catch {
       /* best effort */
     }
@@ -917,6 +1101,8 @@ function run(config) {
 
   function releaseLock(lockFile) {
     try {
+      if (!ownsLock(lockFile)) return;
+      fs.rmSync(`${lockFile}.owner`, { force: true });
       fs.rmdirSync(lockFile);
     } catch {
       /* best effort */
@@ -935,6 +1121,7 @@ function run(config) {
     }
   }
 
+  // ── event handlers ─────────────────────────────────────────────────────────
 
   async function handleSessionStart(input, token, log) {
     const sessionId = input.session_id || "";
@@ -943,6 +1130,7 @@ function run(config) {
     const codingContext = resolveCodingContext(cwd);
     log(`session=${sessionId} project=${projectName} coding-context=${codingContext ? "yes" : ""}`);
 
+    // A session-start means this session id is active again — Devin and
     // Claude Code reuse the id across resume. Restore the observation
     // checkpoint stored in the done tombstone into the cursor, then clear
     // the tombstone so queued and future workers observe the new tail
@@ -962,6 +1150,22 @@ function run(config) {
       }
     }
 
+    // Policy-disabled or invalid daemon URL: starting a local daemon cannot
+    // repair the configured (remote) URL, and the gate already told the
+    // operator what to change. Surface the guidance instead of probing.
+    if (DAEMON_CONFIG_ERROR) {
+      log("daemon disabled by config; skipping health recovery");
+      emit({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: "SessionStart",
+          additionalContext: `[Remnic: daemon disabled — ${DAEMON_CONFIG_ERROR}]`,
+        },
+      });
+      return;
+    }
+
+    // Health check — start daemon if not running.
     if (!(await httpHealthy(2000, token))) {
       log("daemon not responding, attempting start...");
       // Try `remnic` first, fall through to legacy `engram` when only the
@@ -1017,6 +1221,7 @@ function run(config) {
       `Starting a new coding session in project: ${projectName}. ` +
       "Recall relevant memories, preferences, decisions, patterns, and context about this project and the user.";
 
+    // codingContext is explicitly null when absent so stale namespace routing
     // is cleared when a session moves out of a repo.
     let res = await httpPost(
       "/engram/v1/recall",
@@ -1061,6 +1266,7 @@ function run(config) {
   }
 
   async function handleUserPromptRecall(input, token, log) {
+    // No-token → bare continue (no banner noise on every prompt).
     if (!token) {
       emit({ continue: true });
       return;
@@ -1073,6 +1279,23 @@ function run(config) {
       return;
     }
     log(`session=${sessionId} words=${wordCount}`);
+
+    // Breakthrough #1: explicit user corrections/directives observe immediately
+    // on UserPromptSubmit (bounded, fail-open) so behavioral rules promote and
+    // become recallable across every agent/harness right away.
+    const CORRECTION_CUE_RE =
+      /\b(?:from now on|going forward|always \S+|never (?!mind\b)\S+|don'?t (?:ever )?(?:use|run|push|commit|suggest|call|mention|store|send|merge|delete|deploy|ask|skip)|stop (?:using|running|pushing|suggesting|calling|mentioning|asking)|remember to \S+|instead of \S+|actually,? (?:it'?s|we|i|our|my|the))\b/i;
+    if (sessionId && CORRECTION_CUE_RE.test(prompt)) {
+      await httpPost(
+        "/engram/v1/observe",
+        token,
+        {
+          sessionKey: sessionId,
+          messages: [{ role: "user", content: prompt }],
+        },
+        1500,
+      ).catch(() => {});
+    }
 
     const res = await httpPost(
       "/engram/v1/recall",
@@ -1087,25 +1310,29 @@ function run(config) {
     }
     try {
       const d = JSON.parse(res.body);
-      const ctx = d.context || "";
+      const ctx = isString(d.context) ? d.context : "";
       const count = d.count || 0;
-      if (!ctx || count === 0) {
+      if (!ctx.trim()) {
         emit({ continue: true });
       } else {
+        // A recall that returned context but count=0 still carries real
+        // memories — inject them and report at least one.
+        const displayCount = count > 0 ? count : 1;
         emit({
           continue: true,
           hookSpecificOutput: {
             hookEventName: "UserPromptSubmit",
-            additionalContext: `<remnic-memory count="${count}">\n${ctx}\n</remnic-memory>`,
+            additionalContext: `<remnic-memory count="${displayCount}">\n${ctx}\n</remnic-memory>`,
           },
         });
-        log(`done: ${count} memories injected`);
+        log(`done: ${displayCount} memories injected`);
       }
     } catch {
       emit({ continue: true });
     }
   }
 
+  // Background worker: lock + cursor + observe the transcript delta. Detached
   // from the foreground hook so a slow observe never blocks the host past the
   // PostToolUse timeout.
   async function observeWorker(input, token, log) {
@@ -1127,6 +1354,7 @@ function run(config) {
 
     if (!acquireLock(lockFile, log)) return;
     try {
+      // A queued worker that acquires the lock after SessionEnd removed the
       // cursor must not treat the missing cursor as 0 and replay the whole
       // transcript — the done tombstone marks completed sessions.
       if (sessionDone(state.doneFile)) {
@@ -1153,26 +1381,191 @@ function run(config) {
         `observing ${newMessages.length} new messages (cursor ${lastCount}->${messages.length}) ` +
           `project=${projectName} tool=${toolName}`,
       );
-      const res = await httpPost(
-        "/engram/v1/observe",
-        token,
-        { sessionKey: sessionId, messages: newMessages },
-        120000,
-      );
-      if (res.ok) {
-        log(`observe OK for ${sessionId}`);
-        writeCursor(cursorFile, messages.length, log);
-      } else {
-        log(`observe failed (http=${res.status}) — cursor not advanced`);
+      // Post the delta in byte-bounded batches. The daemon rejects bodies
+      // past its maxBodyBytes (default 128 KiB) with 413 — before batching,
+      // one oversized delta left the cursor un-advanced, so every later post
+      // was strictly larger and the session wedged permanently (#10689).
+      let posted = 0;
+      // One aggregate budget for the whole drain (the pre-batching bound was
+      // a single ≤120s POST): per-batch timeouts clip to what remains so the
+      // lock is released inside the SessionEnd handoff window even when a
+      // delta needs several batches.
+      const drainDeadline = Date.now() + OBSERVE_DRAIN_BUDGET_MS;
+      // Budget is measured on the exact serialized request — namespace
+      // included — not on the messages array alone.
+      const envelopeBytes = observeEnvelopeBytes(sessionId);
+      const retryAttempt = envInt("REMNIC_OBSERVE_RETRY", 0);
+      // Largest body the daemon is known to accept. A pinned limit is
+      // trusted outright; an unpinned one stays unbounded so an oversized
+      // message earns a solo attempt — the real server.maxBodyBytes may
+      // exceed the 128 KiB default. Every 413 tightens both values below
+      // the rejected body, so the loop converges instead of re-POSTing a
+      // body that can never fit.
+      let fitLimit = OBSERVE_BODY_LIMIT_PINNED ? OBSERVE_HARD_BODY_BYTES : Number.MAX_SAFE_INTEGER;
+      // A pinned cap narrows ordinary batches too — otherwise the first
+      // request is sent already knowing the daemon will 413 it.
+      let batchTarget = Math.min(OBSERVE_MAX_BODY_BYTES, fitLimit);
+      while (posted < newMessages.length) {
+        // The budget gates every iteration, not just POSTs — a delta full of
+        // oversized messages must not hold the lock writing skip
+        // checkpoints past the deadline while SessionEnd waits.
+        if (drainDeadline - Date.now() <= 0) {
+          log(
+            `observe drain budget spent — ${newMessages.length - posted} ` +
+              `messages left at cursor ${lastCount + posted}`,
+          );
+          return;
+        }
+        const first = newMessages[posted];
+        const firstBytes = Buffer.byteLength(JSON.stringify(first));
+        if (envelopeBytes + firstBytes > fitLimit) {
+          // Cannot fit any request by itself — drop it and checkpoint, so a
+          // delta made only of dropped messages still advances the cursor.
+          log(
+            `dropping oversized message at index ${lastCount + posted} ` +
+              `(${firstBytes} bytes > ${fitLimit} solo cap)`,
+          );
+          posted++;
+          if (!ownsLock(lockFile) || !checkpointCursor(cursorFile, lastCount + posted, log)) {
+            return;
+          }
+          continue;
+        }
+        const batch = [];
+        let batchBytes = envelopeBytes;
+        if (envelopeBytes + firstBytes > batchTarget) {
+          // Past the batching target but not yet proven too large for the
+          // daemon — send it in a request of its own rather than dropping
+          // archival data. A 413 below moves it to the drop path.
+          batch.push(first);
+          batchBytes += firstBytes;
+          posted++;
+        } else {
+          while (posted < newMessages.length) {
+            const msg = newMessages[posted];
+            const msgBytes = Buffer.byteLength(JSON.stringify(msg));
+            if (envelopeBytes + msgBytes > batchTarget) break;
+            if (batchBytes + msgBytes + (batch.length > 0 ? 1 : 0) > batchTarget) break;
+            batchBytes += msgBytes + (batch.length > 0 ? 1 : 0);
+            batch.push(msg);
+            posted++;
+          }
+        }
+        const remaining = drainDeadline - Date.now();
+        if (remaining <= 0) {
+          log(
+            `observe drain budget spent — ${newMessages.length - posted + batch.length} ` +
+              `messages left at cursor ${lastCount + posted - batch.length}`,
+          );
+          return;
+        }
+        // Keep the lock fresh across the drain so the stale-lock reaper
+        // cannot hand a live lock to a second worker — and never POST
+        // without positive ownership: refreshing only bumps the mtime, it
+        // does not prove the dir is still ours after a reap.
+        refreshLock(lockFile);
+        if (!ownsLock(lockFile)) {
+          log(`observe lost the session lock mid-drain — leaving cursor ${lastCount + posted - batch.length} for the holder`);
+          return;
+        }
+        const res = await httpPost(
+          "/engram/v1/observe",
+          token,
+          { sessionKey: sessionId, messages: batch },
+          Math.min(120000, remaining),
+        );
+        if (!res.ok) {
+          if (res.status === 413) {
+            // The daemon's real body cap sits under this request — learn it
+            // and rebuild geometrically smaller. A linear shrink (one message
+            // per 413) spends the whole drain budget rediscovering a much
+            // narrower cap; a solo requeue still fails the fitLimit check
+            // above and drops without a second doomed POST.
+            fitLimit = Math.min(fitLimit, batchBytes - 1);
+            batchTarget = Math.min(
+              batchTarget,
+              Math.max(envelopeBytes + 1, Math.floor(batchBytes / 2)),
+            );
+            posted -= batch.length;
+            log(`observe batch ${batchBytes} bytes too large (http=413) — retrying under ${fitLimit}`);
+            continue;
+          }
+          if (res.status === 429 && retryAttempt < OBSERVE_RETRY_MAX) {
+            // A batch split can consume the caller's last write slot
+            // mid-delta. Hand the rest to a detached retry that waits
+            // OUTSIDE this lock and resumes from the on-disk cursor — no
+            // cursor write here: every accepted batch already checkpointed,
+            // and a stale write could overwrite a successor worker's
+            // progress if this lock was reaped mid-wait.
+            spawnObserveRetry(input, token, log, retryAttempt + 1, observeRetryDelayMs(res));
+          }
+          log(`observe failed (http=${res.status}) — cursor not advanced`);
+          return;
+        }
+        // Advance after EVERY accepted batch so a mid-sequence failure keeps
+        // the remainder for the next run instead of re-posting the prefix.
+        if (!ownsLock(lockFile) || !checkpointCursor(cursorFile, lastCount + posted, log)) {
+          return;
+        }
       }
+      log(`observe OK for ${sessionId}`);
     } finally {
       releaseLock(lockFile);
     }
   }
 
+  // Delay for a rate-limited retry: the daemon's declared wait when it
+  // supplies one (write_rate_limited carries details.retryAfterMs — the
+  // quota window's real reset), the configured default when an older daemon
+  // does not. Capped like every other retry delay.
+  function observeRetryDelayMs(res) {
+    try {
+      const parsed = JSON.parse(res.body || "");
+      const ms = parsed && parsed.details && parsed.details.retryAfterMs;
+      if (Number.isFinite(ms) && ms > 0) {
+        return Math.min(ms, 5 * 60 * 1000);
+      }
+    } catch {
+      /* fall through to the configured default */
+    }
+    return OBSERVE_RATE_LIMIT_DELAY_MS;
+  }
+
+  // Continue a rate-limited drain from the saved cursor in a detached copy.
+  // The delay runs before the retry touches the session lock, so waiting
+  // for the write-quota window never extends this worker's lock hold.
+  function spawnObserveRetry(input, token, log, attempt, delayMs = OBSERVE_RATE_LIMIT_DELAY_MS) {
+    try {
+      const child = spawn(process.execPath, [ENTRY_FILE, OBSERVE_WORKER], {
+        detached: true,
+        stdio: ["pipe", "ignore", "ignore"],
+        env: {
+          ...process.env,
+          REMNIC_HOOK_TOKEN: token,
+          REMNIC_OBSERVE_RETRY: String(attempt),
+          REMNIC_OBSERVE_DELAY_MS: String(delayMs),
+        },
+      });
+      child.on("error", (e) => log(`observe retry spawn error: ${e && e.message}`));
+      child.stdin.on("error", () => {
+        /* ignore EPIPE */
+      });
+      child.stdin.end(JSON.stringify(input));
+      child.unref();
+      log(
+        `scheduled observe retry ${attempt}/${OBSERVE_RETRY_MAX} ` +
+          `in ${delayMs}ms`,
+      );
+    } catch (err) {
+      log(`failed to spawn observe retry: ${err && err.message}`);
+    }
+  }
+
   function handlePostToolObserve(input, token, log, rawInput) {
+    // Return immediately — never block the tool.
     emit({ continue: true });
     if (!token) return;
+    // Spawn a detached copy to do the observe in the background (mirrors the
     // original `( … ) & disown`). Pass the raw hook payload via the worker's
     // STDIN, not the environment — Windows caps the environment block at
     // ~32 KB, so large PostToolUse payloads (big file edits, command output)
@@ -1197,6 +1590,7 @@ function run(config) {
 
   async function handleSessionEnd(input, token, log, raw, opts) {
     const drainRetry = !!(opts && opts.drainRetry);
+    // Acknowledge immediately.
     emit({ continue: true });
 
     const sessionId = input.session_id || "";
@@ -1206,6 +1600,7 @@ function run(config) {
     let state = null;
     if (safe) state = resolveState(sessionId, log);
 
+    // Serialize the final drain and cleanup with the per-session lock so a
     // still-running detached observe worker cannot race the cursor read,
     // duplicate the tail observation, or have its lock removed mid-flight.
     // The foreground hook waits ~5s; on contention it hands the drain to a
@@ -1244,6 +1639,7 @@ function run(config) {
       }
     }
 
+    // `finalized` becomes true only when the tail was observed or confirmed
     // empty — the done tombstone (which stores the observed-message
     // checkpoint) is written solely then. The cursor is removed only after
     // the marker lands; if marker creation fails the checkpointed cursor
@@ -1285,9 +1681,11 @@ function run(config) {
               checkpoint = messages.length;
               finalized = true;
             } else {
+              // Critical: retain the cursor so the tail is retried, never lost.
               log(`final flush failed for ${sessionId} (http=${res.status}); cursor retained for retry`);
             }
           } else if (newMessages) {
+            // Confirmed empty tail — nothing left to observe.
             writeCursor(cursorFile, messages.length, log);
             checkpoint = messages.length;
             finalized = true;
@@ -1297,6 +1695,7 @@ function run(config) {
         log(`final flush skipped for ${sessionId}: drain unavailable; cursor retained`);
       }
 
+      // Tombstone + legacy migration cleanup. The lock we hold is released
       // in `finally`.
       if (state) {
         const { cursorFile, doneFile, legacyCursor, legacyLock } = state;
@@ -1326,6 +1725,7 @@ function run(config) {
     if (config.enableMaterialize) runMaterialize(log);
   }
 
+  // Drain any unobserved transcript tail to /engram/v1/observe under the
   // session's cursor/lock, advancing the cursor only on a successful observe.
   // Shared mid-session drain used by handlePreCompact (the session-end path in
   // handleSessionEnd has its own cursor-removal cleanup and is intentionally
@@ -1356,6 +1756,7 @@ function run(config) {
     const state = resolveState(sessionId, log);
     if (!state) return false;
     const { cursorFile, lockFile } = state;
+    // The lock guards against the detached post-tool observe worker racing
     // this drain. Wait up to the caller's budget for the worker to finish its
     // /observe and release the lock — once it does, either the worker already
     // advanced the cursor (nothing left to drain) or we observe the remaining
@@ -1391,6 +1792,7 @@ function run(config) {
         30000,
       );
       if (res.ok) {
+        // Advance (not remove) the cursor — the session continues after
         // compaction, so the post-compact transcript must not re-observe this
         // tail.
         writeCursor(cursorFile, lastCount + newMessages.length, log);
@@ -1403,6 +1805,7 @@ function run(config) {
     }
   }
 
+  // PreCompact (#1571) — coordinate with Remnic's LCM layer before the host
   // compacts the conversation. Mirrors @remnic/plugin-pi's
   // session_before_compact handler, with one host-specific addition: because
   // the host observes asynchronously (PostToolUse on Bash + Stop), an
@@ -1417,12 +1820,14 @@ function run(config) {
     const sessionId = input.session_id || "";
     const transcriptPath = transcriptPathFor(input);
     const trigger = input.trigger || "auto";
+    // Acknowledge first so the host never waits on the network for compaction
     // to proceed — the drain + flush are best-effort coordination, not a gate.
     emit({ continue: true });
     if (!token) {
       log(`skipping pre-compact drain+flush: no token (session=${sessionId} trigger=${trigger})`);
       return;
     }
+    // 1. Drain any unobserved transcript tail so it's archived before compaction.
     //    Wait up to PRECOMPACT_LOCK_RETRIES for a concurrent observe worker to
     //    release the session lock, so the flush below sees the worker's queued
     //    messages. If the worker outlasts us, drain returns "busy" and we SKIP
@@ -1440,6 +1845,7 @@ function run(config) {
       log(`skipping LCM flush: tail drain lock busy (session=${sessionId} trigger=${trigger}); deferring to next cycle`);
       return;
     }
+    // 2. Ask the LCM layer to flush the (now-complete) observe buffer.
     const res = await httpPost(
       "/engram/v1/lcm/compaction/flush",
       token,
@@ -1449,14 +1855,17 @@ function run(config) {
     if (res.ok) {
       log(`LCM compaction flush OK (session=${sessionId} trigger=${trigger})`);
     } else {
+      // Fail-open: log and move on. Compaction proceeds regardless.
       log(`LCM compaction flush failed (http=${res.status}) — compaction proceeds`);
     }
   }
 
+  // ── host-native memory materialization (#378, Codex-only) ─────────────────
   function runMaterialize(log) {
     if (process.env.REMNIC_CODEX_MATERIALIZE === "0") return;
     const hookDir = __dirname;
 
+    // 1. explicit override → 2. packaged bin → 3. dev tsx fallback.
     let bin = process.env.REMNIC_CODEX_MATERIALIZE_BIN || "";
     if (!bin) {
       const candidate = path.join(hookDir, "..", "..", "bin", "materialize.cjs");
@@ -1509,22 +1918,31 @@ function run(config) {
     }
   }
 
+  // ── entrypoint ─────────────────────────────────────────────────────────────
   async function main() {
     const event = process.argv[2] || "";
 
+    // Detached background worker for post-tool-observe.
     if (event === OBSERVE_WORKER) {
       const log = makeLogger("post-tool-observe");
       try {
         const raw = readStdin();
         const input = normalizeHookInput(parseInput(raw));
         const token = process.env.REMNIC_HOOK_TOKEN || resolveToken();
-        if (token) await observeWorker(input, token, log);
+        if (token) {
+          // Retry respawns carry a delay so a rate-limited drain waits for
+          // the quota window OUTSIDE the session lock it is about to take.
+          const delayMs = Math.min(envInt("REMNIC_OBSERVE_DELAY_MS", 0), 5 * 60 * 1000);
+          if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+          await observeWorker(input, token, log);
+        }
       } catch (err) {
         log(`observe worker error: ${err && err.message}`);
       }
       return;
     }
 
+    // Detached retry of the SessionEnd tail drain after lock contention.
     if (event === SESSION_END_DRAIN) {
       const log = makeLogger("session-end");
       try {
@@ -1539,6 +1957,7 @@ function run(config) {
     }
 
     if (!Object.prototype.hasOwnProperty.call(LOG_FILES, event)) {
+      // Unknown event — fail open without side effects.
       emit({ continue: true });
       if (event) process.stderr.write(`${PROG_NAME}: unknown event "${event}"\n`);
       return;
@@ -1568,6 +1987,7 @@ function run(config) {
       if (handler) await handler(input, token, log, raw);
     } catch (err) {
       log(`unhandled error in ${event}: ${err && err.message}`);
+      // Best-effort fail-open: emit a bare continue only if we haven't already.
       if (!emitted) {
         try {
           emit({ continue: true });
@@ -1579,6 +1999,7 @@ function run(config) {
   }
 
   main().catch((err) => {
+    // Belt-and-suspenders fail-open for anything main() itself throws before
     // its internal try/catch (rule: a hook error must never block the host).
     try {
       process.stderr.write(`${PROG_NAME}: unhandled error: ${err && err.message}\n`);

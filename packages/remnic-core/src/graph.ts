@@ -10,26 +10,22 @@
  * All writes are fail-open: errors are caught/logged, never thrown.
  */
 
-import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
-import * as path from "node:path";
+import { readFile, stat } from "node:fs/promises";
 import { GraphEdgeAppendError } from "./graph-append-error.js";
-import { readEdgeConfidence } from "./graph-edge-reinforcement.js";
-import { emitGraphEvent } from "./graph-events.js";
+import { buildIndexedActivationAdjacency } from "./graph-activation-adjacency.js";
+import {
+  applyLateralInhibition,
+  applyPageRankRefinement,
+  runSpreadingActivationSync,
+} from "./graph-activation-refinement.js";
+export { applyLateralInhibition, applyPageRankRefinement };
 import type { GraphConstructionCapabilitySet } from "./capabilities.js";
 import {
-  ActivationPathTracker,
-  compareActivationPathCandidates,
   reconstructActivationPath,
-  type ActivationPathCandidate,
   type ActivationPredecessor,
 } from "./graph-path-reconstruction.js";
 export { reconstructActivationPath, type ActivationPredecessor };
-import {
-  assertGraphLockHeld,
-  GraphLockLostError,
-  withGraphWriteLock,
-  yieldForLockHeartbeat,
-} from "./graph-write-lock.js";
+import { yieldForLockHeartbeat } from "./graph-write-lock.js";
 import { isErrnoCode } from "./utils/errno.js";
 
 export type GraphType = "entity" | "time" | "causal";
@@ -97,49 +93,34 @@ export interface GraphConfig {
   graphEdgeCacheIncrementalEnabled?: boolean;
 }
 
+/** Default minimum edge confidence required for traversal (issue #681 PR 3/3). */
 export const DEFAULT_GRAPH_TRAVERSAL_CONFIDENCE_FLOOR = 0.2;
+/** Default PageRank-style refinement iteration count (issue #681 PR 3/3). */
 export const DEFAULT_GRAPH_TRAVERSAL_PAGERANK_ITERATIONS = 8;
 
+// Causal signal phrases — order matters (most specific first)
 export const CAUSAL_PHRASES = ["as a result", "led to", "because of", "therefore", "caused", "because"];
 
-export function graphsDir(memoryDir: string): string {
-  return path.join(memoryDir, "state", "graphs");
-}
-
-export function graphFilePath(memoryDir: string, type: GraphType): string {
-  return path.join(graphsDir(memoryDir), `${type}.jsonl`);
-}
-
-export async function ensureGraphsDir(memoryDir: string): Promise<void> {
-  await mkdir(graphsDir(memoryDir), { recursive: true });
-}
+// The edge-append write path (path helpers, batched append, lock counters)
+// lives in the graph-append.ts sibling so this file stays under its
+// file-size ratchet (issue #1995) — the same split graph-write-lock.ts and
+// graph-append-error.ts already use. Re-exported because `@remnic/core/graph`
+// is a public subpath export whose consumers import them from here.
+export {
+  appendEdge,
+  appendEdges,
+  ensureGraphsDir,
+  graphAppendStats,
+  graphFilePath,
+  graphsDir,
+} from "./graph-append.js";
+import { appendEdges, graphFilePath } from "./graph-append.js";
 
 // Per-graph-file write lock lives in the graph-write-lock.ts sibling (the
 // in-process chain plus the cross-process advisory lock, issue #2330 round
 // N+18 A). Re-exported here because `@remnic/core/graph` is a public
 // subpath export whose consumers import `withGraphWriteLock` from it.
-export { withGraphWriteLock, GraphLockLostError };
-
-export async function appendEdge(memoryDir: string, edge: GraphEdge): Promise<void> {
-  await ensureGraphsDir(memoryDir);
-  const filePath = graphFilePath(memoryDir, edge.type);
-  const line = `${JSON.stringify(edge)}\n`;
-  await withGraphWriteLock(filePath, async (lock) => {
-    await assertGraphLockHeld(filePath, lock);
-    await appendFile(filePath, line, "utf8");
-  });
-  // Emit edge-added event for SSE subscribers (issue #691 PR 5/5).
-  // Fail-open: emitGraphEvent catches listener errors so a bad SSE client
-  // can never surface into the extraction pipeline.
-  emitGraphEvent(memoryDir, "edge-added", {
-    source: edge.from,
-    target: edge.to,
-    kind: edge.type,
-    weight: edge.weight,
-    label: edge.label,
-    confidence: typeof edge.confidence === "number" ? edge.confidence : 1.0,
-  });
-}
+export { withGraphWriteLock, GraphLockLostError } from "./graph-write-lock.js";
 
 function parseEdgesJsonl(raw: string, expectedType: GraphType): GraphEdge[] {
   const edges: GraphEdge[] = [];
@@ -158,8 +139,13 @@ function parseEdgesJsonl(raw: string, expectedType: GraphType): GraphEdge[] {
   return edges;
 }
 
+/** Parse batch size at which locked-section parsing yields to the event loop
+ * so the graph lock's heartbeat timer can fire (round N+19 A). */
 const EDGE_PARSE_YIELD_BATCH = 5_000;
 
+/** Chunked {@link parseEdgesJsonl} yielding between batches; used by
+ * {@link readEdgesStrict} (the locked-section reader) — the hot recall path
+ * (`readEdges`) keeps the synchronous parse. */
 async function parseEdgesJsonlYielding(raw: string, expectedType: GraphType): Promise<GraphEdge[]> {
   const lines = raw.split("\n");
   const edges: GraphEdge[] = [];
@@ -209,6 +195,9 @@ export async function readEdgesStrict(memoryDir: string, type: GraphType): Promi
   }
 }
 
+/**
+ * Read edges from all enabled graph types.
+ */
 export async function readAllEdges(
   memoryDir: string,
   graphCaps: Pick<GraphConstructionCapabilitySet, "entityGraph" | "timeGraph" | "causalGraph">,
@@ -362,6 +351,9 @@ export async function analyzeGraphHealth(
   return report;
 }
 
+/**
+ * Detect causal signal phrases in text. Returns the first matched phrase, or null.
+ */
 export function detectCausalPhrase(text: string): string | null {
   const lower = text.toLowerCase();
   for (const phrase of CAUSAL_PHRASES) {
@@ -378,6 +370,12 @@ export function detectCausalPhrase(text: string): string | null {
  *
  *   // After each memory write:
  *   await this.graphIndex.onMemoryWritten(memoryPath, frontmatter, threadId, recentInThread);
+ */
+/**
+ * Identity of one graph JSONL file used to validate the incremental edge cache
+ * (issue #1904). An absent file (ENOENT) is recorded as the all-zero sentinel
+ * `{ size: 0, mtimeMs: 0, ino: 0 }` so a later peer creation (ino becomes
+ * non-zero) is detected as a change.
  */
 interface GraphFileMeta {
   size: number;
@@ -406,6 +404,8 @@ export class GraphIndex {
     // construction, and an equal-length atomic rewrite (e.g. confidence
     // 0.9->0.8) that preserves byte length. Any divergence forces a full reload.
     meta: Partial<Record<GraphType, GraphFileMeta>>;
+    /** False when a non-empty graph file gave no edges: its read may have failed open. */
+    complete: boolean;
   } | null = null;
   private static readonly EDGE_CACHE_TTL_MS = 300_000; // 5 minutes
 
@@ -421,9 +421,14 @@ export class GraphIndex {
   }
 
   private async loadEdgesCached(): Promise<GraphEdge[]> {
-    if (this.edgeCache && Date.now() - this.edgeCache.loadedAt < GraphIndex.EDGE_CACHE_TTL_MS) {
-      return this.edgeCache.allEdges;
+    const cached = this.edgeCache;
+    if (cached && Date.now() - cached.loadedAt < GraphIndex.EDGE_CACHE_TTL_MS) return cached.allEdges;
+    // Past the TTL, graph files that have not changed need no second read and parse.
+    if (cached?.complete && this.graphFileMetaEqual(cached.meta, await this.readEnabledGraphFileMeta())) {
+      cached.loadedAt = Date.now();
+      return cached.allEdges;
     }
+    // Consistent snapshot (issue #1904, Codex): capture file identity BEFORE and
     // AFTER reading edges and retry if it changed, so `allEdges` and the recorded
     // `meta` baseline reflect the SAME on-disk state. Without this a peer append
     // landing mid-read would leave the cache holding edges that exclude the peer
@@ -448,7 +453,10 @@ export class GraphIndex {
       // baseline for the next attempt's before-snapshot.
     }
     if (stable) {
-      this.edgeCache = { allEdges, loadedAt: Date.now(), meta };
+      const complete = (["entity", "time", "causal"] as const).every(
+        (type) => !meta[type]?.size || allEdges.some((edge) => edge.type === type),
+      );
+      this.edgeCache = { allEdges, loadedAt: Date.now(), meta, complete };
     } else {
       // Contended: a peer kept writing across every attempt, so the final
       // allEdges/meta pair is not guaranteed consistent. Serve THIS read's edges
@@ -460,6 +468,13 @@ export class GraphIndex {
     return allEdges;
   }
 
+  /**
+   * Identity ({ size, mtimeMs, ino }) of each ENABLED graph file (issue #1904).
+   * Missing files (ENOENT) and any stat error map to the all-zero sentinel so
+   * the baseline is fail-open: a later revalidation sees a mismatch (or a peer
+   * creation flipping ino from 0 to non-zero) and forces a full reload rather
+   * than trusting a stale incremental push.
+   */
   private async readEnabledGraphFileMeta(): Promise<Partial<Record<GraphType, GraphFileMeta>>> {
     const enabled: GraphType[] = [];
     if (this.cfg.entityGraphEnabled) enabled.push("entity");
@@ -477,6 +492,7 @@ export class GraphIndex {
     return meta;
   }
 
+  /** True iff both metadata maps carry identical identity for every key. */
   private graphFileMetaEqual(
     a: Partial<Record<GraphType, GraphFileMeta>>,
     b: Partial<Record<GraphType, GraphFileMeta>>,
@@ -492,6 +508,16 @@ export class GraphIndex {
     return true;
   }
 
+  /**
+   * Re-stat every graph file whose identity the cache just committed and return
+   * false if any has moved since (issue #1904, Codex). Closes the validation→
+   * in-place-push TOCTOU window: a peer process (concurrent CLI / daemon /
+   * decay job) can append between edgeFilesUnchangedExceptOurAppends()'s final
+   * stat and the allEdges.push(...). Without this re-check the cache would be
+   * accepted with identity predating the peer write and miss the peer edge for
+   * the TTL. A residual infinitesimal window (peer writes during this re-stat)
+   * remains and is TTL-bounded.
+   */
   private async edgeCacheIdentityUnchangedSinceCommit(): Promise<boolean> {
     if (!this.edgeCache) return false;
     for (const type of Object.keys(this.edgeCache.meta) as GraphType[]) {
@@ -564,25 +590,29 @@ export class GraphIndex {
     const timeOn = g ? g.timeGraph : this.cfg.timeGraphEnabled;
     const causalOn = g ? g.causalGraph : this.cfg.causalGraphEnabled;
     const ts = new Date().toISOString();
+    // Appended this call: warm-cache in-place push (#1904) + surgical rollback rows (N+14).
     const appended: GraphEdge[] = [];
 
     try {
+      // Entity graph
       if (entityOn && opts.entityRef && opts.entitySiblings?.length) {
+        const entityRef = opts.entityRef;
         const siblings = opts.entitySiblings.slice(0, this.cfg.maxEntityGraphEdgesPerMemory);
-        for (const sibling of siblings) {
-          const edge: GraphEdge = {
-            from: opts.memoryPath,
-            to: sibling,
-            type: "entity",
-            weight: 1.0,
-            label: opts.entityRef,
-            ts,
-          };
-          appended.push(edge);
-          await appendEdge(this.memoryDir, edge);
-        }
+        const edges: GraphEdge[] = siblings.map((sibling) => ({
+          from: opts.memoryPath,
+          to: sibling,
+          type: "entity",
+          weight: 1.0,
+          label: entityRef,
+          ts,
+        }));
+        // Recorded before the flush so a torn write still names its rows for
+        // the caller's surgical rollback — the per-edge path pushed first too.
+        appended.push(...edges);
+        await appendEdges(this.memoryDir, edges);
       }
 
+      // Time graph — link to most recent memory in same thread
       if (timeOn && opts.threadId && opts.recentInThread?.length) {
         const predecessor = opts.recentInThread[opts.recentInThread.length - 1];
         if (predecessor && predecessor !== opts.memoryPath) {
@@ -595,10 +625,11 @@ export class GraphIndex {
             ts,
           };
           appended.push(edge);
-          await appendEdge(this.memoryDir, edge);
+          await appendEdges(this.memoryDir, [edge]);
         }
       }
 
+      // Causal graph
       if (causalOn && opts.causalPredecessor) {
         const phrase = detectCausalPhrase(opts.content);
         if (phrase) {
@@ -611,7 +642,7 @@ export class GraphIndex {
             ts,
           };
           appended.push(edge);
-          await appendEdge(this.memoryDir, edge);
+          await appendEdges(this.memoryDir, [edge]);
         }
       }
     } catch (err) {
@@ -624,9 +655,11 @@ export class GraphIndex {
     } finally {
       // Edge-cache coherence (issue #1904). Legacy behavior nulled the cache on
       // every write, paying a 2-4 s full re-read + parse on the next traversal.
-      if (!this.edgeCache || Date.now() - this.edgeCache.loadedAt >= GraphIndex.EDGE_CACHE_TTL_MS) {
+      if (!this.edgeCache?.complete) {
+        // Nothing warm, or a file whose read may have failed — reload.
         this.edgeCache = null;
       } else if (this.cfg.graphEdgeCacheIncrementalEnabled === false) {
+        // Rollback lever: restore the pre-#1904 null-on-every-write behavior.
         this.edgeCache = null;
       } else {
         // Trust an in-place push ONLY when WE are the sole writer since load:
@@ -660,6 +693,26 @@ export class GraphIndex {
     return appended;
   }
 
+  /**
+   * Cross-process coherence check for the incremental edge cache (issue #1904).
+   *
+   * Returns true iff every ENABLED graph file's current identity is explained
+   * ENTIRELY by THIS call's own append — no other process wrote to any graph
+   * file since load. Per file:
+   *   - inode must be unchanged. A local append (`appendFile`) keeps the inode;
+   *     an external atomic temp+rename rewrite (e.g. the edge-decay job) changes
+   *     it, so an inode change — even one that preserves byte length, such as
+   *     decaying confidence 0.9->0.8 — forces a reload (Codex).
+   *   - a file WE appended to (delta > 0): size must equal baseline + our exact
+   *     appended bytes. If it was absent at load (sentinel ino 0), our append
+   *     created it, so we accept size === delta and adopt the new identity.
+   *   - a file we did NOT touch (delta 0): size AND mtime must be unchanged, so
+   *     an in-place equal-length rewrite (mtime bump) or a peer append (size
+   *     bump) both force a reload.
+   * On success it commits the new identity baseline so the next append
+   * revalidates against post-this-write truth. Fail-open: an unreadable file
+   * (non-ENOENT) returns false, forcing a full reload.
+   */
   private async edgeFilesUnchangedExceptOurAppends(appended: GraphEdge[]): Promise<boolean> {
     if (!this.edgeCache) return false;
     const expectedDelta: Partial<Record<GraphType, number>> = {};
@@ -702,6 +755,7 @@ export class GraphIndex {
           if (cur.ino !== base.ino || cur.size !== base.size + delta) return false;
         }
       } else {
+        // Untouched file: identity must be byte-for-byte unchanged.
         if (cur.ino !== base.ino || cur.size !== base.size || cur.mtimeMs !== base.mtimeMs) {
           return false;
         }
@@ -781,191 +835,28 @@ export class GraphIndex {
     const recordPaths = opts?.recordPaths === true;
     const deadlineAtMs = opts?.deadlineAtMs;
     const deadlineExpired = (): boolean =>
-      typeof deadlineAtMs === "number" && Date.now() >= deadlineAtMs;
+      deadlineAtMs !== undefined && Date.now() >= deadlineAtMs;
 
     try {
       if (deadlineExpired()) return [];
       const allEdges = await this.loadEdgesCached();
       if (deadlineExpired()) return [];
 
-      // Edges below the confidence floor are pruned at index time so neither
-      // direct activation nor downstream BFS expansion can re-introduce them.
-      const adj = new Map<string, GraphEdge[]>();
-      for (let i = 0; i < allEdges.length; i += 1) {
-        if ((i & 1023) === 0 && deadlineExpired()) return [];
-        const edge = allEdges[i];
-        const conf = readEdgeConfidence(edge);
-        if (conf < floor) continue;
-        if (!adj.has(edge.from)) adj.set(edge.from, []);
-        adj.get(edge.from)!.push(edge);
-        if (edge.type !== "causal") {
-          if (!adj.has(edge.to)) adj.set(edge.to, []);
-          adj.get(edge.to)!.push({ ...edge, from: edge.to, to: edge.from });
-        }
-      }
-      const seedSet = new Set(seeds);
-      const scores = new Map<string, number>(); // candidate path → accumulated activation score
+      const indexed = buildIndexedActivationAdjacency(allEdges, floor, deadlineExpired);
+      if (!indexed) return [];
 
-      const provenance = new Map<
-        string,
-        {
-          seed: string;
-          hopDepth: number;
-          decayedWeight: number;
-          graphType: "entity" | "time" | "causal";
-          edgeConfidence: number;
-          pathKey: string;
-        }
-      >();
-      let frontier = new Map<string, { node: string; seed: string; activation: number }>();
-      const reachedBySeed = new Map<string, Set<string>>();
-      const pathTracker = recordPaths ? new ActivationPathTracker(seeds) : null;
-      const predecessors = pathTracker?.predecessors ?? null;
-      for (const seed of seeds) {
-        frontier.set(`${seed}\0${seed}`, { node: seed, seed, activation: 1 });
-        reachedBySeed.set(seed, new Set([seed]));
-      }
-      const finalizeScores = () => {
-        const results = Array.from(scores.entries())
-          .map(([p, score]) => ({
-            path: p,
-            score,
-            seed: provenance.get(p)?.seed ?? "",
-            hopDepth: provenance.get(p)?.hopDepth ?? 0,
-            decayedWeight: provenance.get(p)?.decayedWeight ?? 0,
-            graphType: provenance.get(p)?.graphType ?? "entity",
-            edgeConfidence: provenance.get(p)?.edgeConfidence ?? 1,
-          }))
-          .sort((a, b) => {
-            const scoreDelta = b.score - a.score;
-            if (scoreDelta !== 0 || !recordPaths) return scoreDelta;
-            return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-          });
-        if (!recordPaths || !predecessors) return results;
-        return results.map((result) => {
-          const seed = provenance.get(result.path)?.seed;
-          return {
-            ...result,
-            activationPath:
-              seed === undefined ? null : reconstructActivationPath(seed, result.path, predecessors, steps),
-          };
-        });
-      };
-
-      for (let hop = 0; hop < steps && frontier.size > 0; hop++) {
-        if (deadlineExpired()) return finalizeScores();
-        const nextFrontier = new Map<string, { node: string; seed: string; activation: number }>();
-
-        for (const { node, seed: sourceSeed, activation } of frontier.values()) {
-          const edges = adj.get(node) ?? [];
-          for (let i = 0; i < edges.length; i += 1) {
-            if ((i & 1023) === 0 && deadlineExpired()) return finalizeScores();
-            const edge = edges[i];
-            const neighbor = edge.to === node ? edge.from : edge.to;
-            const conf = readEdgeConfidence(edge);
-            // Defense in depth: the adjacency build already drops sub-floor
-            // edges, but if a synthesized reverse edge ever bypassed that
-            // path, this guard keeps spreading activation honest.
-            if (conf < floor) continue;
-            const score = activation * edge.weight * conf * decay;
-            const reachedForSeed = reachedBySeed.get(sourceSeed);
-            if (reachedForSeed?.has(neighbor)) {
-              continue;
-            }
-            const candidatePathKey =
-              pathTracker && !seedSet.has(neighbor)
-                ? pathTracker.consider(
-                    sourceSeed,
-                    node,
-                    neighbor,
-                    hop + 1,
-                    score,
-                    conf,
-                    edge.type,
-                  )
-                : "";
-
-            if (!seedSet.has(neighbor)) {
-              const existing = scores.get(neighbor) ?? 0;
-              scores.set(neighbor, existing + score);
-
-              const prev = provenance.get(neighbor);
-              const candidateWinner: ActivationPathCandidate = {
-                hopDepth: hop + 1,
-                landingStrength: score,
-                pathKey: candidatePathKey,
-              };
-              const shouldReplace =
-                !prev ||
-                (recordPaths
-                  ? compareActivationPathCandidates(candidateWinner, {
-                      hopDepth: prev.hopDepth,
-                      landingStrength: prev.decayedWeight,
-                      pathKey: prev.pathKey,
-                    }) > 0
-                  : hop + 1 < prev.hopDepth ||
-                    (hop + 1 === prev.hopDepth && score > prev.decayedWeight));
-              if (shouldReplace) {
-                provenance.set(neighbor, {
-                  seed: sourceSeed,
-                  hopDepth: hop + 1,
-                  decayedWeight: score,
-                  graphType: edge.type,
-                  edgeConfidence: conf,
-                  pathKey: candidatePathKey,
-                });
-              }
-
-
-              if (hop + 1 < steps) {
-                const frontierKey = `${sourceSeed}\0${neighbor}`;
-                const existingFrontier = nextFrontier.get(frontierKey);
-                if (existingFrontier) {
-                  existingFrontier.activation += score;
-                } else {
-                  nextFrontier.set(frontierKey, {
-                    node: neighbor,
-                    seed: sourceSeed,
-                    activation: score,
-                  });
-                }
-              }
-            }
-          }
-        }
-
-        for (const { node, seed } of nextFrontier.values()) {
-          reachedBySeed.get(seed)?.add(node);
-        }
-        frontier = nextFrontier;
-      }
-
-      // Issue #681 PR 3/3 — optional PageRank-style refinement.
-      // Redistributes a node's accumulated activation along its outgoing
-      // edges, weighted by edge confidence. Damping is fixed at the
-      // canonical 0.85 so the ranking stays comparable across queries;
-      // the `iterations` knob bounds compute, not behavior shape.
-      if (!deadlineExpired() && iterations > 0 && scores.size > 1) {
-        applyPageRankRefinement(scores, adj, {
-          iterations,
-          floor,
-          damping: 0.85,
-          deadlineAtMs,
-        });
-      }
-
-      if (deadlineExpired()) return finalizeScores();
-      if (this.cfg.graphLateralInhibitionEnabled && scores.size > 1) {
-        const inhibited = applyLateralInhibition(scores, {
-          beta: this.cfg.graphLateralInhibitionBeta,
-          topM: this.cfg.graphLateralInhibitionTopM,
-        });
-        for (const [k, v] of inhibited) {
-          scores.set(k, v);
-        }
-      }
-
-      return finalizeScores();
+      return runSpreadingActivationSync(indexed, {
+        seeds,
+        steps,
+        decay,
+        floor,
+        iterations,
+        lateralInhibitionEnabled: this.cfg.graphLateralInhibitionEnabled,
+        lateralInhibitionBeta: this.cfg.graphLateralInhibitionBeta,
+        lateralInhibitionTopM: this.cfg.graphLateralInhibitionTopM,
+        recordPaths,
+        deadlineAtMs,
+      });
     } catch (err) {
       const { log } = await import("./logger.js");
       log.warn(`[graph] spreadingActivation error: ${err}`);
@@ -1000,127 +891,4 @@ export function clampPageRankIterations(raw: unknown): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
   if (raw <= 0) return 0;
   return Math.floor(raw);
-}
-
-/**
- * PageRank-style refinement on top of the BFS activation map.
- *
- * Each iteration redistributes a fraction of every node's score along
- * its outgoing edges, scaled by edge confidence. Confidence below
- * `floor` is filtered out before redistribution, mirroring the BFS
- * pruning rule. Mutates `scores` in place.
- *
- * Exported for tests; in production, call sites pass the same adjacency
- * map already used by BFS so behavior stays consistent.
- */
-export function applyPageRankRefinement(
-  scores: Map<string, number>,
-  adj: Map<string, GraphEdge[]>,
-  opts: { iterations: number; floor: number; damping: number; deadlineAtMs?: number }
-): void {
-  const { iterations, floor, damping, deadlineAtMs } = opts;
-  if (iterations <= 0 || scores.size === 0) return;
-  const safeDamping = Math.min(1, Math.max(0, damping));
-  const deadlineExpired = (): boolean =>
-    typeof deadlineAtMs === "number" && Date.now() >= deadlineAtMs;
-
-  // Pre-compute confidence-weighted out-edge totals for normalization.
-  // Done once per refinement, not per iteration, since adjacency is
-  // immutable inside the loop.
-  //
-  // Codex P1 (#735): the denominator MUST be computed over the same
-  // eligible-neighbor set the iteration redistributes into — i.e.
-  // edges whose neighbor is in `scores`. Counting edges-to-seeds (or
-  // edges-to-unseen-nodes) in the denominator while dropping their
-  // flow during iteration leaks `safeDamping × score` every pass and
-  // collapses leaf candidates' scores instead of just re-ranking them.
-  const eligible = (edge: GraphEdge, fromNode: string): boolean => {
-    if (readEdgeConfidence(edge) < floor) return false;
-    const neighbor = edge.to === fromNode ? edge.from : edge.to;
-    return scores.has(neighbor);
-  };
-  const outboundTotal = new Map<string, number>();
-  for (const [node, edges] of adj.entries()) {
-    if (deadlineExpired()) return;
-    if (!scores.has(node)) continue; // only candidate nodes redistribute
-    let sum = 0;
-    for (const edge of edges) {
-      if (!eligible(edge, node)) continue;
-      sum += readEdgeConfidence(edge) * edge.weight;
-    }
-    if (sum > 0) outboundTotal.set(node, sum);
-  }
-
-  for (let i = 0; i < iterations; i += 1) {
-    if (deadlineExpired()) return;
-    const next = new Map<string, number>();
-    // Teleport / damping floor: every node retains `(1 - damping) * score`
-    // of its current activation so dangling nodes do not bleed to zero.
-    for (const [node, score] of scores) {
-      next.set(node, (1 - safeDamping) * score);
-    }
-    for (const [node, score] of scores) {
-      const outEdges = adj.get(node);
-      const total = outboundTotal.get(node);
-      // Dangling-node fallback: when a candidate has zero eligible
-      // outflow (no in-scores neighbors above the floor), the
-      // `safeDamping × score` portion would otherwise evaporate. Keep
-      // it on `node` so total mass is conserved and the score reflects
-      // the candidate's standing rather than its in-degree topology.
-      if (!outEdges || outEdges.length === 0 || !total || total <= 0) {
-        next.set(node, (next.get(node) ?? 0) + safeDamping * score);
-        continue;
-      }
-      for (let edgeIndex = 0; edgeIndex < outEdges.length; edgeIndex += 1) {
-        if ((edgeIndex & 1023) === 0 && deadlineExpired()) return;
-        const edge = outEdges[edgeIndex];
-        if (!eligible(edge, node)) continue;
-        const conf = readEdgeConfidence(edge);
-        const neighbor = edge.to === node ? edge.from : edge.to;
-        const flow = safeDamping * score * ((conf * edge.weight) / total);
-        next.set(neighbor, (next.get(neighbor) ?? 0) + flow);
-      }
-    }
-    for (const [node, score] of next) {
-      scores.set(node, score);
-    }
-  }
-}
-
-/**
- * Lateral inhibition (Synapse-inspired).
- *
- * For each node, the top-M higher-activation competitors exert inhibition
- * proportional to their activation difference. Output is clamped to [0, ∞).
- *
- * No sigmoid is applied here — downstream `normalizeGraphActivationScore`
- * already applies x/(1+x) soft squash, so adding a sigmoid would double-
- * normalize and cap graph influence at ~50%.
- *
- * Formula: u_hat_i = max(0, u_i - beta * sum_{k in top-M where u_k > u_i}(u_k - u_i))
- *
- * When beta=0 or topM=0, returns original scores unchanged (no-op).
- */
-export function applyLateralInhibition(
-  scores: Map<string, number>,
-  opts: { beta: number; topM: number }
-): Map<string, number> {
-  const { beta, topM } = opts;
-  if (beta === 0 || topM === 0) return new Map(scores);
-
-  const sorted = Array.from(scores.entries()).sort((a, b) => b[1] - a[1]);
-  const topCompetitors = sorted.slice(0, topM);
-
-  const result = new Map<string, number>();
-  for (const [node, u] of scores) {
-    let inhibition = 0;
-    for (const [, uK] of topCompetitors) {
-      if (uK > u) {
-        inhibition += uK - u;
-      }
-    }
-    result.set(node, Math.max(0, u - beta * inhibition));
-  }
-
-  return result;
 }

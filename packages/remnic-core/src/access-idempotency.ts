@@ -16,6 +16,8 @@ type AccessIdempotencyTestHooks = {
   lockHeartbeatMs?: number;
   beforeLockOwnerWrite?: (lockPath: string, ownerToken: string) => Promise<void> | void;
   beforeStaleLockUnlink?: () => Promise<void> | void;
+  /** Test seam: called immediately before reload() actually reads the state file. */
+  onReloadRead?: () => void;
 };
 
 let testHooks: AccessIdempotencyTestHooks | null = null;
@@ -42,11 +44,32 @@ export function setAccessIdempotencyTestHooks(hooks: AccessIdempotencyTestHooks 
   testHooks = hooks;
 }
 
+type AccessIdempotencyFileSnapshot = {
+  mtimeMs: number;
+  size: number;
+  ctimeMs: number;
+  dev: number;
+  ino: string;
+};
+
+function sameAccessIdempotencySnapshot(
+  left: AccessIdempotencyFileSnapshot,
+  right: AccessIdempotencyFileSnapshot,
+): boolean {
+  return (
+    left.mtimeMs === right.mtimeMs &&
+    left.size === right.size &&
+    left.ctimeMs === right.ctimeMs &&
+    left.dev === right.dev &&
+    left.ino === right.ino
+  );
+}
+
 export class AccessIdempotencyStore {
   private readonly statePath: string;
   private readonly lockPath: string;
   private readonly keyLockDir: string;
-  private loadedMtimeMs = 0;
+  private loadedSnapshot: AccessIdempotencyFileSnapshot | null = null;
   private state: Record<string, AccessIdempotencyEntry> = {};
   private writeQueue: Promise<void> = Promise.resolve();
 
@@ -73,6 +96,12 @@ export class AccessIdempotencyStore {
   async put(key: string, requestHash: string, response: unknown): Promise<void> {
     await this.withWriteQueue(async () => {
       await this.reload({ forceRefresh: true });
+      // Invalidate the snapshot before mutating state: if flush() fails, the
+      // file on disk is unchanged but this.state already holds the new key and
+      // any capacity pruning. A still-warm loadedSnapshot would make the next
+      // forced reload skip the disk read and serve (or drop) entries that were
+      // never persisted.
+      this.loadedSnapshot = null;
       this.state[key] = {
         recordedAt: new Date().toISOString(),
         requestHash,
@@ -90,31 +119,39 @@ export class AccessIdempotencyStore {
   }
 
   private async reload(options: { forceRefresh?: boolean } = {}): Promise<void> {
-    if (options.forceRefresh === true) {
-      try {
-        const fileStat = await stat(this.statePath);
-        if (fileStat.mtimeMs < this.loadedMtimeMs) {
-          return;
-        }
-      } catch {
-        this.state = {};
-        this.loadedMtimeMs = 0;
-        return;
-      }
+    const fileStat = await this.readStat();
+    if (fileStat === null) {
+      this.state = {};
+      this.loadedSnapshot = null;
+      return;
+    }
+    // An unchanged on-disk inode (mtime, size, ctime, dev/ino) keeps the in-memory
+    // snapshot: every keyed observe used to re-read and JSON.parse the whole state
+    // file here, which is what pegged the event loop on the live host (P0 2026-12-20,
+    // 382 KB / 512 entries, ~16 ms of synchronous parse per request). A write by
+    // this process updates loadedSnapshot in flush(); a peer's atomic rename at
+    // equal mtime/size still changes inode/ctime and must re-read.
+    if (
+      options.forceRefresh === true &&
+      this.loadedSnapshot !== null &&
+      sameAccessIdempotencySnapshot(fileStat, this.loadedSnapshot)
+    ) {
+      return;
     }
     try {
+      testHooks?.onReloadRead?.();
       const raw = await readFile(this.statePath, "utf-8");
       const parsed = JSON.parse(raw) as Record<string, AccessIdempotencyEntry>;
       if (parsed && typeof parsed === "object") {
         this.state = parsed;
-        this.loadedMtimeMs = await this.readMtimeMs();
+        this.loadedSnapshot = fileStat;
         return;
       }
     } catch {
       // Missing or malformed state should fail open to an empty store.
     }
     this.state = {};
-    this.loadedMtimeMs = 0;
+    this.loadedSnapshot = null;
   }
 
   private async prune(): Promise<void> {
@@ -154,15 +191,23 @@ export class AccessIdempotencyStore {
       } finally {
         await unlink(tempPath).catch(() => undefined);
       }
-      this.loadedMtimeMs = await this.readMtimeMs();
+      const written = await this.readStat();
+      this.loadedSnapshot = written;
     });
   }
 
-  private async readMtimeMs(): Promise<number> {
+  private async readStat(): Promise<AccessIdempotencyFileSnapshot | null> {
     try {
-      return (await stat(this.statePath)).mtimeMs;
+      const fileStat = await stat(this.statePath);
+      return {
+        mtimeMs: fileStat.mtimeMs,
+        size: fileStat.size,
+        ctimeMs: fileStat.ctimeMs,
+        dev: fileStat.dev,
+        ino: String(fileStat.ino),
+      };
     } catch {
-      return 0;
+      return null;
     }
   }
 

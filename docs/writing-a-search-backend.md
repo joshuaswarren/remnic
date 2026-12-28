@@ -50,6 +50,7 @@ interface SearchResult {
 |--------|---------|-------|
 | `probe()` | Test connectivity and initialize | Called on startup. Return `true` if ready, `false` otherwise. |
 | `isAvailable()` | Synchronous availability check | Return cached result from last `probe()`. |
+| `markUnavailable()` | Optional. Set the backend's `available` flag to `false` | Called by the post-ready search sync (`startupSearchSync`) before it drops the backend because its collection is missing. Without it, that sync sets an `available` field to `false` if the backend has one. The initialization collection check drops the backend without either step, so do not rely on this call for every drop. Other availability state, such as a QMD daemon connection, is left as is, so `isAvailable()` may still return `true`. |
 | `debugStatus()` | Human-readable status string | Used in `openclaw engram stats` output. |
 
 ### Search

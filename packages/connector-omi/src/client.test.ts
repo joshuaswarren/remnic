@@ -12,6 +12,22 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+/** A 200 conversations page carrying the API's pagination headers. */
+function pagedResponse(
+  rows: Array<{ id: string }>,
+  headers: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(rows), {
+    status: 200,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+}
+
+const DAY = {
+  startIso: "2026-06-10T00:00:00Z",
+  endIso: "2026-06-11T00:00:00Z",
+};
+
 function makeClient(
   responses: Array<Response | Error>,
   options: Partial<ConstructorParameters<typeof OmiClient>[0]> = {},
@@ -111,6 +127,80 @@ test("offset pagination advances only on full pages", async () => {
     offset: first.nextOffset ?? 0,
   });
   assert.equal(second.nextOffset, null);
+});
+
+test("a short page continues from X-Omi-Next-Offset while X-Omi-Has-More is true", async () => {
+  const { client, calls } = makeClient([
+    pagedResponse([{ id: "late-1" }, { id: "late-2" }], {
+      "X-Omi-Has-More": "true",
+      // Counts stored rows, including ones the list skipped, so it is
+      // not offset + returned rows.
+      "X-Omi-Next-Offset": "37",
+    }),
+    pagedResponse([{ id: "early-1" }], { "X-Omi-Has-More": "false" }),
+  ]);
+  const first = await client.listConversations(DAY);
+  assert.deepEqual(first.conversations.map((c) => c.id), ["late-1", "late-2"]);
+  assert.equal(first.nextOffset, 37);
+  const second = await client.listConversations({ ...DAY, offset: first.nextOffset ?? 0 });
+  assert.deepEqual(second.conversations.map((c) => c.id), ["early-1"]);
+  assert.equal(second.nextOffset, null);
+  assert.equal(new URL(calls[1].url).searchParams.get("offset"), "37");
+});
+
+test("an empty page is not the end while the API reports more rows", async () => {
+  const { client } = makeClient([
+    pagedResponse([], { "X-Omi-Has-More": "true", "X-Omi-Next-Offset": "40" }),
+    pagedResponse([], { "X-Omi-List-Truncated": "true", "X-Omi-Next-Offset": "80" }),
+    pagedResponse([{ id: "only" }], { "X-Omi-Next-Offset": "12" }),
+  ]);
+  assert.equal((await client.listConversations(DAY)).nextOffset, 40);
+  assert.equal((await client.listConversations({ ...DAY, offset: 40 })).nextOffset, 80);
+  // The next-offset header alone means more rows exist.
+  assert.equal((await client.listConversations(DAY)).nextOffset, 12);
+});
+
+test("X-Omi-Has-More false ends pagination even on a full page", async () => {
+  const fullPage = Array.from({ length: 100 }, (_, index) => ({ id: `c${index}` }));
+  const { client } = makeClient([
+    pagedResponse(fullPage, { "X-Omi-Has-More": "false" }),
+  ]);
+  assert.equal((await client.listConversations(DAY)).nextOffset, null);
+});
+
+test("more rows without a usable next offset resume after the rows returned", async () => {
+  const { client } = makeClient([
+    pagedResponse([{ id: "a" }, { id: "b" }, { id: "c" }], {
+      "X-Omi-Has-More": "true",
+    }),
+    // A next offset that does not move forward cannot be followed.
+    pagedResponse([{ id: "d" }], {
+      "X-Omi-Has-More": "true",
+      "X-Omi-Next-Offset": "50",
+    }),
+    pagedResponse([{ id: "e" }], {
+      "X-Omi-Has-More": "true",
+      "X-Omi-Next-Offset": "not-a-number",
+    }),
+  ]);
+  assert.equal((await client.listConversations(DAY)).nextOffset, 3);
+  assert.equal((await client.listConversations({ ...DAY, offset: 50 })).nextOffset, 51);
+  assert.equal((await client.listConversations({ ...DAY, offset: 9 })).nextOffset, 10);
+});
+
+test("an incomplete page that cannot be continued fails instead of ending the day", async () => {
+  const stuck: Array<Record<string, string>> = [
+    { "X-Omi-Has-More": "true" },
+    { "X-Omi-List-Truncated": "true" },
+    { "X-Omi-Has-More": "true", "X-Omi-Next-Offset": "20" },
+  ];
+  for (const headers of stuck) {
+    const { client } = makeClient([pagedResponse([], headers)]);
+    await assert.rejects(client.listConversations({ ...DAY, offset: 20 }), {
+      name: "OmiApiError",
+      message: /more conversations after offset 20/,
+    });
+  }
 });
 
 test("listConversations keeps Remnic day windows half-open", async () => {

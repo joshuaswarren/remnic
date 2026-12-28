@@ -631,7 +631,7 @@ test("resolveNamespaceCapabilities: result is frozen", () => {
 //
 // ---------------------------------------------------------------------------
 
-const QMD_FIELD_TO_FLAG: Record<keyof QmdCapabilitySet, string> = {
+const QMD_FIELD_TO_FLAG = {
   qmd: "qmdEnabled",
   qmdTierMigration: "qmdTierMigrationEnabled",
   qmdTierAutoBackfill: "qmdTierAutoBackfillEnabled",
@@ -644,7 +644,8 @@ const QMD_FIELD_TO_FLAG: Record<keyof QmdCapabilitySet, string> = {
   qmdIntentHints: "qmdIntentHintsEnabled",
   qmdExplain: "qmdExplainEnabled",
   qmdAutoUpgrade: "qmdAutoUpgradeEnabled",
-};
+  qmdDaemonSlowHybridHedge: "qmdDaemonSlowHybridHedgeEnabled",
+} satisfies Record<keyof QmdCapabilitySet, string>;
 
 const QMD_FIELDS = Object.keys(QMD_FIELD_TO_FLAG) as Array<keyof QmdCapabilitySet>;
 
@@ -1001,6 +1002,7 @@ const CONSOLIDATION_FIELD_TO_FLAG = {
   patternReinforcement: "patternReinforcementEnabled",
   continuityAudit: "continuityAuditEnabled",
   graphEdgeDecay: "graphEdgeDecayEnabled",
+  consolidationEnabled: "consolidationEnabled",
 } satisfies Record<keyof ConsolidationCapabilitySet, string>;
 
 const CONSOLIDATION_FIELDS = Object.keys(CONSOLIDATION_FIELD_TO_FLAG) as Array<keyof ConsolidationCapabilitySet>;
@@ -1033,7 +1035,7 @@ test("resolveConsolidationCapabilities returns a frozen object", () => {
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 
-const RECALL_AUX_FIELD_TO_FLAG: Record<keyof RecallAuxiliaryCapabilitySet, string> = {
+const RECALL_AUX_FIELD_TO_FLAG = {
   causalRuleExtraction: "causalRuleExtractionEnabled",
   correction: "correctionEnabled",
   continuityIncidentLogging: "continuityIncidentLoggingEnabled",
@@ -1048,7 +1050,8 @@ const RECALL_AUX_FIELD_TO_FLAG: Record<keyof RecallAuxiliaryCapabilitySet, strin
   compactionReset: "compactionResetEnabled",
   entityRetrieval: "entityRetrievalEnabled",
   cronRecallPolicy: "cronRecallPolicyEnabled",
-};
+  explicitMinimum: "recallExplicitMinimumEnabled",
+} satisfies Record<keyof RecallAuxiliaryCapabilitySet, string>;
 
 const RECALL_AUX_FIELDS = Object.keys(RECALL_AUX_FIELD_TO_FLAG) as Array<keyof RecallAuxiliaryCapabilitySet>;
 

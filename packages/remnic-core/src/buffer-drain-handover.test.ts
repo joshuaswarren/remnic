@@ -9,6 +9,7 @@ import type { BufferStorage } from "./buffer-persistence.js";
 import type { SessionObserverState } from "./session-observer-state.js";
 import type { TranscriptManager } from "./transcript.js";
 import { SmartBuffer } from "./buffer.js";
+import { BufferSessionWal } from "./storage/buffer-session-wal.js";
 import { parseConfig } from "./config.js";
 import { ClaimBufferStorage } from "./orchestration/buffer-drain-runner.js";
 import { ExtractionDrain } from "./orchestration/extraction-drain.js";
@@ -16,7 +17,7 @@ import type { ExtractionPreemptHandle } from "./orchestration/extraction-queue-c
 import { ExtractionQueueCoordinator } from "./orchestration/extraction-queue-coordinator.js";
 import type { ExtractionRunResult } from "./orchestration/extraction-run.js";
 import { TurnIngestionCoordinator, type TurnIngestionDeps } from "./orchestration/turn-ingestion.js";
-import { BufferDrainClaims, type DrainLease } from "./storage/buffer-drain-claims.js";
+import type { BufferDrainClaims, DrainLease } from "./storage/buffer-drain-claims.js";
 import { bufferSessionFileName } from "./storage/buffer-session-files.js";
 import { BufferSessionFiles } from "./storage/buffer-session-files.js";
 import type { BufferState } from "./types.js";
@@ -66,10 +67,12 @@ interface Harness {
 }
 
 /** A SmartBuffer wired exactly like the daemon wires it: storage methods backed by BufferSessionFiles. */
-function makeHarness(): Harness {
+function makeHarness(wal = false): Harness {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), "remnic-handover-"));
-  const files = new BufferSessionFiles(stateDir, plainIo());
-  const claims = new BufferDrainClaims(stateDir, plainIo());
+  const files = wal
+    ? BufferSessionWal.open(stateDir, plainIo(), { seal: (content) => Buffer.from(content), open: (blob) => Buffer.from(blob) })
+    : new BufferSessionFiles(stateDir, plainIo());
+  const claims = files.claims;
   const storage: BufferStorage = {
     loadBuffer: () => files.load(),
     saveBuffer: (state: BufferState) => files.reconcile(state),
@@ -77,6 +80,7 @@ function makeHarness(): Harness {
     saveBufferAdmissionIdempotency: (state: BufferState) => files.saveAdmissionIdempotency(state),
     deleteBufferSession: (key: string) => files.remove(key),
     isBufferSessionClaimed: (key: string) => files.isClaimed(key),
+    bufferDrainClaims: () => claims,
   };
   const buffer = new SmartBuffer(makeConfig(), storage);
   const now = new Date().toISOString();
@@ -105,6 +109,107 @@ function asStub<T>(cause: unknown): T {
   // SAFETY: the caller supplies the stub shape the scenario exercises.
   return cause as T;
 }
+
+for (const phase of ["pending", "partial", "acked"] as const) {
+  test(`at the entry cap a quiet session owned by a separate worker frees a slot (${phase})`, async () => {
+    const h = makeHarness();
+    try {
+      const server = new SmartBuffer({ ...makeConfig(), bufferMaxSessions: 2 }, h.storage);
+      const pinned = { ...turn("original"), acceptedCapture: true };
+      const incoming = [{ bufferKey: "new", turns: [turn("next", "new")] }];
+      await server.addTurnsBounded([{ bufferKey: "sess-1", turns: [pinned, turn("second")] }]);
+      await server.save();
+      assert.equal(await server.addTurnsBounded(incoming), null, "no claim yet: refuse rather than evict");
+      assert.equal(await h.claims.claimFromSessionFile("sess-1", h.lease), "claimed");
+      if (phase !== "pending") {
+        const before = await h.claims.load("sess-1");
+        const remainder = phase === "partial" ? [turn("second")] : [];
+        await h.claims.writeEntry("sess-1", h.lease.ownerId, entry(remainder), before!.entry);
+        if (phase === "acked") assert.equal(await h.claims.ack("sess-1", h.lease.ownerId), "acked");
+      }
+      // Compare the actual files: flat, just-renamed session bodies don't
+      // store claimedAt and synthesize it on every load.
+      const dir = path.join(h.stateDir, "buffer", "drain");
+      const snapshot = () => readdirSync(dir).sort().map((name) => [name, readFileSync(path.join(dir, name))]);
+      const before = snapshot();
+      assert.ok(before.length > 0);
+      assert.equal(await h.claims.coversLiveEntry("sess-1", entry([pinned, pinned])), false, "one copy cannot cover two");
+      assert.equal(await h.claims.coversLiveEntry("sess-1", { ...entry([pinned]), retainedTurns: [pinned] }), false);
+      assert.equal(await h.claims.coversLiveEntry("sess-1", entry([turn("same count, different content")])), false);
+      const admitted = await server.addTurnsBoundedForObserveReplay(incoming, "replay-1");
+      assert.ok(Array.isArray(admitted));
+      assert.deepEqual(server.getTurns("sess-1"), []);
+      assert.equal(server.getTurns("new").length, 1);
+      await server.save();
+      assert.deepEqual(snapshot(), before, "no durable deletion, rewrite or re-enqueue");
+      assert.equal(await server.addTurnsBoundedForObserveReplay(incoming, "replay-1"), "duplicate");
+    } finally {
+      h.cleanup();
+    }
+  });
+}
+
+test("admission leaves a mirror in place while the worker owns the mutation lock", async (t) => {
+  const h = makeHarness();
+  t.after(h.cleanup);
+  const original = turn("busy");
+  await h.buffer.addTurn("sess-1", original);
+  assert.equal(await h.claims.claimFromSessionFile("sess-1", h.lease), "claimed");
+  const lock = path.join(h.stateDir, "buffer", "drain", `${bufferSessionFileName("sess-1")}.lock`);
+  writeFileSync(lock, "active worker\n");
+  assert.equal(await h.claims.coversLiveEntry("sess-1", entry([original])), false);
+});
+
+for (const wal of [false, true]) {
+  for (const acked of [false, true]) {
+    test(`identical new captures survive mirror reclamation (wal=${wal}, acked=${acked})`, async (t) => {
+      const h = makeHarness(wal);
+      t.after(h.cleanup);
+      const server = new SmartBuffer({ ...makeConfig(), bufferMaxSessions: 2, bufferSaveDebounceMs: 60_000 }, h.storage);
+      const original = { ...turn("same occurrence text"), acceptedCapture: true };
+      const batch = [{ bufferKey: "sess-1", turns: [original] }];
+      assert.ok(await server.addTurnsBoundedForObserveReplay(batch, "first"));
+      await server.flushPendingSave({ throwOnFailure: true });
+      assert.equal(await h.claims.claimFromSessionFile("sess-1", h.lease), "claimed");
+      if (acked) {
+        await h.claims.writeEntry("sess-1", h.lease.ownerId, entry([]), entry([original]));
+        assert.equal(await h.claims.ack("sess-1", h.lease.ownerId), "acked");
+      }
+      assert.ok(await server.addTurnBounded("other", turn("other", "other")));
+      await server.flushPendingSave({ throwOnFailure: true });
+      assert.equal(await h.claims.claimFromSessionFile("other", h.lease), "claimed");
+      const repeat = [{ bufferKey: "sess-1", turns: [original, original] }];
+      assert.ok(Array.isArray(await server.addTurnsBoundedForObserveReplay(repeat, "second")));
+      await server.flushPendingSave({ throwOnFailure: true });
+      assert.equal(await server.addTurnsBoundedForObserveReplay(repeat, "second"), "duplicate");
+      const pending = acked
+        ? (await h.storage.loadBuffer()).entries?.["sess-1"]
+        : (await h.claims.load("sess-1"))?.entry;
+      assert.deepEqual(pending?.turns.map((t) => t.content), Array(acked ? 2 : 3).fill(original.content));
+    });
+  }
+}
+
+test("WAL handover frees a stale slot without partially admitting a mixed-key batch", async () => {
+  const h = makeHarness(true);
+  try {
+    const server = new SmartBuffer({ ...makeConfig(), bufferMaxSessions: 2 }, h.storage);
+    await server.addTurnBounded("sess-1", turn("original"));
+    await server.save();
+    assert.equal(await h.claims.claimFromSessionFile("sess-1", h.lease), "claimed");
+    const batches = ["sess-1", "next"].map((key) => ({ bufferKey: key, turns: [turn("late", key)] }));
+    assert.equal(await server.addTurnsBounded(batches), null, "a key in the incoming batch must be retained");
+    assert.equal(server.getTurns("next").length, 0);
+    assert.equal(server.getTurns("sess-1").length, 1);
+    assert.ok(await server.addTurnBounded("next", turn("new", "next")));
+    assert.deepEqual(server.getTurns("sess-1"), []);
+    await server.save();
+    assert.deepEqual((await h.claims.load("sess-1"))?.entry.turns, [turn("original")]);
+    assert.deepEqual((await h.storage.loadBuffer()).entries?.next?.turns, [turn("new", "next")]);
+  } finally {
+    h.cleanup();
+  }
+});
 
 test("a claimed session's save hands over and evicts instead of writing a session file", async () => {
   const h = makeHarness();

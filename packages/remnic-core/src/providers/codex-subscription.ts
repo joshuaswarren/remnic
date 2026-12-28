@@ -118,6 +118,18 @@ export class CodexSubscriptionTimeoutError extends Error {
   }
 }
 
+/** Abort reason for a request that ran past the caller's deadline. The provider
+ * recognizes it by type, so its message can be reworded freely (issue #3941). */
+export class TaskLlmDeadlineError extends Error {
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`task LLM timed out after ${timeoutMs}ms`);
+    this.name = "TimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export interface CodexSubscriptionExecRequest {
   executable: string;
   args: string[];
@@ -304,6 +316,7 @@ async function runCodexSubscriptionRequest(
     throw new CodexSubscriptionTimeoutError(timeoutMs);
   }
   let tempDir: string | undefined;
+  let timedOut = false;
   try {
     tempDir = await mkdtemp(path.join(deps.tmpdir?.() ?? os.tmpdir(), "remnic-codex-sub-"));
     const workspacePath = path.join(tempDir, "workspace");
@@ -343,9 +356,17 @@ async function runCodexSubscriptionRequest(
       );
     }
     return { content, ...usageFrom(result) };
+  } catch (error) {
+    timedOut = error instanceof CodexSubscriptionTimeoutError;
+    throw error;
   } finally {
     if (tempDir) {
-      await rm(tempDir, { force: true, recursive: true }).catch(() => {});
+      // A timed-out child can write until its SIGKILL, up to 1 s later. The
+      // retries outlast that, so a write during the delete leaves nothing behind.
+      const cleanup = rm(tempDir, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+      // The caller waits at most 25 ms past its deadline. A slow delete must
+      // not use that up and turn the typed timeout into an empty result.
+      if (!timedOut) await cleanup;
     }
   }
 }
@@ -765,18 +786,12 @@ function readCounter(value: unknown): number | undefined {
 }
 
 function abortErrorOf(signal: AbortSignal): Error {
-  if (signal.reason instanceof CodexSubscriptionTimeoutError) return signal.reason;
-  const reason =
-    signal.reason instanceof Error
-      ? signal.reason
-      : signal.reason !== undefined
-        ? new Error(String(signal.reason))
-        : new DOMException("The operation was aborted.", "AbortError");
-  const match = /fallback LLM timed out after (\d+)ms/i.exec(reason.message);
-  if (match) {
-    return new CodexSubscriptionTimeoutError(Number(match[1]));
-  }
-  return reason;
+  const { reason } = signal;
+  if (reason instanceof TaskLlmDeadlineError) return new CodexSubscriptionTimeoutError(reason.timeoutMs);
+  if (reason instanceof Error) return reason;
+  return reason !== undefined
+    ? new Error(String(reason))
+    : new DOMException("The operation was aborted.", "AbortError");
 }
 
 function appendBounded(existing: string, next: string): string {
@@ -898,13 +913,9 @@ async function runSubprocess(executable: string, args: string[], options: Subpro
       });
     };
     const onAbort = (): void => {
-      const reasonText =
-        options.signal?.reason instanceof Error
-          ? options.signal.reason.message
-          : String(options.signal?.reason ?? "");
       terminate("SIGTERM");
       scheduleForcedKill();
-      if (/fallback LLM timed out after \d+ms/i.test(reasonText)) {
+      if (options.signal?.reason instanceof TaskLlmDeadlineError) {
         settleTimeout();
         return;
       }

@@ -1,10 +1,30 @@
+/**
+ * Contradiction Review Queue — storage for detected contradiction pairs (issue #520).
+ *
+ * Stores candidate pairs as JSON files under `memoryDir/.review/contradictions/`.
+ * Pair IDs are deterministic (sha256 of sorted memory IDs plus namespace when scoped) so reruns are idempotent.
+ *
+ * Lifecycle:
+ *   - `contradicts` → awaiting user review
+ *   - `duplicates` → auto-flagged for dedup (still needs user approval)
+ *   - `independent` / `both-valid` → dormant with cooldown
+ */
 
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { ContradictionVerdict } from "./contradiction-judge.js";
+import { isDeferred, isTerminalResolution, replacesUnfoundedEntry } from "./contradiction-review-state.js";
 
+// ── Types ──────────────────────────────────────────────────────────────────────
 
+/**
+ * Resolution verbs. The first five are contradiction-pair verbs; the last
+ * three resolve a `kind: "preference-drift"` item (issue #2371). Verb validity
+ * is per-kind — `executeResolution` rejects a cross-kind verb — but the stored
+ * union is shared so one review queue, one `review_resolve` surface, and one
+ * resolution record serve both item kinds.
+ */
 export type ResolutionVerb =
   | "keep-a"
   | "keep-b"
@@ -18,8 +38,10 @@ export type ResolutionVerb =
 /** Review-item kind. Absent on every pair written before issue #2371. */
 export type ReviewItemKind = "contradiction" | "preference-drift";
 
+/** Verbs valid for a `kind: "preference-drift"` item. */
 export const PREFERENCE_DRIFT_VERBS: readonly ResolutionVerb[] = ["keep", "supersede", "archive"];
 
+/** Verbs valid for a contradiction pair. */
 export const CONTRADICTION_VERBS: readonly ResolutionVerb[] = [
   "keep-a",
   "keep-b",
@@ -34,6 +56,7 @@ const VALID_RESOLUTION_VERBS: readonly ResolutionVerb[] = [
 ];
 
 export interface ContradictionPair {
+  /** Deterministic pair ID: sha256(sorted(memoryIdA, memoryIdB) plus namespace when scoped). */
   pairId: string;
   /** Memory IDs (sorted). */
   memoryIds: [string, string];
@@ -44,7 +67,9 @@ export interface ContradictionPair {
    * recent evidence that pointed away from it (second id).
    */
   kind?: ReviewItemKind;
+  /** Judge verdict. */
   verdict: ContradictionVerdict;
+  /** Judge rationale. */
   rationale: string;
   /** Judge confidence in [0, 1]. */
   confidence: number;
@@ -52,11 +77,13 @@ export interface ContradictionPair {
   detectedAt: string;
   /** ISO timestamp when last reviewed by user. */
   lastReviewedAt?: string;
+  /** Resolution verb applied by user. */
   resolution?: ResolutionVerb;
   /** ISO timestamp until which a non-terminal deferral remains hidden from review. */
   deferredUntil?: string;
   /** Content hashes captured for each referenced memory when this pair was judged. */
   memoryContentHashes?: Record<string, string>;
+  /** Namespace scope. */
   namespace?: string;
 }
 
@@ -75,6 +102,7 @@ const NEEDS_MORE_CONTEXT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const UNSCOPED_MIGRATION_MARKER_PREFIX = ".unscoped-migrated-";
 const UNSCOPED_MIGRATION_MARKER_SUFFIX = ".done";
 
+// ── Helpers ────────────────────────────────────────────────────────────────────
 
 export function computePairId(memoryIdA: string, memoryIdB: string, namespace?: string): string {
   const sorted = [memoryIdA, memoryIdB].sort();
@@ -90,19 +118,6 @@ export function isDefaultReviewNamespace(
 ): boolean {
   const requested = requestedNamespace?.trim();
   return !requested || requested === defaultNamespace || resolvedNamespace === defaultNamespace;
-}
-
-const TERMINAL_RESOLUTIONS: Partial<Record<ResolutionVerb, true>> = {
-  "keep-a": true,
-  "keep-b": true,
-  merge: true,
-  keep: true,
-  supersede: true,
-  archive: true,
-};
-
-function isTerminalResolution(resolution: ResolutionVerb | undefined): boolean {
-  return resolution !== undefined && TERMINAL_RESOLUTIONS[resolution] === true;
 }
 
 function preservesDirectResolution(resolution: ResolutionVerb | undefined): boolean {
@@ -128,10 +143,6 @@ function parseIsoMillis(value: string | undefined): number | null {
   if (!value) return null;
   const millis = new Date(value).getTime();
   return Number.isFinite(millis) ? millis : null;
-}
-
-function isDeferred(pair: Pick<ContradictionPair, "resolution" | "deferredUntil">): boolean {
-  return pair.resolution === "needs-more-context" || Boolean(pair.deferredUntil);
 }
 
 function deferralUntilMillis(pair: ContradictionPair): number | null {
@@ -263,6 +274,7 @@ function writePairFile(filePath: string, pair: ContradictionPair): void {
   try {
     fs.writeFileSync(tmpPath, JSON.stringify(pair, null, 2), "utf-8");
     fs.renameSync(tmpPath, filePath);
+    bumpContradictionQueueGeneration(path.dirname(filePath));
   } catch (error) {
     try {
       fs.rmSync(tmpPath, { force: true });
@@ -292,6 +304,7 @@ function suppliedMemoryHashesChanged(
   });
 }
 
+// ── Write ──────────────────────────────────────────────────────────────────────
 
 /**
  * Write a contradiction pair to the review queue.
@@ -307,17 +320,32 @@ export function writePair(
   if (pair.namespace === undefined) {
     clearUnscopedMigrationMarkers(memoryDir);
   }
+  return writePairIntoPreparedQueue(memoryDir, pair, options);
+}
+
+/** The queue directory exists and its migration markers are already cleared. */
+function writePairIntoPreparedQueue(
+  memoryDir: string,
+  pair: Omit<ContradictionPair, "pairId"> & { memoryIds: [string, string] },
+  options: WritePairOptions,
+): ContradictionPair {
   const pairId = computePairId(pair.memoryIds[0], pair.memoryIds[1], pair.namespace);
   const existing = readPair(memoryDir, pairId);
 
+  // Preserve terminal user resolutions if already reviewed.
   if (isTerminalResolution(existing?.resolution)) {
     return existing!;
   }
-  const contentChanged = Boolean(existing && suppliedMemoryHashesChanged(existing, pair));
+  // An entry with nothing to weigh against the new verdict is replaced on the
+  // same path as one whose memory changed.
+  const contentChanged = Boolean(
+    existing && (suppliedMemoryHashesChanged(existing, pair) || replacesUnfoundedEntry(existing, pair)),
+  );
   if (existing?.resolution === "both-valid" && options.cooldownDays === undefined && !contentChanged) {
     return existing;
   }
 
+  // Preserve active deferrals, but allow expired deferrals to be refreshed.
   const existingDeferralExpired = Boolean(existing && isDeferred(existing) && !isDeferralActive(existing));
   if (existing && isDeferralActive(existing) && !contentChanged) {
     return existing;
@@ -381,17 +409,29 @@ export function writePairs(
 ): ContradictionPair[] {
   const seen = new Set<string>();
   const results: ContradictionPair[] = [];
+  if (pairs.length === 0) return results;
 
-  for (const pair of pairs) {
-    const key = computePairId(pair.memoryIds[0], pair.memoryIds[1], pair.namespace);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    results.push(writePair(memoryDir, pair, options));
+  // Clearing the migration markers lists the whole queue directory. One
+  // listing covers the batch; a marker a peer writes while the batch runs is
+  // cleared by a second listing at the end, as the per-pair clear did.
+  const unscopedCount = pairs.filter((pair) => pair.namespace === undefined).length;
+  ensureDir(memoryDir);
+  if (unscopedCount > 0) clearUnscopedMigrationMarkers(memoryDir);
+  try {
+    for (const pair of pairs) {
+      const key = computePairId(pair.memoryIds[0], pair.memoryIds[1], pair.namespace);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push(writePairIntoPreparedQueue(memoryDir, pair, options));
+    }
+  } finally {
+    if (unscopedCount > 1) clearUnscopedMigrationMarkers(memoryDir);
   }
 
   return results;
 }
 
+// ── Read ───────────────────────────────────────────────────────────────────────
 
 /**
  * Read a single pair by ID. Returns null if not found.
@@ -414,6 +454,458 @@ export function readPair(memoryDir: string, pairId: string): ContradictionPair |
 /**
  * List pairs in the review queue, optionally filtered by verdict.
  */
+interface InFlightContradictionQueueScan {
+  generation: number;
+  rawPairs: ContradictionPair[];
+  listeners: Set<(pair: ContradictionPair) => void>;
+  completionListeners: Set<(pairs: ContradictionPair[]) => void>;
+  waiters: number;
+  abandoned: boolean;
+  settled: boolean;
+  failed: boolean;
+  result: ContradictionPair[];
+}
+
+const ASYNC_YIELD_BATCH_SIZE = 64;
+const inFlightContradictionQueueScans = new Map<string, InFlightContradictionQueueScan>();
+const contradictionQueueGenerations = new Map<string, number>();
+
+function getContradictionQueueGeneration(queueKey: string): number {
+  return contradictionQueueGenerations.get(queueKey) ?? 0;
+}
+
+function bumpContradictionQueueGeneration(queueDir: string): void {
+  const key = path.resolve(queueDir);
+  contradictionQueueGenerations.set(key, getContradictionQueueGeneration(key) + 1);
+}
+
+function waitForQueueScanSettlement(
+  scan: InFlightContradictionQueueScan,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (scan.settled) return Promise.resolve(true);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      scan.completionListeners.delete(onDone);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve(true);
+    };
+    const onAbort = () => {
+      cleanup();
+      resolve(false);
+    };
+    scan.completionListeners.add(onDone);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function matchesContradictionListFilter(
+  pair: ContradictionPair,
+  filter: ContradictionFilter,
+  namespace?: string,
+  includeUnscopedForNamespace = false,
+): boolean {
+  if (
+    namespace &&
+    pair.namespace !== namespace &&
+    !(includeUnscopedForNamespace && pair.namespace === undefined)
+  ) {
+    return false;
+  }
+  if (filter === "unresolved") {
+    if (isTerminalResolution(pair.resolution)) return false;
+    if (isDeferralActive(pair)) return false;
+    if (pair.resolution === "both-valid") return false;
+    if (pair.verdict === "independent") return false;
+  } else if (filter !== "all" && pair.verdict !== filter) {
+    return false;
+  }
+  return true;
+}
+
+function insertBoundedTopPair(top: ContradictionPair[], pair: ContradictionPair, limit: number): void {
+  if (limit <= 0) return;
+  let pos = top.length;
+  while (pos > 0 && compareReviewPairs(pair, top[pos - 1]!) < 0) {
+    pos -= 1;
+  }
+  if (pos >= limit) return;
+  top.splice(pos, 0, pair);
+  if (top.length > limit) {
+    top.pop();
+  }
+}
+
+async function formatContradictionListResultAsync(
+  rawPairs: readonly ContradictionPair[],
+  filter: ContradictionFilter,
+  namespace: string | undefined,
+  includeUnscopedForNamespace: boolean,
+  limit: number,
+  startTime: number,
+  signal?: AbortSignal,
+): Promise<ContradictionListResult> {
+  const top: ContradictionPair[] = [];
+  let total = 0;
+  for (let i = 0; i < rawPairs.length; i += 1) {
+    if (i > 0 && i % ASYNC_YIELD_BATCH_SIZE === 0) {
+      await yieldToEventLoop();
+      if (signal?.aborted) {
+        return { pairs: top, total, durationMs: Date.now() - startTime };
+      }
+    }
+    const pair = rawPairs[i]!;
+    if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
+      total += 1;
+      insertBoundedTopPair(top, pair, limit);
+    }
+  }
+  return { pairs: top, total, durationMs: Date.now() - startTime };
+}
+
+async function awaitContradictionQueueScan(
+  scan: InFlightContradictionQueueScan,
+  filter: ContradictionFilter,
+  namespace: string | undefined,
+  includeUnscopedForNamespace: boolean,
+  limit: number,
+  startTime: number,
+  signal?: AbortSignal,
+  onMatch?: (pair: ContradictionPair) => void,
+  onFailed?: () => void,
+): Promise<ContradictionListResult> {
+  if (signal?.aborted) {
+    return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+  }
+  if (scan.failed) onFailed?.();
+  const seenPairIds = new Set<string>();
+  const emitIfMatch = (pair: ContradictionPair): void => {
+    if (!onMatch || signal?.aborted) return;
+    if (seenPairIds.has(pair.pairId)) return;
+    if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
+      seenPairIds.add(pair.pairId);
+      onMatch(pair);
+    }
+  };
+
+  // Track active waiters synchronously so abandoning the last waiter stops the scan
+  // and releases rawPairs immediately instead of continuing an orphan full-queue read.
+  scan.waiters += 1;
+  let released = false;
+  const releaseWaiter = (aborted: boolean) => {
+    if (released) return;
+    released = true;
+    scan.waiters = Math.max(0, scan.waiters - 1);
+    if (aborted && scan.waiters === 0 && !scan.settled) {
+      scan.abandoned = true;
+      scan.rawPairs.length = 0;
+    }
+  };
+
+  // Register live listener before yielding during prefix replay so pairs discovered
+  // while replaying are never missed, deduplicated by pairId.
+  const matchListener = onMatch ? (pair: ContradictionPair) => emitIfMatch(pair) : null;
+  if (matchListener && !scan.settled) {
+    scan.listeners.add(matchListener);
+  }
+
+  let finalPairs: ContradictionPair[] | null = null;
+  try {
+    if (onMatch) {
+      const prefixLen = scan.rawPairs.length;
+      for (let i = 0; i < prefixLen; i += 1) {
+        if (i > 0 && i % ASYNC_YIELD_BATCH_SIZE === 0) {
+          await yieldToEventLoop();
+        }
+        if (signal?.aborted || scan.abandoned) {
+          releaseWaiter(true);
+          return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+        }
+        const pair = scan.rawPairs[i];
+        if (pair) emitIfMatch(pair);
+        // onMatch itself may abort the caller's signal on the final replayed pair.
+        if (signal?.aborted || scan.abandoned) {
+          releaseWaiter(true);
+          return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+        }
+      }
+    }
+
+    if (signal?.aborted || scan.abandoned) {
+      releaseWaiter(true);
+      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+    }
+
+    if (scan.settled) {
+      releaseWaiter(false);
+      if (scan.failed && !signal?.aborted) onFailed?.();
+      return formatContradictionListResultAsync(
+        scan.result,
+        filter,
+        namespace,
+        includeUnscopedForNamespace,
+        limit,
+        startTime,
+        signal,
+      );
+    }
+
+    finalPairs = await new Promise<ContradictionPair[] | null>((resolve) => {
+      const cleanup = (aborted: boolean) => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        scan.completionListeners.delete(onDone);
+        if (matchListener) scan.listeners.delete(matchListener);
+        releaseWaiter(aborted);
+      };
+      const onDone = (pairs: ContradictionPair[]) => {
+        cleanup(false);
+        resolve(pairs);
+      };
+      const onAbort = () => {
+        cleanup(true);
+        resolve(null);
+      };
+      if (signal?.aborted || scan.abandoned) {
+        cleanup(true);
+        resolve(null);
+        return;
+      }
+      if (scan.settled) {
+        cleanup(false);
+        resolve(scan.result);
+        return;
+      }
+      scan.completionListeners.add(onDone);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  } finally {
+    if (matchListener) scan.listeners.delete(matchListener);
+    releaseWaiter(Boolean(signal?.aborted || scan.abandoned));
+  }
+
+  if (!finalPairs || signal?.aborted) {
+    if (onMatch) {
+      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+    }
+    const pairs: ContradictionPair[] = [];
+    for (let i = 0; i < scan.rawPairs.length && pairs.length < limit; i += 1) {
+      const pair = scan.rawPairs[i]!;
+      if (matchesContradictionListFilter(pair, filter, namespace, includeUnscopedForNamespace)) {
+        pairs.push(pair);
+      }
+    }
+    return { pairs, total: pairs.length, durationMs: Date.now() - startTime };
+  }
+
+  if (scan.failed && !signal?.aborted) onFailed?.();
+  return formatContradictionListResultAsync(
+    finalPairs,
+    filter,
+    namespace,
+    includeUnscopedForNamespace,
+    limit,
+    startTime,
+    signal,
+  );
+}
+
+export async function listPairsAsync(
+  memoryDir: string,
+  options?: {
+    filter?: ContradictionFilter;
+    namespace?: string;
+    includeUnscopedForNamespace?: boolean;
+    limit?: number;
+    signal?: AbortSignal;
+    onMatch?: (pair: ContradictionPair) => void;
+    /** Called when the scan degrades to a partial or empty fail-soft result
+     *  so callers never treat it as a settled read. */
+    onFailed?: () => void;
+  },
+): Promise<ContradictionListResult> {
+  const startTime = Date.now();
+  const dir = reviewDir(memoryDir);
+  const queueKey = path.resolve(dir);
+  const {
+    filter = "all",
+    namespace,
+    includeUnscopedForNamespace = false,
+    limit = 50,
+    signal,
+    onMatch,
+    onFailed,
+  } = options ?? {};
+
+  if (signal?.aborted) {
+    return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+  }
+
+  // Strictly bound outstanding filesystem scans to at most one per review queue directory.
+  // If a queue mutation occurred after an in-flight scan started, do not share its stale
+  // snapshot; wait (abort-aware) for it to settle and then start a fresh scan.
+  while (true) {
+    const currentGen = getContradictionQueueGeneration(queueKey);
+    const existingScan = inFlightContradictionQueueScans.get(queueKey);
+    if (!existingScan) break;
+    if (!existingScan.abandoned && existingScan.generation === currentGen) {
+      return awaitContradictionQueueScan(
+        existingScan,
+        filter,
+        namespace,
+        includeUnscopedForNamespace,
+        limit,
+        startTime,
+        signal,
+        onMatch,
+        onFailed,
+      );
+    }
+    const settled = await waitForQueueScanSettlement(existingScan, signal);
+    if (!settled || signal?.aborted) {
+      return { pairs: [], total: 0, durationMs: Date.now() - startTime };
+    }
+  }
+
+  const startGeneration = getContradictionQueueGeneration(queueKey);
+  const rawPairs: ContradictionPair[] = [];
+  const listeners = new Set<(pair: ContradictionPair) => void>();
+  const completionListeners = new Set<(pairs: ContradictionPair[]) => void>();
+  const scan: InFlightContradictionQueueScan = {
+    generation: startGeneration,
+    rawPairs,
+    listeners,
+    completionListeners,
+    waiters: 0,
+    abandoned: false,
+    settled: false,
+    failed: false,
+    result: rawPairs,
+  };
+  inFlightContradictionQueueScans.set(queueKey, scan);
+
+  const settleScan = (loaded: ContradictionPair[]) => {
+    scan.settled = true;
+    scan.result = loaded;
+    if (inFlightContradictionQueueScans.get(queueKey) === scan) {
+      inFlightContradictionQueueScans.delete(queueKey);
+    }
+    for (const listener of [...scan.completionListeners]) {
+      listener(loaded);
+    }
+    scan.completionListeners.clear();
+    scan.listeners.clear();
+  };
+
+  const scanPromise = (async (): Promise<ContradictionPair[]> => {
+    let realReviewDir: string;
+    let dirHandle: fs.Dir | null = null;
+    try {
+      const realMemoryDir = await fs.promises.realpath(memoryDir);
+      const expectedReviewDir = path.resolve(reviewDir(realMemoryDir));
+      const dirSt = await fs.promises.lstat(expectedReviewDir);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return [];
+      realReviewDir = await fs.promises.realpath(expectedReviewDir);
+      if (realReviewDir !== expectedReviewDir) return [];
+      dirHandle = await fs.promises.opendir(realReviewDir);
+    } catch (err) {
+      // A missing review dir is a settled empty queue; any other root
+      // failure is a degraded read, not an empty one.
+      // SAFETY: fs errors expose a Node errno `code` field; non-Error throws
+      // lack it and therefore flag the scan as failed.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") scan.failed = true;
+      return [];
+    }
+    const reviewPrefix = realReviewDir.endsWith(path.sep) ? realReviewDir : `${realReviewDir}${path.sep}`;
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+    let seenEntries = 0;
+    try {
+      for await (const dirent of dirHandle) {
+        if (scan.abandoned) break;
+        seenEntries += 1;
+        if (seenEntries % ASYNC_YIELD_BATCH_SIZE === 0) {
+          await yieldToEventLoop();
+          if (scan.abandoned) break;
+        }
+        if (dirent.isSymbolicLink() || !dirent.isFile()) continue;
+        const entry = dirent.name;
+        if (!entry.endsWith(".json")) continue;
+        try {
+          const filePath = path.join(realReviewDir, entry);
+          if (!filePath.startsWith(reviewPrefix)) continue;
+          const fh = await fs.promises.open(filePath, openFlags);
+          let raw = "";
+          try {
+            const openedStat = await fh.stat();
+            if (!openedStat.isFile()) continue;
+            const realOpened = await fs.promises.realpath(filePath);
+            if (!realOpened.startsWith(reviewPrefix)) continue;
+            const verifiedStat = await fs.promises.lstat(realOpened);
+            if (
+              verifiedStat.isSymbolicLink() ||
+              !verifiedStat.isFile() ||
+              verifiedStat.dev !== openedStat.dev ||
+              verifiedStat.ino !== openedStat.ino
+            ) {
+              continue;
+            }
+            raw = await fh.readFile({ encoding: "utf-8" });
+          } finally {
+            await fh.close();
+          }
+          if (scan.abandoned) break;
+          if (!raw) continue;
+          const pair: ContradictionPair = JSON.parse(raw);
+          if (!pair || !Array.isArray(pair.memoryIds)) continue;
+          rawPairs.push(pair);
+          for (const listener of [...scan.listeners]) {
+            listener(pair);
+          }
+        } catch {
+          continue;
+        }
+      }
+    } catch {
+      // Best-effort streaming scan; keep pairs collected so far but mark
+      // the read degraded so no caller caches it as a settled result.
+      scan.failed = true;
+    }
+    return rawPairs;
+  })();
+
+  void scanPromise.then(
+    (loaded) => settleScan(loaded),
+    () => {
+      scan.failed = true;
+      settleScan([...scan.rawPairs]);
+    },
+  );
+
+  return awaitContradictionQueueScan(
+    scan,
+    filter,
+    namespace,
+    includeUnscopedForNamespace,
+    limit,
+    startTime,
+    signal,
+    onMatch,
+    onFailed,
+  );
+}
+
 export function listPairs(
   memoryDir: string,
   options?: {
@@ -445,8 +937,10 @@ export function listPairs(
       if (typeof pair !== "object" || pair === null) continue;
       if (!Array.isArray(pair.memoryIds)) continue;
 
+      // Namespace filter
       if (namespace && pair.namespace !== namespace && !(includeUnscopedForNamespace && pair.namespace === undefined)) continue;
 
+      // Verdict filter
       if (filter === "unresolved") {
         if (isTerminalResolution(pair.resolution)) continue;
         if (isDeferralActive(pair)) continue;
@@ -532,9 +1026,11 @@ export function migrateUnscopedPairsToNamespace(memoryDir: string, namespace: st
     }
   }
 
+  if (migrated > 0) bumpContradictionQueueGeneration(reviewDir(memoryDir));
   return migrated;
 }
 
+// ── Cooldown ───────────────────────────────────────────────────────────────────
 
 /**
  * Check if a pair is within its cooldown window.

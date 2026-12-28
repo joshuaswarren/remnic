@@ -10,7 +10,14 @@ import {
   serializeContinuityIncident,
   upsertContinuityLoopInMarkdown,
 } from "../identity-continuity.js";
+import {
+  parseStandingWatchdogRegister,
+  recordWatchdogBaselineInMarkdown,
+  upsertWatchdogRuleInMarkdown,
+} from "../watchdog.js";
 import { SecureStoreLockedError } from "../secure-store/secure-fs.js";
+import { selfDeps } from "../orchestration/self-deps.js";
+import type { StorageManager } from "../storage.js";
 import type {
   ContinuityImprovementLoop,
   ContinuityIncidentCloseInput,
@@ -19,6 +26,7 @@ import type {
   ContinuityLoopReviewInput,
   ContinuityLoopUpsertInput,
 } from "../types.js";
+import type { WatchdogRule, WatchdogRuleUpsertInput } from "../types-watchdog.js";
 import { isErrnoCode } from "../utils/errno.js";
 
 export interface IdentityContinuityStoreDeps {
@@ -170,6 +178,46 @@ export class IdentityContinuityStore {
     return loop;
   }
 
+  /** Standing watchdog register — sibling file of improvement-loops.md, derived here so StorageManager needs no new dep wiring. */
+  private get standingWatchdogPath(): string {
+    return path.join(path.dirname(this.deps.identityImprovementLoopsPath), "standing-watchdog.md");
+  }
+
+  async writeStandingWatchdog(content: string): Promise<void> {
+    await this.deps.ensureDirectories();
+    await this.deps.writeStorageSecureFile(this.standingWatchdogPath, content);
+  }
+
+  async readStandingWatchdog(): Promise<string | null> {
+    try {
+      return await this.deps.readStorageSecureFile(this.standingWatchdogPath);
+    } catch (err) {
+      if (!isErrnoCode(err, "ENOENT")) throw err;
+      return null;
+    }
+  }
+
+  async readStandingWatchdogRegister(): Promise<WatchdogRule[]> {
+    const raw = await this.readStandingWatchdog();
+    if (!raw) return [];
+    return parseStandingWatchdogRegister(raw);
+  }
+
+  async upsertStandingWatchdogRule(input: WatchdogRuleUpsertInput): Promise<WatchdogRule> {
+    const raw = await this.readStandingWatchdog();
+    const { markdown, rule } = upsertWatchdogRuleInMarkdown(raw, input, new Date().toISOString());
+    await this.writeStandingWatchdog(markdown);
+    return rule;
+  }
+
+  async updateStandingWatchdogBaseline(id: string, lastCount: number, lastCountAt: string): Promise<boolean> {
+    const raw = await this.readStandingWatchdog();
+    const markdown = recordWatchdogBaselineInMarkdown(raw, id, lastCount, lastCountAt);
+    if (markdown === null) return false;
+    await this.writeStandingWatchdog(markdown);
+    return true;
+  }
+
   private async readContinuityIncidentFileNames(): Promise<string[]> {
     const files = await readdir(this.deps.identityIncidentsDir);
     return files
@@ -213,4 +261,14 @@ export class IdentityContinuityStore {
     }
     return trimmed;
   }
+}
+
+/**
+ * Bind a store to a live StorageManager (or compatible host) without adding
+ * delegate methods to the host class. selfDeps late-binds the private
+ * members the deps contract names, so instance overrides and secure-store
+ * state behave exactly as they do for StorageManager's own lazy store.
+ */
+export function bindIdentityContinuityStore(host: StorageManager): IdentityContinuityStore {
+  return new IdentityContinuityStore(selfDeps<IdentityContinuityStoreDeps>(host));
 }

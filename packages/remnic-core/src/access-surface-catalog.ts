@@ -174,6 +174,10 @@ export const MCP_TOOLS: readonly McpToolEntry[] = [
   { tool: "console_state", operation: "console_state" },
   { tool: "dreams_status", operation: "dreams_status" },
   { tool: "dreams_run", operation: "dreams_run" },
+  // Core-profile verbs (Workbook #204): `status` rides console_state; the
+  // `tools_discover` meta-tool is a marker op computed in the MCP transport.
+  { tool: "status", operation: "console_state" },
+  { tool: "tools_discover", operation: "tools_discover" },
   { tool: "support_passport_memory_preview", operation: "support_passport_memory_preview" },
   { tool: "support_passport_cards_list", operation: "support_passport_cards_list" },
   { tool: "support_passport_draft_create", operation: "support_passport_draft_create" },
@@ -250,6 +254,8 @@ export const HTTP_ROUTES: readonly HttpRouteEntry[] = [
   { method: "POST", pathname: "/engram/v1/coding/architecture", operation: "coding_architecture" },
   { method: "POST", pathname: "/engram/v1/coding/delta", operation: "coding_delta" },
   { method: "POST", pathname: "/engram/v1/briefing", operation: "briefing" },
+  { method: "POST", pathname: "/engram/v1/watchdog", operation: "watchdog_scan" },
+  { method: "POST", pathname: "/engram/v1/watchdog/rules", operation: "watchdog_rule_upsert" },
   { method: "POST", pathname: "/engram/v1/suggestions", operation: "suggestion_submit" },
   { method: "GET", pathname: "/engram/v1/memories", operation: "memory_list" },
   { method: "GET", pathname: "/engram/v1/recall/timings", operation: "recall_timings" },

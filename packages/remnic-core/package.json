@@ -1,6 +1,6 @@
 {
   "name": "@remnic/core",
-  "version": "10.0.179",
+  "version": "10.0.292",
   "description": "Framework-agnostic Remnic memory engine — orchestrator, storage, extraction, search, trust zones",
   "type": "module",
   "main": "dist/index.js",
@@ -30,6 +30,16 @@
       "types": "./dist/maintenance/atomic-file.d.ts",
       "remnic-source": "./src/maintenance/atomic-file.ts",
       "import": "./dist/maintenance/atomic-file.js"
+    },
+    "./admin/admin-surfaces": {
+      "types": "./dist/admin/admin-surfaces.d.ts",
+      "remnic-source": "./src/admin/admin-surfaces.ts",
+      "import": "./dist/admin/admin-surfaces.js"
+    },
+    "./admin/admin-surfaces.js": {
+      "types": "./dist/admin/admin-surfaces.d.ts",
+      "remnic-source": "./src/admin/admin-surfaces.ts",
+      "import": "./dist/admin/admin-surfaces.js"
     },
     "./abort-error": {
       "types": "./dist/abort-error.d.ts",
@@ -945,6 +955,26 @@
       "remnic-source": "./src/embedding-fallback.ts",
       "import": "./dist/embedding-fallback.js"
     },
+    "./embedding-procrustes": {
+      "types": "./dist/embedding-procrustes.d.ts",
+      "remnic-source": "./src/embedding-procrustes.ts",
+      "import": "./dist/embedding-procrustes.js"
+    },
+    "./embedding-procrustes.js": {
+      "types": "./dist/embedding-procrustes.d.ts",
+      "remnic-source": "./src/embedding-procrustes.ts",
+      "import": "./dist/embedding-procrustes.js"
+    },
+    "./observation-hysteresis": {
+      "types": "./dist/observation-hysteresis.d.ts",
+      "remnic-source": "./src/observation-hysteresis.ts",
+      "import": "./dist/observation-hysteresis.js"
+    },
+    "./observation-hysteresis.js": {
+      "types": "./dist/observation-hysteresis.d.ts",
+      "remnic-source": "./src/observation-hysteresis.ts",
+      "import": "./dist/observation-hysteresis.js"
+    },
     "./host-embedding-provider": {
       "types": "./dist/host-embedding-provider.d.ts",
       "remnic-source": "./src/host-embedding-provider.ts",
@@ -1495,6 +1525,11 @@
       "remnic-source": "./src/local-llm.ts",
       "import": "./dist/local-llm.js"
     },
+    "./backfill": {
+      "types": "./dist/backfill/index.d.ts",
+      "remnic-source": "./src/backfill/index.ts",
+      "import": "./dist/backfill/index.js"
+    },
     "./location": {
       "types": "./dist/location/index.d.ts",
       "remnic-source": "./src/location/index.ts",
@@ -1880,6 +1915,16 @@
       "remnic-source": "./src/openai-chat-compat.ts",
       "import": "./dist/openai-chat-compat.js"
     },
+    "./operator-doctor-qmd-index": {
+      "types": "./dist/operator-doctor-qmd-index.d.ts",
+      "remnic-source": "./src/operator-doctor-qmd-index.ts",
+      "import": "./dist/operator-doctor-qmd-index.js"
+    },
+    "./operator-doctor-qmd-index.js": {
+      "types": "./dist/operator-doctor-qmd-index.d.ts",
+      "remnic-source": "./src/operator-doctor-qmd-index.ts",
+      "import": "./dist/operator-doctor-qmd-index.js"
+    },
     "./operator-toolkit": {
       "types": "./dist/operator-toolkit.d.ts",
       "remnic-source": "./src/operator-toolkit.ts",
@@ -2049,6 +2094,16 @@
       "types": "./dist/qmd.d.ts",
       "remnic-source": "./src/qmd.ts",
       "import": "./dist/qmd.js"
+    },
+    "./qmd-patched-build": {
+      "types": "./dist/qmd-patched-build.d.ts",
+      "remnic-source": "./src/qmd-patched-build.ts",
+      "import": "./dist/qmd-patched-build.js"
+    },
+    "./qmd-patched-build.js": {
+      "types": "./dist/qmd-patched-build.d.ts",
+      "remnic-source": "./src/qmd-patched-build.ts",
+      "import": "./dist/qmd-patched-build.js"
     },
     "./reasoning-trace-recall": {
       "types": "./dist/reasoning-trace-recall.d.ts",
@@ -3180,6 +3235,16 @@
       "remnic-source": "./src/types.ts",
       "import": "./dist/types.js"
     },
+    "./types-watchdog": {
+      "types": "./dist/types-watchdog.d.ts",
+      "remnic-source": "./src/types-watchdog.ts",
+      "import": "./dist/types-watchdog.js"
+    },
+    "./types-watchdog.js": {
+      "types": "./dist/types-watchdog.d.ts",
+      "remnic-source": "./src/types-watchdog.ts",
+      "import": "./dist/types-watchdog.js"
+    },
     "./user-message-cleaning": {
       "types": "./dist/user-message-cleaning.d.ts",
       "remnic-source": "./src/user-message-cleaning.ts",
@@ -3280,6 +3345,16 @@
       "remnic-source": "./src/whitespace.ts",
       "import": "./dist/whitespace.js"
     },
+    "./watchdog": {
+      "types": "./dist/watchdog.d.ts",
+      "remnic-source": "./src/watchdog.ts",
+      "import": "./dist/watchdog.js"
+    },
+    "./watchdog.js": {
+      "types": "./dist/watchdog.d.ts",
+      "remnic-source": "./src/watchdog.ts",
+      "import": "./dist/watchdog.js"
+    },
     "./work-product-ledger": {
       "types": "./dist/work-product-ledger.d.ts",
       "remnic-source": "./src/work-product-ledger.ts",
@@ -3359,14 +3434,36 @@
       "types": "./dist/local-llm-helpers.d.ts",
       "remnic-source": "./src/local-llm-helpers.ts",
       "import": "./dist/local-llm-helpers.js"
+    },
+    "./extraction-skip-replay": {
+      "types": "./dist/extraction-skip-replay.d.ts",
+      "remnic-source": "./src/extraction-skip-replay.ts",
+      "import": "./dist/extraction-skip-replay.js"
+    },
+    "./extraction-skip-replay.js": {
+      "types": "./dist/extraction-skip-replay.d.ts",
+      "remnic-source": "./src/extraction-skip-replay.ts",
+      "import": "./dist/extraction-skip-replay.js"
+    },
+    "./rustscrapling-ledger": {
+      "types": "./dist/rustscrapling-ledger.d.ts",
+      "remnic-source": "./src/rustscrapling-ledger.ts",
+      "import": "./dist/rustscrapling-ledger.js"
+    },
+    "./rustscrapling-ledger.js": {
+      "types": "./dist/rustscrapling-ledger.d.ts",
+      "remnic-source": "./src/rustscrapling-ledger.ts",
+      "import": "./dist/rustscrapling-ledger.js"
     }
   },
   "files": [
     "src",
     "dist",
     "skills",
+    "patches",
     "scripts/build-with-heap.mjs",
     "scripts/ensure-better-sqlite3.mjs",
+    "scripts/qmd-autopatch.mjs",
     "scripts/faiss_index.py",
     "scripts/faiss_requirements.txt"
   ],
@@ -3378,7 +3475,7 @@
     "build": "node ./scripts/build-with-heap.mjs",
     "check-types": "tsc --noEmit",
     "test": "tsx --test 'src/**/*.test.ts'",
-    "postinstall": "node ./scripts/ensure-better-sqlite3.mjs",
+    "postinstall": "node ./scripts/ensure-better-sqlite3.mjs && node ./scripts/qmd-autopatch.mjs",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
@@ -3423,7 +3520,7 @@
     "core"
   ],
   "peerDependencies": {
-    "@remnic/coding-graph": "^10.0.179"
+    "@remnic/coding-graph": "^10.0.292"
   },
   "peerDependenciesMeta": {
     "@remnic/coding-graph": {

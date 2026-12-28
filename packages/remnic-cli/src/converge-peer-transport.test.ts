@@ -429,3 +429,62 @@ test("peer manifest stream fetch carries the abort signal (#2954)", async () => 
   assert.ok(requestSignal instanceof AbortSignal);
   assert.ok(requestSignal.aborted);
 });
+
+test("peer snapshot carries the deletions the peer recorded", async () => {
+  const snapshot = await fetchPeerSnapshot(
+    "http://peer",
+    "alpha",
+    undefined,
+    async () =>
+      Response.json({
+        files: [{ path: "facts/a.md", sha256: "a".repeat(64) }],
+        deletions: [
+          { path: "facts/expired.md", mtimeMs: 1_700_000_000_000 },
+          { path: ".remnic/state/converge-cursors/x.json", mtimeMs: 5 },
+        ],
+      }),
+    1_000
+  );
+  assert.deepEqual([...snapshot.deletions], [["facts/expired.md", 1_700_000_000_000]]);
+});
+
+test("peer snapshot reports no deletions for a peer that sends none and rejects a malformed entry", async () => {
+  const none = await fetchPeerSnapshot(
+    "http://peer",
+    "alpha",
+    undefined,
+    async () => Response.json({ files: [] }),
+    1_000
+  );
+  assert.deepEqual([...none.deletions], []);
+  await assert.rejects(
+    fetchPeerSnapshot(
+      "http://peer",
+      "alpha",
+      undefined,
+      async () => Response.json({ files: [], deletions: [{ path: "facts/a.md" }] }),
+      1_000
+    ),
+    /malformed deletion revision/
+  );
+});
+
+test("postPeerFileDeletion sends the recorded deletion time only when it has one", async () => {
+  type ApplyBody = { changeset: { changes: unknown[] } };
+  const bodies: ApplyBody[] = [];
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    // SAFETY: the body is the JSON postPeerFileDeletion built; the test reads only changeset.changes.
+    bodies.push(JSON.parse(String(init?.body)) as ApplyBody);
+    return Response.json({ appliedDeletes: 1, skipped: 0, conflicts: [] });
+  };
+  const sha = "a".repeat(64);
+  assert.equal(await postPeerFileDeletion("http://peer", "default", "facts/a.md", sha, undefined, fetchImpl), "applied");
+  assert.equal(
+    await postPeerFileDeletion("http://peer", "default", "facts/a.md", sha, undefined, fetchImpl, 1_000, undefined, 1_700_000_000_000),
+    "applied"
+  );
+  assert.deepEqual(bodies[0]?.changeset.changes, [{ type: "delete", path: "facts/a.md", baseSha256: sha }]);
+  assert.deepEqual(bodies[1]?.changeset.changes, [
+    { type: "delete", path: "facts/a.md", baseSha256: sha, mtimeMs: 1_700_000_000_000 },
+  ]);
+});

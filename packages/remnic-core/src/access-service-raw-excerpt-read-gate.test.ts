@@ -5,7 +5,7 @@ import test from "node:test";
 import { EngramAccessService } from "./access-service.js";
 import type { EngramAccessRecallRequest } from "./access-service.js";
 import { CrossNamespaceBudget } from "./cross-namespace-budget.js";
-import { Orchestrator } from "./orchestrator.js";
+import { Orchestrator, type RecallInvocationOptions } from "./orchestrator.js";
 import type { LastRecallSnapshot } from "./recall-state.js";
 import {
   combineNamespaces,
@@ -46,7 +46,11 @@ function makeRawExcerptProbe(options: {
   xraySnapshot?: RecallXraySnapshot | null;
   /** snapshot.memoryIds → getMemoryById fixtures (recall results path). */
   memories?: ReadonlyMap<string, MemoryFile>;
+  /** Explicit snapshot.memoryIds (defaults to the memories map keys). IDs with
+      no backing memory never materialize, so the response must omit them. */
+  retrievedIds?: string[];
   /** Rows the LCM stub's `searchContextFull` returns. */
+  includedMemories?: LastRecallSnapshot["includedMemories"];
   excerptRows?: Array<{
     id: number;
     turn_index: number;
@@ -87,17 +91,17 @@ function makeRawExcerptProbe(options: {
       .update("what database are we using?")
       .digest("hex"),
     queryLen: 5,
-    memoryIds: [...(options.memories?.keys() ?? [])],
+    memoryIds: options.retrievedIds ?? [...(options.memories?.keys() ?? [])],
     namespace: options.snapshotNamespace,
     recallNamespaces: [options.snapshotNamespace],
-    includedMemories: [],
+    includedMemories: options.includedMemories ?? [],
   };
 
   const storage = probeCast<StorageManager>({
     dir: "/synthetic/remnic-raw-excerpt-read-gate/store",
     async readMemoryByPath(path: string) {
       options.onMemoryRead?.(path);
-      return options.memoryFixture ?? null;
+      return options.memoryFixture ?? [...(options.memories?.values() ?? [])].find((memory) => memory.path === path) ?? null;
     },
     async getMemoryById(id: string) {
       return options.memories?.get(id) ?? null;
@@ -125,10 +129,8 @@ function makeRawExcerptProbe(options: {
     async getStorage() {
       return { ...storage, getMemoryCorpusVersion: () => 0 };
     },
-    lastRecall: new Map<string, LastRecallSnapshot>([
-      [options.sessionKey, snapshot],
-    ]),
-    async recall() {
+    async recall(_query: string, _sessionKey?: string, invocation?: RecallInvocationOptions) {
+      invocation?.onSnapshot?.(snapshot);
       return "";
     },
     async recallWithXrayCapture() {
@@ -725,4 +727,78 @@ test("#3547: abort during x-ray decoration reads throws AbortError instead of co
     (err: Error) => err.name === "AbortError",
     "a cancel that lands during result decoration must abort the pipeline",
   );
+});
+
+test("structured recall identifies the stores that resolved results across namespaces", async () => {
+  const dir = "/synthetic/remnic-raw-excerpt-read-gate/store";
+  const orchard = { ...attributionMemory("orchard-canary", ""), path: `${dir}/orchard-canary.md` };
+  const signal = { ...attributionMemory("signal-canary", ""), path: `${dir}/signal-canary.md` };
+  const probe = makeRawExcerptProbe({
+    config: {},
+    snapshotNamespace: "default",
+    sessionKey: SESSION_KEY,
+    includedMemories: [
+      { id: orchard.frontmatter.id, path: orchard.path, namespace: "orchard" },
+      { id: signal.frontmatter.id, path: signal.path, namespace: "signal" },
+    ],
+    memories: new Map([[orchard.frontmatter.id, orchard], [signal.frontmatter.id, signal]]),
+  });
+  const { response } = await probeCast<ExecuteRecallInternals>(probe.service).executeRecall({
+    query: "what database are we using?",
+    sessionKey: SESSION_KEY,
+    authenticatedPrincipal: "pi-geek",
+  });
+
+  assert.deepEqual(response.results.map((result) => result.namespace), ["orchard", "signal"]);
+  assert.deepEqual(
+    response.results.map((result) => result.scope),
+    ["orchard", "signal"],
+    "scope must be the resolved storage namespace, not a client hint",
+  );
+  assert.deepEqual(
+    response.results.map((result) => result.source),
+    ["test", "test"],
+  );
+});
+
+test("structured recall source/scope: legacy unknown source falls back to display-safe path", async () => {
+  const dir = "/synthetic/remnic-raw-excerpt-read-gate/store";
+  const mem = attributionMemory("path-source-canary", "");
+  mem.frontmatter.source = "unknown";
+  mem.path = `${dir}/facts/2026-11-01/path-source-canary.md`;
+  const probe = makeRawExcerptProbe({
+    config: {},
+    snapshotNamespace: "orchard",
+    sessionKey: SESSION_KEY,
+    includedMemories: [{ id: mem.frontmatter.id, path: mem.path, namespace: "orchard" }],
+    memories: new Map([[mem.frontmatter.id, mem]]),
+  });
+  const { response } = await probeCast<ExecuteRecallInternals>(probe.service).executeRecall({
+    query: "what database are we using?",
+    sessionKey: SESSION_KEY,
+    authenticatedPrincipal: "pi-geek",
+  });
+  const [row] = response.results;
+  assert.equal(row?.scope, "orchard");
+  assert.equal(row?.source, "facts/2026-11-01/path-source-canary.md");
+});
+
+test("structured recall count and IDs describe only records the response resolved", async () => {
+  const resolved = attributionMemory("resolved-canary", "");
+  const probe = makeRawExcerptProbe({
+    config: {},
+    snapshotNamespace: "default",
+    sessionKey: SESSION_KEY,
+    retrievedIds: ["resolved-canary", "removed-canary"],
+    memories: new Map([["resolved-canary", resolved]]),
+  });
+  const { response } = await probeCast<ExecuteRecallInternals>(probe.service).executeRecall({
+    query: "what database are we using?",
+    sessionKey: SESSION_KEY,
+    authenticatedPrincipal: "pi-geek",
+  });
+
+  assert.deepEqual(response.results.map(({ id }) => id), ["resolved-canary"]);
+  assert.deepEqual(response.memoryIds, ["resolved-canary"]);
+  assert.equal(response.count, response.results.length);
 });

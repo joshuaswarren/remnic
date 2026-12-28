@@ -299,6 +299,13 @@ Conflict policy precedence is:
 Choose a policy based on how much operator review the corpus needs:
 
 - `newest-wins` selects the newer revision when both sides carry comparable timestamps.
+  A recorded deletion the other side never contested propagates: when the survivor still holds
+  the digest the last converged run agreed on, and the deleting side's snapshot names the path in
+  its deletion revisions, the delete is the only revision since and wins (a TTL expiry, a
+  commitment expiry, a purge, an operator delete). Every storage-mediated delete writes that
+  record. A path that is merely absent from a census has none: an exclude added after the last
+  run, a private-file exclusion, a file removed outside storage. Those still stop the cycle, and
+  a peer that reports no deletion revisions keeps every absent path unresolved.
   Delete-versus-modify conflicts require a durable per-path deletion timestamp; without one,
   apply stops before mutation. Tied or missing timestamps also stop because transport cannot yet
   preserve both revisions at distinct durable identities.
@@ -615,6 +622,11 @@ Operational guarantees:
 - scoped projection rebuilds only replace rows inside the selected window; out-of-scope rows stay untouched
 - timeline reads fail open to the lifecycle ledger when projection data is unavailable
 - projection writes use a separate derived SQLite store under `state/memory-projection.sqlite`
+- a rebuild puts the store into SQLite's WAL mode, in which reads do not wait for a writer. Two side files, `-wal` and `-shm`, can sit beside it while it is in use. They belong to the database: copy or remove all three together, and only while no Remnic process runs. On a file system without shared memory the store stays in the older mode, and a write can hold up reads. The same is true until the first rebuild after an update, or the second one when the page size of the store was changed
+- a process that can only read the `state` folder, such as one with a read-only mount, cannot open the store while no other process has it open. It then reads the memory files instead, which is slower
+- a rebuild is written into the existing store in one transaction, one rebuild at a time. It waits up to 30 seconds for another rebuild and for a lock; after that it fails and the old projection stays in use
+- the empty file `memory-projection.sqlite-publish-lock` beside the store stays there. The rebuild that publishes holds a lock on it, which the system drops when that process ends. There is nothing to clean up; do not remove it while a Remnic process runs
+- to update from a version without WAL mode, stop all Remnic processes before you start the first one with the new version. Restarting them one after the other is not enough: an older process that rebuilds the projection replaces the file, and that can damage it while a newer process has it open
 
 ## Memory Governance Maintenance
 

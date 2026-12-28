@@ -282,6 +282,7 @@ test("standalone startServer applies the runtime port override and forwards a tr
       port: requestedPort,
     });
     assert.equal(result.port, requestedPort);
+    assert.equal(await result.startupReadiness, "search-disabled");
     const url = `http://127.0.0.1:${result.port}/engram/v1/memories?namespace=tenant-a&limit=10&offset=0&sort=updated_desc`;
     const withoutHeader = await fetch(url, {
       headers: { authorization: "Bearer test-token" },

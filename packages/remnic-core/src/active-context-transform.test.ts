@@ -127,6 +127,7 @@ test("summarizeContextPure auto prefers the LLM and marks fallback on degradatio
   assert.equal(degraded.method, "deterministic");
   assert.equal(degraded.fallback, true);
   assert.equal(degraded.escalation, 2);
+  assert.equal(degraded.fallbackReason, "llm_empty");
 });
 
 test("summarizeContextPure llm mode never falls back", async () => {

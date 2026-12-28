@@ -529,11 +529,15 @@ test("real coordinator demotes a path through an archived intermediate", async (
     );
     assert.ok(intermediate);
     const intermediateId = intermediate.frontmatter.id;
-    assert.ok(await fixture.storage.archiveMemory(intermediate));
+    const archivedPath = await fixture.storage.archiveMemory(intermediate);
+    assert.ok(archivedPath);
     const archived = await fixture.storage.readArchivedMemories();
     const archivedIntermediate = archived.find((memory) => memory.frontmatter.id === intermediateId);
     assert.ok(archivedIntermediate);
     assert.equal(path.basename(archivedIntermediate.path, ".md"), intermediateId);
+    await Promise.all(Array.from({ length: 70 }, (_, i) =>
+      writeFile(path.join(path.dirname(archivedPath), `unrelated-${i}.md`), "unrelated"),
+    ));
     const config = makeConfig();
     const coordinator = makeCoordinator(config, new Map([[fixture.name, fixture]]));
     const result = await expand(coordinator, [seedResult(fixture)], [fixture.name]);
@@ -1156,6 +1160,50 @@ test("caps graph path state reads at 200 candidates with deterministic output", 
     assert.deepEqual(
       first.expandedPaths.map(({ path: resultPath, score }) => [resultPath, score]),
       second.expandedPaths.map(({ path: resultPath, score }) => [resultPath, score]),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("as_of_ts rewind excludes graph-expanded memories created after the anchor", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-path-rewind-"));
+  try {
+    const fixture = await createNamespace(root, "default");
+    const cleanCandidate = (await fixture.storage.readAllMemories()).find((memory) =>
+      memory.path.endsWith(fixture.cleanPath),
+    );
+    assert.ok(cleanCandidate);
+    assert.equal(
+      await fixture.storage.writeMemoryFrontmatter(cleanCandidate, {
+        created: "2026-08-15T00:00:00.000Z",
+      }),
+      true,
+    );
+    const coordinator = makeCoordinator(makeConfig(), new Map([[fixture.name, fixture]]));
+
+    const baseline = await expand(coordinator, [seedResult(fixture)], [fixture.name]);
+    const rewound = await coordinator.expandResultsViaGraph({
+      memoryResults: [seedResult(fixture)],
+      recallNamespaces: [fixture.name],
+      recallResultLimit: 1,
+      asOf: AS_OF,
+      asOfTsMs: Date.parse("2026-08-01T00:00:00.000Z"),
+    });
+
+    assert.equal(
+      baseline.expandedPaths.some((entry) => entry.path.endsWith(fixture.cleanPath)),
+      true,
+      "control: without the rewind anchor the post-anchor neighbour is expanded",
+    );
+    assert.equal(
+      rewound.expandedPaths.some((entry) => entry.path.endsWith(fixture.cleanPath)),
+      false,
+      "a memory created after the anchor must not leak through graph expansion",
+    );
+    assert.equal(
+      rewound.merged.some((item) => item.path.endsWith(fixture.cleanPath)),
+      false,
     );
   } finally {
     await rm(root, { recursive: true, force: true });

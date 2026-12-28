@@ -86,6 +86,7 @@ packaged adapter is.
 
 - [Import / export / backup](import-export.md) — Portable exports, imports, and safe backups of the plain-file store.
 - [Memory importers](importers.md) — Optional importer packages that pull memory out of external platforms.
+- [Session-history backfill](backfill.md) — Replay Hermes, OpenClaw, Claude Code, and Codex session logs into Remnic and score the recall delta.
 - [Capsules](capsules.md) — Portable, shareable memory capsules for moving a slice of memory between stores.
 
 ### Dashboards and consoles

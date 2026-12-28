@@ -27,8 +27,9 @@ async function writeFixture(
   storage: StorageManager,
   content: string,
   editFrontmatter: (raw: string) => string,
+  category: "fact" | "rule" | "correction" = "fact",
 ): Promise<{ id: string; filePath: string }> {
-  const written = await storage.writeMemory("fact", content);
+  const written = await storage.writeMemory(category, content);
   const raw = await readFile(written.memory.path, "utf8");
   await writeFile(written.memory.path, editFrontmatter(raw), "utf8");
   return { id: written.id, filePath: written.memory.path };
@@ -51,6 +52,12 @@ const subject: LifecycleSubject<WindowedMemoryState> = {
       await storage.ensureDirectories();
       const expectedIds = new Set<string>();
       const excludedIds = new Set<string>();
+
+      // Older than every fact below. In path order both would come before all of them.
+      for (const category of ["rule", "correction"] as const) {
+        const older = await writeFixture(storage, `a ${category} from before the facts`, (raw) => raw, category);
+        expectedIds.add(older.id);
+      }
 
       const boundary = await writeFixture(storage, "boundary timestamp", (raw) =>
         raw.replace(/^updated:.*$/m, `updated: ${BOUNDARY}`),

@@ -275,6 +275,9 @@ function main() {
     "runtimeAuthForModelResolver",
     // Derived from memoryInjectionDefenseMode at parse time (#1962); a schema
     "injectionScreenProfile",
+    // Derived from whether the operator authored `untrustedOrigins` (config
+    // key or REMNIC/ENGRAM env); never a config input itself.
+    "untrustedOriginsAuthored",
   ]);
   const expectedSchemaExtra = new Set([
     "dreams",

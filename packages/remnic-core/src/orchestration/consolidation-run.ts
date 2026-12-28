@@ -41,6 +41,7 @@ import {
   resolveCapabilities,
   resolveConsolidationCapabilities,
   resolveCreationMemoryCapabilities,
+  resolveGraphConstructionCapabilities,
   resolveIndexingCapabilities,
   resolveMemoryLifecycleCapabilities,
   resolvePipelineProcessingCapabilities,
@@ -157,6 +158,30 @@ function sameMemorySnapshot(a: MemoryFile, b: MemoryFile): boolean {
     a.content === b.content &&
     JSON.stringify(canonicalize(a.frontmatter)) === JSON.stringify(canonicalize(b.frontmatter))
   );
+}
+
+/**
+ * Split the corpus into the consolidation prompt's two windows. `recent` is
+ * the newest `recentCount` memories — the "new" side of the prompt.
+ * `existing` is every OTHER memory oldest-first — the "existing" side.
+ * The two sets must be disjoint: the consolidation contract is "compare new
+ * memories against existing ones", so a memory on both sides is its own exact
+ * duplicate and can draw a self-MERGE (update + invalidate the same record)
+ * or a spurious SKIP/INVALIDATE.
+ */
+export function splitConsolidationWindows(
+  memories: readonly MemoryFile[],
+  recentCount = 20,
+) {
+  const byNewest = [...memories].sort(
+    (a, b) =>
+      new Date(b.frontmatter.created).getTime() -
+      new Date(a.frontmatter.created).getTime(),
+  );
+  const recent = byNewest.slice(0, Math.max(0, recentCount));
+  const recentSet = new Set(recent);
+  const existing = byNewest.reverse().filter((m) => !recentSet.has(m));
+  return { recent, existing };
 }
 
 async function prepareCurrentDependencyPropagation(
@@ -438,8 +463,13 @@ export class ConsolidationRunCoordinator {
     log.info("running consolidation pass");
     let merged = 0;
     let invalidated = 0;
+    // Tracks whether any consolidation memory-item action (UPDATE / MERGE /
+    // INVALIDATE) durably rewrote memory state. A consolidation pass that only
+    // mutates memory items (no profile/entity updates) still changes the default
+    // namespace's data, so its catalog `lastWriteAt` must refresh too (NIBOi).
     let memoryItemMutated = false;
 
+    // Flush access tracking buffer first
     if (this.deps.getAccessTrackingBuffer().size > 0) {
       await this.deps.flushAccessTracking();
     }
@@ -450,23 +480,16 @@ export class ConsolidationRunCoordinator {
       return { memoriesProcessed: allMemories.length, merged, invalidated };
     }
 
-    const recent = allMemories
-      .sort(
-        (a, b) =>
-          new Date(b.frontmatter.created).getTime() -
-          new Date(a.frontmatter.created).getTime(),
-      )
-      .slice(0, 20);
-
-    const older = allMemories.sort(
-      (a, b) =>
-        new Date(a.frontmatter.created).getTime() -
-        new Date(b.frontmatter.created).getTime(),
-    );
+    const { recent, existing: older } = splitConsolidationWindows(allMemories);
 
     const profile = await storage.readProfile();
     const result = await this.deps.getExtraction().consolidate(recent, older, profile);
 
+    // Collect deindex entries from INVALIDATE/MERGE actions and de-index them in
+    // one batch, instead of a full index read-modify-write per memory. The flush
+    // runs in `finally` so memories already invalidated on disk are still
+    // de-indexed if a later iteration throws; it runs exactly once and any loop
+    // error still propagates after it.
     const itemsDeindexBatch: Array<{ path: string; createdAt: string; tags: string[] }> = [];
 
     try {
@@ -550,7 +573,9 @@ export class ConsolidationRunCoordinator {
             }
             break;
           case "MERGE":
-            if (item.updatedContent && item.mergeWith) {
+            // mergeWith === existingId would update a memory then invalidate
+            // the same record — a silent self-delete; refuse self-merges.
+            if (item.updatedContent && item.mergeWith && item.mergeWith !== item.existingId) {
               const updatedContent = item.updatedContent;
               const mergeWith = item.mergeWith;
               const propagationEnabled =
@@ -595,6 +620,8 @@ export class ConsolidationRunCoordinator {
               }
               memoryItemMutated = true;
               await this.deps.indexPersistedMemory(storage, item.existingId);
+              // updateMemory() only changes content/updated/supersedes/lineage — path, created, and tags
+              // are preserved, so the temporal/tag index entry for the survivor is already correct.
               let didInvalidate: boolean;
               try {
                 didInvalidate = await storage.invalidateMemory(
@@ -655,10 +682,21 @@ export class ConsolidationRunCoordinator {
       });
     }
 
+    // Catalog write touch accounting (issue #1499 sweep): consolidation persists
+    // durable mutations directly to the default-namespace storage, bypassing
+    // the extraction write path. We do NOT touch here — later maintenance steps in
+    // this same function (entity-file merges, expired-commitment / TTL cleanup,
+    // fact archival) can ALSO mutate the namespace on a run with no LLM outputs
+    // (NIjwl). So we accumulate every durable mutation into `memoryItemMutated` and
+    // record ONE consolidated touch AFTER all mutation-producing steps complete,
+    // just before returning (rule #25: touch after the write commits). LLM
+    // profile/entity updates and memory-item actions (UPDATE / MERGE / INVALIDATE)
+    // count here (NIBOi).
     if (result.profileUpdates.length > 0 || result.entityUpdates.length > 0) {
       memoryItemMutated = true;
     }
 
+    // Merge fragmented entity files
     const entitiesMerged = await storage.mergeFragmentedEntities();
     if (entitiesMerged > 0) {
       memoryItemMutated = true;
@@ -672,6 +710,9 @@ export class ConsolidationRunCoordinator {
           5,
         );
         if (synthesized > 0) {
+          // Entity synthesis rewrites entity files — a durable namespace mutation,
+          // so record it for the catalog touch even when it is the only change in
+          // the pass (codex). Otherwise lastWriteAt goes stale.
           memoryItemMutated = true;
           log.info(`refreshed ${synthesized} entity syntheses`);
         }
@@ -680,9 +721,14 @@ export class ConsolidationRunCoordinator {
       }
     }
 
-    const deletedCommitments = await storage.cleanExpiredCommitments(
-      config.commitmentDecayDays,
-    );
+    // Retention deletes are the primary's decision: on a failover replica
+    // (`consolidationEnabled: false`) an expired commitment or fact stays until
+    // the primary removes it and converge carries the deletion over (#3833).
+    const retentionDeletesEnabled = resolveConsolidationCapabilities(config).consolidationEnabled !== false;
+    // Clean expired commitments
+    const deletedCommitments = retentionDeletesEnabled
+      ? await storage.cleanExpiredCommitments(config.commitmentDecayDays)
+      : [];
     if (deletedCommitments.length > 0) {
       memoryItemMutated = true;
       log.info(`cleaned ${deletedCommitments.length} expired commitments`);
@@ -707,7 +753,10 @@ export class ConsolidationRunCoordinator {
         const lifecycle = await applyCommitmentLedgerLifecycle({
           memoryDir: config.memoryDir,
           commitmentLedgerDir: config.commitmentLedgerDir,
+          // The open -> expired transition is not a delete and ran on every
+          // daemon before the gate existed; only the decay unlink follows it.
           enabled: true,
+          deletesEnabled: retentionDeletesEnabled,
           decayDays: config.commitmentDecayDays,
         });
         if (
@@ -724,7 +773,8 @@ export class ConsolidationRunCoordinator {
       }
     }
 
-    const deletedTTL = await storage.cleanExpiredTTL();
+    // Clean memories past their TTL (speculative memories auto-expire)
+    const deletedTTL = retentionDeletesEnabled ? await storage.cleanExpiredTTL() : [];
     if (deletedTTL.length > 0) {
       memoryItemMutated = true;
       log.info(`cleaned ${deletedTTL.length} TTL-expired memories`);
@@ -745,6 +795,9 @@ export class ConsolidationRunCoordinator {
       try {
         const lightSleepStartedAt = new Date().toISOString();
         const lifecycleCorpus = await storage.readAllMemories();
+        // Lifecycle frontmatter writes count as durable mutations for the catalog
+        // touch below (codex NR-tS), even when no other consolidation step set
+        // memoryItemMutated.
         if ((await this.deps.lifecyclePolicyCoordinator.runLifecyclePolicyPass(lifecycleCorpus, storage)) > 0) {
           memoryItemMutated = true;
         }
@@ -767,10 +820,13 @@ export class ConsolidationRunCoordinator {
 
     try {
       const deepSleepStartedAt = new Date().toISOString();
+      // Tier migrations move/rewrite memory files; count them as durable
+      // mutations for the catalog touch below (codex NThSW).
       const tierMigration = await this.deps.tierMigrationCoordinator.runCycle(storage, "maintenance");
       if (tierMigration.migrated > 0) memoryItemMutated = true;
       allMemories = excludeSupportPassportPrivateMemories(await storage.readAllMemories());
 
+      // Fact archival pass (v6.0) — move old, low-importance, rarely-accessed facts to archive/
       if (resolveRecallEnhancementCapabilities(config).factArchival) {
         const archived = await this.deps.lifecyclePolicyCoordinator.runFactArchival(allMemories);
         if (archived > 0) {
@@ -797,6 +853,7 @@ export class ConsolidationRunCoordinator {
       }
     }
 
+    // Semantic consolidation pass — find similar memories, synthesize canonical versions
     if (resolveConsolidationCapabilities(config).semanticConsolidation) {
       try {
         const stateFilePath = path.join(
@@ -835,10 +892,28 @@ export class ConsolidationRunCoordinator {
               `[semantic-consolidation] post-run telemetry refresh failed (non-fatal): ${err}`,
             );
           }
+          let dreamWeeklyNotes = "";
+          try {
+            const { runWeeklyDreamMissingLinkSynthesis } = await import(
+              "../maintenance/dream-weekly-synthesis.js"
+            );
+            const dreamWeekly = await runWeeklyDreamMissingLinkSynthesis(config.memoryDir, {
+              // Honor the operator's graph gates: a disabled graph must not be
+              // traversed (or written from) by scheduled REM synthesis either.
+              graphCaps: resolveGraphConstructionCapabilities(config),
+            });
+            if (dreamWeekly.missingLinks.length > 0) {
+              dreamWeeklyNotes = `; dream weekly synthesis flagged ${dreamWeekly.missingLinks.length} cross-domain missing link(s)`;
+            }
+          } catch (dreamWeeklyErr) {
+            log.debug(
+              `[dream-weekly-synthesis] REM hook failed (non-fatal): ${dreamWeeklyErr}`,
+            );
+          }
           await this.recordScheduledDreamsPhaseRun(
             "rem",
             remItemsProcessed,
-            `scheduled REM consolidation found ${semResult.clustersFound} clusters`,
+            `scheduled REM consolidation found ${semResult.clustersFound} clusters${dreamWeeklyNotes}`,
             {
               startedAt: remStartedAt,
               completedAt: new Date().toISOString(),
@@ -849,6 +924,7 @@ export class ConsolidationRunCoordinator {
               `[semantic-consolidation] archived ${semResult.memoriesArchived} memories during maintenance`,
             );
           }
+          // Only persist last-run timestamp if the run succeeded (had no errors or made progress)
           if (semResult.errors === 0 || semResult.memoriesArchived > 0) {
             const stateDir = path.join(config.memoryDir, "state");
             await mkdir(stateDir, { recursive: true });
@@ -866,10 +942,12 @@ export class ConsolidationRunCoordinator {
       }
     }
 
+    // Auto-consolidate IDENTITY.md if it's getting large
     if (resolveRecallEnhancementCapabilities(config).identity) {
       await this.deps.autoConsolidateIdentity();
     }
 
+    // Auto-consolidate profile.md if it exceeds max lines
     const profileSection = this.deps.recallSectionCoordinator.getRecallSectionEntry("profile");
     const profileConsolidationTriggerLines =
       typeof profileSection?.consolidateTriggerLines === "number"
@@ -897,10 +975,16 @@ export class ConsolidationRunCoordinator {
             profileResult.consolidatedProfile,
           );
           if (outcome === "conflict") {
+            // A concurrent append landed during the LLM call. Committing the
+            // stale rewrite would drop it, so skip; the line cap still trips
+            // next pass, so consolidation retries against the fresh profile.
             log.info(
               "profile.md changed during consolidation — skipping stale rewrite (retries next pass)",
             );
           } else {
+            // Profile consolidation rewrites profile.md — a durable namespace
+            // mutation; record it for the catalog touch even when it is the only
+            // change in the pass (codex). Otherwise lastWriteAt goes stale.
             memoryItemMutated = true;
             log.info(
               `profile.md consolidated: removed ${profileResult.removedCount} items — ${profileResult.summary}`,
@@ -910,10 +994,12 @@ export class ConsolidationRunCoordinator {
       }
     }
 
+    // Memory Summarization (Phase 4A)
     if (resolvePipelineProcessingCapabilities(config).summarization) {
       await this.deps.lifecyclePolicyCoordinator.runSummarization(allMemories);
     }
 
+    // Topic Extraction (Phase 4B)
     if (resolvePipelineProcessingCapabilities(config).topicExtraction) {
       await this.deps.lifecyclePolicyCoordinator.runTopicExtraction(allMemories);
     }
@@ -922,6 +1008,7 @@ export class ConsolidationRunCoordinator {
     meta.lastConsolidationAt = new Date().toISOString();
     await storage.saveMeta(meta);
 
+    // Temporal Memory Tree (v8.2) — rebuild nodes from all memories, fail-open
     if (lifecycleCaps.temporalMemoryTree) {
       try {
         const tmtEntries = allMemories
@@ -983,6 +1070,11 @@ export class ConsolidationRunCoordinator {
       }
     }
 
+    // Consolidated catalog write touch — belt-and-suspenders for cleanup-only
+    // passes that mutate the store via delete-only paths (entity merges, TTL
+    // cleanup) without triggering the storage chokepoint's post-write hook.
+    // Gated on memoryItemMutated (set by every durable mutation including cleanup-only passes)
+    // Best-effort and failure-tolerant.
     if (memoryItemMutated) {
       this.deps.getStorageRouter().recordWrite(config.defaultNamespace, storage.dir);
     }

@@ -124,6 +124,8 @@ export const OPERATION_NAMES = [
   "continuity_incident_list",
   "continuity_loop_add_or_update",
   "continuity_loop_review",
+  "watchdog_scan",
+  "watchdog_rule_upsert",
   "identity_anchor_get",
   "identity_anchor_update",
   "memory_identity",
@@ -173,6 +175,7 @@ export const OPERATION_NAMES = [
   "console_state",
   "dreams_status",
   "dreams_run",
+  "tools_discover",
   "support_passport_memory_preview",
   "support_passport_cards_list",
   "support_passport_draft_create",
@@ -271,6 +274,7 @@ export interface OperationContext {
   readonly operatorPrincipal?: string;
   /** Per-request cancellation supplied by transports that own a request lifecycle. */
   readonly abortSignal?: AbortSignal;
+  readonly interactiveRecall?: boolean;
   /** Server-resolved connector identity (Phase 1 provenance). Set by the HTTP auth boundary from the matched token's connector; flows to write handlers so frontmatter records which connector submitted the memory. Client-supplied values are always overridden. */
   readonly sourceConnector?: string;
   /**

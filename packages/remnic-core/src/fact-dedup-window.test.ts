@@ -4,8 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StorageManager } from "./storage.js";
-import { withHeldFileLock } from "./utils/serialize-mutations.js";
-import { confirmActiveFactDuplicate, persistUnderFactDedupWindow } from "./orchestration/fact-dedup-window.js";
+import { serializeMutations, withHeldFileLock } from "./utils/serialize-mutations.js";
+import { confirmActiveFactDuplicate, persistUnderFactDedupWindow, withDrainFactLockBudget } from "./orchestration/fact-dedup-window.js";
 import { persistExplicitCapture } from "./explicit-capture.js";
 import { Orchestrator } from "./orchestrator.js";
 
@@ -64,6 +64,55 @@ test("persistUnderFactDedupWindow suppresses on recheck hit and writes on a miss
     assert.deepEqual(second, { suppressed: true });
     assert.equal(writes, 1, "the raced duplicate must not be written");
     assert.equal(await storage.hasFactContentHash("the sky is blue"), true);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a drain outwaits transient peer contention and still rechecks before writing", async () => {
+  const { storage, cleanup } = await makeStorage();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const peer = withHeldFileLock(path.join(storage.dir, "fact-dedup.lock"), { staleMs: 5_000 }, async (held) => {
+    assert.ok(held);
+    entered.resolve();
+    await release.promise;
+  });
+  try {
+    await entered.promise;
+    let checks = 0;
+    const outcome = withDrainFactLockBudget(() => persistUnderFactDedupWindow(
+      storage.dir,
+      async () => { checks += 1; return true; },
+      async () => assert.fail("must not write the peer's duplicate"),
+    ));
+    // Queue the peer's release behind the first acquisition. Only yielding
+    // the local serializer on timeout lets this happen before the retry.
+    const handoff = serializeMutations(`fact-dedup:${storage.dir}`, async () => {
+      release.resolve();
+      await peer;
+    });
+    assert.deepEqual(await outcome, { suppressed: true });
+    await handoff;
+    assert.equal(checks, 1);
+  } finally {
+    release.resolve();
+    await peer;
+    await cleanup();
+  }
+});
+
+test("a drain never retries errors from a write that already started", async () => {
+  const { storage, cleanup } = await makeStorage();
+  try {
+    let writes = 0;
+    await assert.rejects(withDrainFactLockBudget(() => persistUnderFactDedupWindow(
+      storage.dir, async () => false, async () => {
+        writes += 1;
+        throw new Error("write failed");
+      },
+    )), /write failed/);
+    assert.equal(writes, 1);
   } finally {
     await cleanup();
   }

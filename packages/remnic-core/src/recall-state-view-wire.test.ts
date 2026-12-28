@@ -15,7 +15,6 @@ const PAIR: StateViewResult[] = [
 
 test("recallStateViews false is identity (same array reference)", () => {
   const input = PAIR.map((row) => ({ ...row }));
-  assert.equal(applyRecallStateViews(input, "when did the job title change", {}), input);
   assert.equal(
     applyRecallStateViews(input, "when did the job title change", { recallStateViews: false }),
     input,

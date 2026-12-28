@@ -1,3 +1,39 @@
+/**
+ * Preference drift detection (issue #2371).
+ *
+ * Remnic already handles *explicit* preference change: the contradiction scan
+ * catches a new statement that conflicts with a stored one, and temporal
+ * supersession retires a fact that gets restated. Both require new evidence to
+ * arrive. This module covers the opposite failure mode the agent-memory survey
+ * calls stale preference reuse: a `category: preference` memory keeps being
+ * injected at full prominence even though the last N days of conversation
+ * contain no corroboration for it — or contain behavioral evidence pointing the
+ * other way that never rose to an explicit contradiction.
+ *
+ * Per aging preference the scan gathers recent same-namespace evidence, then
+ * classifies:
+ *
+ *   - `corroborated` — recent evidence restates or is consistent with it.
+ *   - `stale`        — the lookback window held nothing either way.
+ *   - `drifted`      — recent evidence points away from it (judge verdict
+ *                      `contradicts`), so a review item is opened.
+ *   - `skipped`      — the classification could not be made honestly:
+ *                      `backend_unavailable` (evidence lookup failed — §22:
+ *                      never counted as "no evidence") or
+ *                      `verification_unavailable` (evidence exists but no LLM
+ *                      could judge it, so neither a positive nor a negative
+ *                      claim is warranted).
+ *
+ * Apply mode stamps `lastCorroborated` / `driftState` and opens review items.
+ * It never auto-deletes and never auto-supersedes: drift is inference, and the
+ * least-privileged default for an inferred change to user state is "ask"
+ * (Review Prevention Checklist §36). Resolution runs through the existing
+ * review queue and `review_resolve`, with the drift verbs `keep`, `supersede`,
+ * and `archive`.
+ *
+ * Deliberately NOT part of `runMemoryGovernance` — same isolation decision as
+ * procedure mining and procedure-library maintenance.
+ */
 
 import path from "node:path";
 import type { MemoryFile, MemoryStatus, PluginConfig } from "../types.js";
@@ -20,13 +56,21 @@ import { bumpMemoryCorpusVersionForDir } from "../memory-corpus-version.js";
 import { composeMemoryEnvelope } from "../write-envelope.js";
 import { readJsonFile, writeJsonFileAtomic } from "../json-store.js";
 import { log } from "../logger.js";
+import { isValidAsOf } from "../temporal-validity.js";
+import { driftCusumStep, driftCusumStateSchema, type DriftCusumState } from "./drift-cusum.js";
 
 const DRIFT_ACTOR = "preference-drift";
 const DRIFT_RULE_VERSION = "preference-drift:1";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Evidence hits fetched per preference. Bounded so one scan cannot fan out. */
+/** Evidence hits kept per preference. Bounded so one scan cannot fan out. */
 const EVIDENCE_LOOKUP_LIMIT = 5;
+// Over-fetch so the window/rewind filters run BEFORE the cap. A rewound run
+// whose top-5 neighbours all postdate `as_of_ts` would otherwise see zero
+// hits and mis-report the preference stale (#3880 r2); the judge still sees
+// at most EVIDENCE_LOOKUP_LIMIT hits because the cap is applied after
+// filtering.
+const EVIDENCE_LOOKUP_FETCH_LIMIT = 25;
 
 export type PreferenceDriftClassification =
   | "corroborated"
@@ -64,6 +108,8 @@ export interface PreferenceDriftFinding {
 export interface PreferenceDriftReport {
   schemaVersion: 1;
   generatedAt: string;
+  /** Echo of the `as_of_ts` rewind instant when the scan ran against one. */
+  asOf?: string;
   mode: "shadow" | "apply";
   namespace?: string;
   /** Active preferences examined after the min-age filter and per-run cap. */
@@ -75,6 +121,21 @@ export interface PreferenceDriftReport {
   /** Frontmatter stamps + review items actually written. Always 0 in shadow mode. */
   appliedCount: number;
   reviewItemsOpened: number;
+  /** Frozen-baseline CUSUM step for this run's drifted fraction (Workbook #218). */
+  cusum?: {
+    /** Share of classified candidates (non-skipped) that drifted this run. */
+    input: number;
+    statistic: number;
+    eBar: number;
+    /** `eBar` did not retrain because the statistic was already elevated. */
+    baselineFrozen: boolean;
+    alarm: boolean;
+    alarms: number;
+    slack: number;
+    threshold: number;
+    /** False in shadow mode — preview only, the marker keeps the old state. */
+    persisted: boolean;
+  };
   elapsedMs: number;
   skippedReason?: "drift_disabled" | "scan_disabled";
 }
@@ -84,6 +145,8 @@ export interface PreferenceDriftMarker {
   lastRunAt: string;
   lastApplyAt: string | null;
   appliedCount: number;
+  /** Persisted CUSUM series state (Workbook #218). Present only after an apply run. */
+  cusum?: DriftCusumState;
 }
 
 export interface PreferenceDriftDependencies {
@@ -103,6 +166,15 @@ export interface PreferenceDriftDependencies {
   /** When true (and `driftDetection.enabled`), stamps and review items are written. */
   apply?: boolean;
   now?: Date;
+  /**
+   * Temporal rewind instant, epoch ms (Workbook #211 `as_of_ts`). When set,
+   * the scan runs as if the run instant were that time: the lookback window
+   * and age math anchor on it, evidence observed at/after it is excluded by
+   * the same half-open bound, and candidates must be temporally valid at it
+   * (`isValidAsOf`). Shadow-only — combine with `apply` is rejected because a
+   * rewound view cannot honestly stamp the present.
+   */
+  asOfTs?: number;
 }
 
 function driftMarkerPath(memoryDir: string): string {
@@ -118,11 +190,15 @@ export async function readPreferenceDriftMarker(
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
     const m = raw as Record<string, unknown>;
     if (typeof m.lastRunAt !== "string") return null;
+    // Malformed persisted state decodes to absent → cold start, never a
+    // silent carry-forward of a corrupt baseline.
+    const cusum = driftCusumStateSchema.safeParse(m.cusum);
     return {
       schemaVersion: 1,
       lastRunAt: m.lastRunAt,
       lastApplyAt: typeof m.lastApplyAt === "string" ? m.lastApplyAt : null,
       appliedCount: typeof m.appliedCount === "number" ? m.appliedCount : 0,
+      cusum: cusum.success ? cusum.data : undefined,
     };
   } catch {
     return null;
@@ -135,8 +211,22 @@ function tsMs(value: unknown): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+/**
+ * Statuses that make a memory a drift candidate. Stated as an inclusion set,
+ * never an exclusion list, so a newly added status can never leak through
+ * (§41): `superseded`, `archived`, `quarantined`, `rejected`, and
+ * `pending_review` preferences are all excluded by construction — except
+ * `superseded` under an `as_of_ts` rewind, where the temporal interval check
+ * (`isValidAsOf`) decides whether the row was still valid at that instant
+ * (#3880), mirroring `graph-recall-coordinator`'s historical-as-of rule.
+ */
 const CANDIDATE_STATUSES: Partial<Record<MemoryStatus, true>> = { active: true };
 
+/**
+ * Deterministic candidate order (§12): oldest preference first, stable id
+ * tiebreak, so the per-run cap always selects the same slice on identical
+ * fixtures.
+ */
 function compareCandidates(a: MemoryFile, b: MemoryFile): number {
   const aMs = tsMs(a.frontmatter.created) ?? tsMs(a.frontmatter.updated) ?? 0;
   const bMs = tsMs(b.frontmatter.created) ?? tsMs(b.frontmatter.updated) ?? 0;
@@ -151,6 +241,15 @@ type EvidenceResult =
   | { ok: true; hits: PreferenceDriftEvidence[]; hitMemories: MemoryFile[] }
   | { ok: false; reason: "backend_unavailable" };
 
+/**
+ * Gather recent same-namespace evidence for one preference.
+ *
+ * §22: an empty result and a failed backend are DIFFERENT outcomes. The
+ * `SemanticDedupLookup` contract is that implementations throw when the
+ * embedding backend is unavailable and return `[]` only when a reachable
+ * backend reports no hits, so the throw is the failure signal — it must never
+ * be swallowed into "no evidence", which would mark a live preference stale.
+ */
 async function gatherEvidence(
   preference: MemoryFile,
   lookup: SemanticDedupLookup,
@@ -160,7 +259,7 @@ async function gatherEvidence(
 ): Promise<EvidenceResult> {
   let raw: SemanticDedupHit[];
   try {
-    raw = await lookup(preference.content, EVIDENCE_LOOKUP_LIMIT);
+    raw = await lookup(preference.content, EVIDENCE_LOOKUP_FETCH_LIMIT);
   } catch (err) {
     log.debug("[preference-drift] evidence lookup failed", {
       memoryId: preference.frontmatter.id,
@@ -177,6 +276,9 @@ async function gatherEvidence(
     if (!memory) continue;
     const observedMs = tsMs(memory.frontmatter.updated) ?? tsMs(memory.frontmatter.created);
     if (observedMs === null) continue;
+    // Half-open window [windowStart, now): a memory observed exactly at the
+    // window start counts, one observed exactly at the run instant does not
+    // (§23).
     if (observedMs < windowStartMs || observedMs >= nowMs) continue;
     hits.push({
       memoryId: hit.id,
@@ -184,6 +286,7 @@ async function gatherEvidence(
       observedAt: memory.frontmatter.updated ?? memory.frontmatter.created ?? "",
     });
     hitMemories.push(memory);
+    if (hits.length >= EVIDENCE_LOOKUP_LIMIT) break;
   }
   return { ok: true, hits, hitMemories };
 }
@@ -248,6 +351,24 @@ export async function runPreferenceDriftScan(
   const mode: "shadow" | "apply" = deps.apply === true ? "apply" : "shadow";
   const cfg = deps.config.driftDetection;
 
+  // Workbook #211 `as_of_ts`: a read-only rewind. The scan instant becomes the
+  // rewound time for every temporal decision (window bounds, min-age, evidence
+  // recency, temporal-validity filter); `generatedAt` stays the real clock so
+  // the report still records when the replay was produced. Apply is refused
+  // because stamping `lastCorroborated`/`driftState` with a rewound view would
+  // write a claim about the present derived from the past.
+  const asOfMs = deps.asOfTs;
+  if (asOfMs !== undefined && !Number.isFinite(asOfMs)) {
+    throw new RangeError(`as_of_ts must be a finite epoch-ms timestamp (got ${asOfMs})`);
+  }
+  if (mode === "apply" && asOfMs !== undefined) {
+    throw new Error(
+      "as_of_ts is a read-only temporal rewind; apply mode stamps the present and cannot run against a rewound instant",
+    );
+  }
+  const scanNowMs = asOfMs ?? nowMs;
+  const asOfIso = asOfMs !== undefined ? new Date(asOfMs).toISOString() : undefined;
+
   const emptyCounts: Record<PreferenceDriftClassification, number> = {
     corroborated: 0,
     stale: 0,
@@ -259,6 +380,7 @@ export async function runPreferenceDriftScan(
     return {
       schemaVersion: 1,
       generatedAt: nowIso,
+      asOf: asOfIso,
       mode,
       scanned: 0,
       eligible: 0,
@@ -270,10 +392,12 @@ export async function runPreferenceDriftScan(
       skippedReason: "drift_disabled",
     };
   }
+  // `0` is the documented disable value and must behave as a true zero (§33).
   if (cfg.maxCandidatesPerRun === 0) {
     return {
       schemaVersion: 1,
       generatedAt: nowIso,
+      asOf: asOfIso,
       mode,
       scanned: 0,
       eligible: 0,
@@ -311,12 +435,24 @@ export async function runPreferenceDriftScan(
   const eligible = all.filter((m) => {
     const fm = m.frontmatter;
     if (fm.category !== "preference") return false;
-    if (CANDIDATE_STATUSES[fm.status ?? "active"] !== true) return false;
+    // A rewound (as_of) scan must see preferences that were retired by
+    // supersession after the rewound instant: their status is `superseded`
+    // now, but `isValidAsOf` below models the half-open validity interval
+    // (supersededAt fallback in `effectiveInvalidAt`) and keeps only the
+    // rows still valid at `asOfMs` (#3880).
+    const status = fm.status ?? "active";
+    const supersededVisibleAtAsOf = asOfMs !== undefined && status === "superseded";
+    if (CANDIDATE_STATUSES[status] !== true && !supersededVisibleAtAsOf) return false;
     if (typeof fm.id !== "string" || fm.id.length === 0) return false;
     if (!m.content || m.content.trim().length === 0) return false;
     const bornMs = tsMs(fm.created) ?? tsMs(fm.updated);
     if (bornMs === null) return false;
-    return nowMs - bornMs >= minAgeMs;
+    if (scanNowMs - bornMs < minAgeMs) return false;
+    // Temporal rewind: a rewound scan only sees candidates that were valid at
+    // that instant (`isValidAsOf` covers the open-start extracted-interval
+    // case and supersession-bound retirement).
+    if (asOfMs !== undefined && !isValidAsOf(fm, asOfMs)) return false;
+    return true;
   });
 
   const candidates = [...eligible].sort(compareCandidates).slice(0, cfg.maxCandidatesPerRun);
@@ -324,6 +460,7 @@ export async function runPreferenceDriftScan(
   const report: PreferenceDriftReport = {
     schemaVersion: 1,
     generatedAt: nowIso,
+    asOf: asOfIso,
     mode,
     namespace,
     scanned: candidates.length,
@@ -335,17 +472,19 @@ export async function runPreferenceDriftScan(
     elapsedMs: 0,
   };
 
-  const windowStartMs = nowMs - cfg.lookbackDays * DAY_MS;
+  const windowStartMs = scanNowMs - cfg.lookbackDays * DAY_MS;
+  // One judge cache per run so the module-level singleton never leaks across
+  // namespaces or scans.
   const judgeCache = new Map<string, ContradictionJudgeResult>();
   const driftedPairs: Array<{ preference: MemoryFile; evidenceId: string; finding: PreferenceDriftFinding; rationale: string; confidence: number }> = [];
   const stamps: Array<{ memory: MemoryFile; patch: { driftState?: "stale"; lastCorroborated?: string }; reasonCode: string }> = [];
 
   for (const preference of candidates) {
-    const bornMs = tsMs(preference.frontmatter.created) ?? tsMs(preference.frontmatter.updated) ?? nowMs;
+    const bornMs = tsMs(preference.frontmatter.created) ?? tsMs(preference.frontmatter.updated) ?? scanNowMs;
     const finding: PreferenceDriftFinding = {
       memoryId: preference.frontmatter.id,
       classification: "stale",
-      ageDays: Math.floor((nowMs - bornMs) / DAY_MS),
+      ageDays: Math.floor((scanNowMs - bornMs) / DAY_MS),
       lastCorroborated: preference.frontmatter.lastCorroborated ?? null,
       reason: "",
       evidence: [],
@@ -360,7 +499,7 @@ export async function runPreferenceDriftScan(
       continue;
     }
 
-    const evidence = await gatherEvidence(preference, lookup, byId, windowStartMs, nowMs);
+    const evidence = await gatherEvidence(preference, lookup, byId, windowStartMs, scanNowMs);
     if (!evidence.ok) {
       finding.classification = "skipped";
       finding.skipped = evidence.reason;
@@ -380,6 +519,7 @@ export async function runPreferenceDriftScan(
       continue;
     }
 
+    // The judge call happens only when candidate evidence exists.
     const judgeInputs: ContradictionJudgeInput[] = evidence.hitMemories.map((hit) => ({
       memoryIdA: preference.frontmatter.id,
       memoryIdB: hit.frontmatter.id,
@@ -395,6 +535,8 @@ export async function runPreferenceDriftScan(
       deps.fallbackLlm,
       judgeCache,
     );
+    // Preserve evidence order (score desc) so the verdict scan is deterministic
+    // rather than dependent on Map iteration of the judge's keyed results.
     const orderedVerdicts: ContradictionJudgeResult[] = [];
     for (const input of judgeInputs) {
       for (const result of judged.results.values()) {
@@ -432,6 +574,36 @@ export async function runPreferenceDriftScan(
     }
   }
 
+  // Workbook #218: advance the frozen-baseline CUSUM on this run's drifted
+  // fraction (drifted over non-skipped classifications). The series persists
+  // in the marker on apply runs; shadow previews the step without advancing
+  // it. A run with zero classified candidates carries no drift-rate signal,
+  // so no step is taken.
+  let cusumNext: DriftCusumState | null = null;
+  const classified =
+    report.counts.corroborated + report.counts.stale + report.counts.drifted;
+  if (classified > 0) {
+    const priorMarker = await readPreferenceDriftMarker(deps.memoryDir);
+    const step = driftCusumStep(
+      priorMarker?.cusum ?? null,
+      report.counts.drifted / classified,
+      cfg.cusumSlack,
+      cfg.cusumThreshold,
+    );
+    cusumNext = step.state;
+    report.cusum = {
+      input: step.input,
+      statistic: step.statistic,
+      eBar: step.eBar,
+      baselineFrozen: step.baselineFrozen,
+      alarm: step.alarm,
+      alarms: step.alarms,
+      slack: cfg.cusumSlack,
+      threshold: cfg.cusumThreshold,
+      persisted: false,
+    };
+  }
+
   if (mode === "shadow") {
     report.elapsedMs = Date.now() - startTime;
     return report;
@@ -440,6 +612,9 @@ export async function runPreferenceDriftScan(
   let writes = 0;
   for (const stamp of stamps) {
     try {
+      // `driftState: undefined` is an explicit clear: writeMemoryFrontmatter
+      // merges the patch over existing frontmatter, and the serializer omits
+      // undefined fields, so a corroborated preference loses its stale mark.
       await storage.writeMemoryFrontmatter(stamp.memory, { ...stamp.patch, updated: nowIso }, {
         at: now,
         actor: DRIFT_ACTOR,
@@ -460,6 +635,10 @@ export async function runPreferenceDriftScan(
       driftedPairs.map((d) => ({
         memoryIds: [d.preference.frontmatter.id, d.evidenceId],
         kind: "preference-drift",
+        // A drift finding IS a detected conflict, so the honest verdict is
+        // `contradicts`; `kind` is what distinguishes it from a pair the
+        // contradiction scan produced. Existing review surfaces render it
+        // unchanged.
         verdict: "contradicts",
         rationale: d.rationale,
         confidence: d.confidence,
@@ -482,6 +661,10 @@ export async function runPreferenceDriftScan(
   }
 
   if (writes > 0) {
+    // Frontmatter stamps bypass the extraction write pipeline, so bump the
+    // shared corpus version out of band — otherwise hot recall caches keep
+    // serving pre-stamp frontmatter and the damping stage never sees the new
+    // `driftState` (§25/§31).
     bumpMemoryCorpusVersionForDir(storage.dir, { indexedText: false });
     if (storage.dir !== deps.memoryDir) {
       bumpMemoryCorpusVersionForDir(deps.memoryDir, { indexedText: false });
@@ -493,7 +676,12 @@ export async function runPreferenceDriftScan(
       lastRunAt: nowIso,
       lastApplyAt: nowIso,
       appliedCount: report.appliedCount,
+      // Preserve a previously persisted series when this apply run classified
+      // nothing (no step taken) rather than dropping the state.
+      cusum: cusumNext ?? (await readPreferenceDriftMarker(deps.memoryDir))?.cusum,
     } satisfies PreferenceDriftMarker);
+    // Only claim persistence once the marker write actually landed (#3880 r2).
+    if (report.cusum) report.cusum.persisted = true;
   } catch (err) {
     log.warn(
       `[preference-drift] failed to persist run marker: ${err instanceof Error ? err.message : String(err)}`,
@@ -504,6 +692,7 @@ export async function runPreferenceDriftScan(
   return report;
 }
 
+// ── Review resolution ────────────────────────────────────────────────────────
 
 export interface PreferenceDriftResolutionOptions {
   /** Replacement preference text. Required for `supersede`. */
@@ -594,6 +783,9 @@ export async function resolvePreferenceDrift(
     };
   }
 
+  // Sealed-envelope write: the replacement text is user- or LLM-supplied, so
+  // compose with salvage and warn-log any dropped optional field rather than
+  // failing the whole resolution on a cosmetic value.
   const envelope = composeMemoryEnvelope(
     {
       content: replacementText,
@@ -611,8 +803,13 @@ export async function resolvePreferenceDrift(
   const written = await storage.writeSealedMemory(envelope, {
     actor: DRIFT_ACTOR,
     lineage: [preferenceId],
+    // `update` is the operator for "newer version of the same claim" — the
+    // drift replacement restates one preference, it does not merge two.
     derivedVia: "update",
   });
+  // A tombstone-blocked replacement is NOT active, so superseding the old
+  // preference to it would retire the only live copy (§14: never destroy old
+  // state before the new state is confirmed viable).
   if (written.tombstoneBlocked) {
     return {
       affectedIds: [],

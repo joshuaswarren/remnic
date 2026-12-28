@@ -41,7 +41,7 @@ test("openLcmDatabase creates all required tables", () => {
     const meta = db
       .prepare("SELECT value FROM lcm_meta WHERE key = 'schema_version'")
       .get() as { value: string };
-    assert.equal(meta.value, "2");
+    assert.equal(meta.value, "4");
 
     db.close();
   } finally {
@@ -60,7 +60,7 @@ test("openLcmDatabase is idempotent", () => {
     const meta = db2
       .prepare("SELECT value FROM lcm_meta WHERE key = 'schema_version'")
       .get() as { value: string };
-    assert.equal(meta.value, "2");
+    assert.equal(meta.value, "4");
     db2.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -279,6 +279,7 @@ test("LcmDag insertNode and getNodesAtDepth", () => {
       msg_start: 0,
       msg_end: 7,
       escalation: 0,
+      fallback_reason: null,
     });
 
     const nodes = dag.getNodesAtDepth("session-1", 0);
@@ -311,6 +312,7 @@ test("LcmDag setParent links children to parent", () => {
         msg_start: i * 8,
         msg_end: (i + 1) * 8 - 1,
         escalation: 0,
+        fallback_reason: null,
       });
     }
 
@@ -325,6 +327,7 @@ test("LcmDag setParent links children to parent", () => {
       msg_start: 0,
       msg_end: 31,
       escalation: 0,
+      fallback_reason: null,
     });
 
     dag.setParent(["leaf-0", "leaf-1", "leaf-2", "leaf-3"], "parent-1");
@@ -337,6 +340,65 @@ test("LcmDag setParent links children to parent", () => {
     const children = dag.getChildren("parent-1");
     assert.equal(children.length, 4);
 
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LcmDag insertNode keeps no node when its search row cannot be written", () => {
+  const dir = createTempDir();
+  try {
+    const db = openLcmDatabase(dir);
+    const dag = new LcmDag(db);
+    db.exec("DROP TABLE lcm_summaries_fts");
+
+    assert.throws(() =>
+      dag.insertNode({
+        id: "leaf-0",
+        session_id: "session-1",
+        depth: 0,
+        parent_id: null,
+        summary_text: "Leaf 0",
+        token_count: 20,
+        msg_start: 0,
+        msg_end: 7,
+        escalation: 0,
+        fallback_reason: null,
+      }),
+    );
+
+    assert.equal(dag.getNodeCount("session-1"), 0);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LcmSummarizer rollup keeps no parent node when linking its children fails", async () => {
+  const dir = createTempDir();
+  try {
+    const db = openLcmDatabase(dir);
+    const archive = new LcmArchive(db);
+    const dag = new LcmDag(db);
+    for (let i = 0; i < 4; i++) archive.appendMessage("session-1", i, "user", `Message ${i}`);
+    db.exec(`
+      CREATE TRIGGER fail_reparent BEFORE UPDATE OF parent_id ON lcm_summary_nodes
+      BEGIN SELECT RAISE(ABORT, 'reparent failed'); END
+    `);
+    const summarizer = new LcmSummarizer(archive, dag, async () => "summary", {
+      leafBatchSize: 2,
+      rollupFanIn: 2,
+      maxDepth: 2,
+      deterministicMaxTokens: 8,
+      telemetryPrefilterEnabled: false,
+    });
+
+    await assert.rejects(summarizer.summarizeIncremental("session-1"), /reparent failed/);
+
+    // A parent left behind would let the next rollup summarize the same children again.
+    assert.equal(dag.getNodesAtDepth("session-1", 1).length, 0);
+    assert.equal(dag.getOrphanNodesAtDepth("session-1", 0).length, 2);
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -359,6 +421,7 @@ test("LcmDag getDeepestNodes returns highest-depth nodes", () => {
       msg_start: 0,
       msg_end: 7,
       escalation: 0,
+      fallback_reason: null,
     });
 
     dag.insertNode({
@@ -371,6 +434,7 @@ test("LcmDag getDeepestNodes returns highest-depth nodes", () => {
       msg_start: 0,
       msg_end: 31,
       escalation: 0,
+      fallback_reason: null,
     });
 
     const deepest = dag.getDeepestNodes("s1");
@@ -585,6 +649,7 @@ test("assembleCompressedHistory includes session history header", () => {
       msg_start: 0,
       msg_end: 7,
       escalation: 0,
+      fallback_reason: null,
     });
 
     const result = assembleCompressedHistory(dag, archive, "s1", {
@@ -624,6 +689,7 @@ test("assembleCompressedHistory respects budget", () => {
         msg_start: i * 8,
         msg_end: (i + 1) * 8 - 1,
         escalation: 0,
+        fallback_reason: null,
       });
     }
 

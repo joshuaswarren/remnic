@@ -1,5 +1,6 @@
 import type { AdapterRegistry } from "./adapters/index.js";
 import type { EngramAccessService } from "./access-service.js";
+import type { McpToolProfile } from "./mcp-tool-profile.js";
 import type { TokenCapabilities } from "./access-token-capabilities.js";
 import type { SupportPassportExternalRequestHandler } from "./support-passport/public-http.js";
 
@@ -20,6 +21,14 @@ export interface EngramAccessHttpServerOptions {
   service: EngramAccessService;
   host?: string;
   port?: number;
+  /**
+   * TTL (ms) for the recall fast path (issue #14083): identical resolved
+   * /engram/v1/recall envelopes for the same authenticated principal and
+   * connector are served from a bounded in-memory map for this long instead
+   * of re-walking the boundary pipeline. Entries are dropped on durable
+   * writes. `<=0` disables the cache entirely. Default 2000.
+   */
+  recallFastPathTtlMs?: number;
   authToken?: string;
   /** Additional valid tokens (for multi-connector auth). Checked alongside authToken. */
   authTokens?: string[];
@@ -66,6 +75,10 @@ export interface EngramAccessHttpServerOptions {
   citationsAutoDetect?: boolean;
   /** Advertise legacy engram.* tool aliases on tools/list (issue #1427). Default true. */
   emitLegacyTools?: boolean;
+  /** MCP tools/list surface profile (Workbook #204). Default "full". */
+  mcpToolProfile?: McpToolProfile;
+  /** Optional durable MCP session metadata store; unset keeps the legacy in-memory-only behavior for embedded tests/hosts. */
+  mcpSessionStorePath?: string;
   /** Optional authenticated admin dashboard/config controls supplied by the host server. */
   adminControls?: RemnicAdminControls;
   /**

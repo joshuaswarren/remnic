@@ -1,24 +1,34 @@
+/**
+ * Entity store (extracted from storage.ts StorageManager; god-file
+ * decomposition, #1526 playbook: verbatim move + live selfDeps wiring so
+ * Object.create(prototype) fakes and instance stubs keep working).
+ *
+ * Owns the entity file subsystem:
+ *   - entity name normalization (alias table aware)
+ *   - entity read/write (incl. schema-validated structured sections)
+ *   - entity synthesis updates and knowledge-index construction
+ *   - fragmented-entity merge (consolidation)
+ */
 
-import { lstat, readdir, unlink } from "node:fs/promises";
+import { lstat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
 import { normalizeEntityStructuredSection, sortStructuredSectionsBySchema } from "../entity-schema.js";
 import { withEntityCanonicalMutationLock } from "./entity-canonical-id-lock.js";
 import { assertSafeEntityId } from "./entity-id-safety.js";
+import { beginEntityFiles, keepEntityFiles, reusableEntityFiles } from "./entity-file-reuse.js";
+import { isSameListing, scanEntitiesDir, warnIgnoredEntityFiles } from "./entity-listing.js";
+import { createStoreFileScanner } from "../secure-store/entity-file-read.js";
 import {
   EntityMigrationCompletionCache,
-  isTrustedEntitiesRoot,
   readEntityFileResolvingRename,
 } from "./entity-migration-completion-cache.js";
 import { isMalformedEntityRecord } from "../utils/malformed-entity-record.js";
 import { log } from "../logger.js";
-import {
-  warnIgnoredMacOsReplicationJunk,
-  withoutMacOsReplicationJunk,
-} from "../utils/macos-replication-junk.js";
-import { getCachedEntities, setCachedEntities } from "../memory-cache.js";
+import { entityCacheStats, getCachedEntities, setCachedEntities } from "../memory-cache.js";
 import type { VersionTrigger } from "../page-versioning.js";
 import { SecureStoreDecryptError, SecureStoreLockedError } from "../secure-store/secure-fs.js";
+import { KnowledgeIndexSwr } from "./knowledge-index-swr.js";
 import type {
   EntityActivityEntry,
   EntityFile,
@@ -45,6 +55,8 @@ import {
   serializeEntityFile,
   StorageManager,
 } from "../storage.js";
+// Issue #1533 Phase B: importers take entity-file parsing from this storage/
+// subsystem module, not the storage.ts god file (see check-ratchets.mjs).
 export { parseEntityFile } from "../storage.js";
 import { parseOriginClass } from "../security/origin-authority.js";
 
@@ -52,7 +64,7 @@ export interface EntityStoreDeps {
   /** Live class object of the host instance — shared static caches (see storage.ts storageManagerClass). */
   readonly storageManagerClass: typeof StorageManager;
   readonly baseDir: string;
-  bumpMemoryStatusVersion(): void;
+  bumpEntityStatusVersion(): void;
   /** Entity-mutation sentinel for the migration fingerprint (issue #2213). */
   bumpEntityMutationVersion(): void;
   ensureDirectories(): Promise<void>;
@@ -66,7 +78,9 @@ export interface EntityStoreDeps {
   getEntityMutationVersion(): number;
   getMemoryStatusVersion(): number;
   invalidateKnowledgeIndexCache(): void;
-  knowledgeIndexCache: { result: string; builtAt: number } | null;
+  /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
+  patchKnowledgeIndexCache(entity: EntityFile, preBumpRevision: number): void;
+  knowledgeIndexCache: { scored: ScoredEntity[]; builtAt: number; revision: number; keyId: string } | null;
   okfConformanceEnabled(): boolean;
   normalizeEntityName(raw: string, type: string): string;
   readAllEntityFiles(): Promise<EntityFile[]>;
@@ -87,10 +101,18 @@ export class EntityStore {
     private readonly deps: EntityStoreDeps,
   ) {}
 
+  /** Normalize an entity name using this store's alias table. */
   normalizeEntityName(raw: string, type: string): string {
     return normalizeEntityNameShared(raw, type, this.deps.userAliases);
   }
 
+  /**
+   * Read an entity file by id, resolving through the migration journal with a
+   * fallback to the caller's original id (issue #2213): mid-migration, the
+   * journal maps legacy → canonical BEFORE the file moves — writing the
+   * still-existing legacy file is safe (the rename retry carries it), while
+   * resolving only the canonical path silently drops the mutation.
+   */
   private async readEntityForMutation(
     name: string,
     method: string,
@@ -112,6 +134,18 @@ export class EntityStore {
     return null;
   }
 
+  /**
+   * Locked read-modify-write for the entity-file mutators (issue #2213):
+   * holding the entity-mutation lock keeps `migrateEntityFilePair` (which
+   * takes the same lock) from moving the file between the fallback read and
+   * this write — an unlocked write could recreate a just-renamed legacy file.
+   * The journal itself is NOT serialized by this lock (`pruneBlocked` can
+   * park a mapping mid-mutation), so the journal identity is REVALIDATED
+   * just before committing — a moved journal restarts resolution against the
+   * fresh table instead of writing into a since-contested claimant — and
+   * checked once more after the write for a move across the write itself.
+   * `mutate` returns false to skip the write. Resolves true when written.
+   */
   private async mutateEntityFile(
     name: string,
     method: string,
@@ -124,6 +158,9 @@ export class EntityStore {
         const idsAtResolve = this.deps.currentHistoricalIds();
         const located = await this.readEntityForMutation(name, method, idsAtResolve);
         const mutated = located !== null && mutate(located.entity, idsAtResolve);
+        // Revalidate BEFORE honoring either verdict: a journal that moved
+        // makes both the resolution AND a dedupe-based no-op stale (a parked
+        // mapping can make "already present on the claimant" wrong).
         if (this.deps.currentHistoricalIds() !== idsAtResolve) continue;
         if (!located || !mutated) return false;
         located.entity.updated = new Date().toISOString();
@@ -132,10 +169,15 @@ export class EntityStore {
           serializeEntityFile(located.entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()),
         );
         reconcileIfJournalMovedSync(stateDir, idsAtResolve, this.deps.currentHistoricalIds());
-        this.deps.invalidateKnowledgeIndexCache();
+        const preBumpRevision = this.deps.getEntityMutationVersion();
         this.deps.bumpEntityMutationVersion();
+        this.deps.patchKnowledgeIndexCache(located.entity, preBumpRevision);
         return true;
       }
+      // The journal kept moving under us. A silent false would DROP the
+      // requested mutation (the reconcile pass rewrites existing references;
+      // it cannot replay a mutation that was never written) — surface a
+      // retryable error so the caller's persist machinery logs/retries it.
       requestEntityCanonicalIdReconcileSync(stateDir);
       throw new Error(
         `${method}: entity canonical-id journal kept changing; mutation not applied — retry`,
@@ -146,6 +188,11 @@ export class EntityStore {
   /** Add a relationship to an entity file. Deduplicates by target+label. */
   async addEntityRelationship(name: string, rel: EntityRelationship): Promise<void> {
     await this.mutateEntityFile(name, "addEntityRelationship", (entity, historicalIds) => {
+      // Resolve the target with the SAME snapshot the locked read used, and
+      // dedupe against CANONICALIZED stored targets — an existing edge the
+      // migration has not rewritten yet still names the legacy id, and a
+      // plain equality check would miss it and leave duplicates after the
+      // rewrite (issue #2213).
       const target = resolveHistoricalEntityCanonicalId(rel.target, historicalIds);
       const duplicate = entity.relationships.some(
         (r) => resolveHistoricalEntityCanonicalId(r.target, historicalIds) === target && r.label === rel.label,
@@ -171,7 +218,7 @@ export class EntityStore {
       entity.aliases.push(alias);
       return true;
     });
-    if (wrote) this.deps.bumpMemoryStatusVersion();
+    if (wrote) this.deps.bumpEntityStatusVersion();
   }
 
   async writeEntity(
@@ -224,6 +271,7 @@ export class EntityStore {
       : [];
     let normalized = this.deps.normalizeEntityName(name, type);
 
+    // Check for fuzzy match against existing entities before creating a new file
     const match = await this.deps.findMatchingEntity(name, type);
     if (match && match !== normalized) {
       log.debug(`fuzzy match: "${normalized}" → existing "${match}"`);
@@ -232,6 +280,7 @@ export class EntityStore {
 
     const filePath = path.join(this.deps.entitiesDir, `${normalized}.md`);
 
+    // Parse existing file to preserve relationships/activity/aliases/summary
     let entity: EntityFile = {
       name,
       type,
@@ -329,9 +378,10 @@ export class EntityStore {
 
     await this.deps.snapshotBeforeWrite(filePath, "write");
     await this.deps.writeStorageSecureFile(filePath, serializeEntityFile(entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
-    this.deps.invalidateKnowledgeIndexCache();
-    this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
+    this.deps.bumpEntityStatusVersion(); // invalidate entity cache
+    const preBumpRevision = this.deps.getEntityMutationVersion();
     this.deps.bumpEntityMutationVersion();
+    this.deps.patchKnowledgeIndexCache(entity, preBumpRevision);
     log.debug(`wrote entity ${normalized}`);
     return normalized;
   }
@@ -339,6 +389,8 @@ export class EntityStore {
   async readEntity(name: string): Promise<string> {
     const filePath = this.deps.resolveEntityFilePath(name);
     if (filePath === null) return "";
+    // Physical hit wins. Miss skips rename/body-scan only when amortized
+    // completion attests live fingerprint inputs (not bare journal.complete).
     const readDirect = async (): Promise<string | undefined> => {
       try {
         return await this.deps.readStorageSecureFile(filePath);
@@ -353,6 +405,7 @@ export class EntityStore {
     if (await this.migrationCompletion.isCompleted(this.deps)) return "";
     const renamed = await readEntityFileResolvingRename(this.deps, filePath, name);
     if (renamed !== null) return renamed.content;
+    // Deferred / fingerprint-stale: match legacy filename by body id.
     let legacy: string | undefined;
     for (const file of await this.readEntityDirectoryNames()) {
       if (!file.endsWith(".md") || !(await this.isContainedRegularEntityFile(file))) continue;
@@ -371,6 +424,7 @@ export class EntityStore {
       if (legacy !== undefined) throw new Error(`Ambiguous legacy entity id: ${name}`);
       legacy = content;
     }
+    // A peer may have renamed the legacy entry after the directory listing.
     return (await readDirect()) ?? legacy ?? "";
   }
 
@@ -380,13 +434,8 @@ export class EntityStore {
    * A symlinked entities root yields an empty list and is not read.
    */
   private async readEntityDirectoryNames(): Promise<string[]> {
-    if (!(await isTrustedEntitiesRoot(this.deps.baseDir, this.deps.entitiesDir))) return [];
-    const entries = await readdir(this.deps.entitiesDir);
-    const { kept, ignored } = withoutMacOsReplicationJunk(entries, (name) => name);
-    warnIgnoredMacOsReplicationJunk(this.deps.entitiesDir, ignored, (message) => {
-      log.warn(`entity load ${message}`);
-    });
-    return kept;
+    const scanned = await scanEntitiesDir(this.deps, /* warn */ true);
+    return scanned?.names ?? [];
   }
 
   /**
@@ -460,26 +509,39 @@ export class EntityStore {
       const mdFiles = entries.filter((e) => e.endsWith(".md"));
       const names: string[] = [];
       const batchSize = 100;
+      // Once per listing: built per batch, a 10,000-file directory copies its
+      // names 100 times over.
+      const snapshotIds = new Set(mdFiles.map((file) => file.slice(0, -3)));
       for (let i = 0; i < mdFiles.length; i += batchSize) {
+        // Journal table snapshot once per batch (per-entry reads are quadratic).
         const historicalIds = this.deps.currentHistoricalIds();
-        const snapshotIds = new Set(mdFiles.map((file) => file.slice(0, -3)));
         const journalComplete = this.deps.entityCanonicalMigrationComplete();
         const resolveCanonical = (entityId: string): string => {
           const canonical = resolveHistoricalEntityCanonicalId(entityId, historicalIds);
           if (canonical === entityId) return entityId;
+          // Completed journal: the on-disk filename is authoritative; a
+          // late legacy file stays under its own readable name.
           if (journalComplete) return entityId;
+          // Both claimants coexisting (copy-before-unlink) keep both names.
           if (snapshotIds.has(canonical)) return entityId;
           return canonical;
         };
         const resolved = await Promise.all(mdFiles.slice(i, i + batchSize).map(async (file) => {
           const entityId = file.slice(0, -3);
           try {
+            // Report the canonical id for every indexable file so legacy
+            // names surface as their canonical identity from the start.
             if (await this.isIndexableEntityMarkdown(file)) {
               return resolveCanonical(entityId);
             }
           } catch (err) {
+            // Lock and decrypt errors abort the listing; anything else
+            // (EACCES) fails only this entry — one unhealthy file must not
+            // empty it.
             if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
           }
+          // Vanished listed entry: resolve through the journal (rename
+          // race); lstat failures stay within this entry.
           try {
             if (await this.isMissingEntry(file)) {
               const canonical = resolveHistoricalEntityCanonicalId(entityId, this.deps.currentHistoricalIds());
@@ -492,6 +554,9 @@ export class EntityStore {
         }));
         names.push(...resolved.filter((name): name is string => name !== null));
       }
+      // The copy-before-unlink migration window can snapshot both the legacy
+      // and canonical names; the legacy fallback then resolves to the same
+      // canonical id. Deduplicate so the total stays correct.
       return [...new Set(names)].sort();
     } catch (err) {
       if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
@@ -499,12 +564,18 @@ export class EntityStore {
     }
   }
 
+  /** Re-serialize every entity file into the compiled-truth timeline shape. */
   async migrateEntityFilesToCompiledTruthTimeline(): Promise<{ total: number; migrated: number }> {
     await this.deps.ensureDirectories();
     const entityNames = await this.listEntityNames();
     const stateDir = path.join(this.deps.baseDir, "state");
     let migrated = 0;
     for (const entityName of entityNames) {
+      // Read+rewrite under the entity MUTATION lock (issue #2213): an
+      // unlocked whole-record rewrite could restore relationship targets a
+      // peer migration rewrote between the read and the write, and this
+      // path bumps only the status version, which never re-triggers the
+      // completed migration's reference scan.
       const wrote = await withEntityCanonicalMutationLock(stateDir, async () => {
         const filePath = this.deps.resolveEntityFilePath(entityName);
         if (filePath === null) return false;
@@ -528,11 +599,14 @@ export class EntityStore {
     }
     if (migrated > 0) {
       this.deps.invalidateKnowledgeIndexCache();
-      this.deps.bumpMemoryStatusVersion();
+      this.deps.bumpEntityStatusVersion();
     }
     return { total: entityNames.length, migrated };
   }
 
+  /**
+   * Set or rewrite the synthesis layer of an entity file.
+   */
   async updateEntitySynthesis(
     name: string,
     synthesis: string,
@@ -593,50 +667,84 @@ export class EntityStore {
     await this.deps.removeEntitySynthesisQueueEntries([
       ...new Set([name, this.deps.normalizeEntityName(entity.name, entity.type)]),
     ]);
-    this.deps.invalidateKnowledgeIndexCache();
-    this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
+    this.deps.bumpEntityStatusVersion(); // invalidate entity cache
+    const preBumpRevision = this.deps.getEntityMutationVersion();
     this.deps.bumpEntityMutationVersion();
+    this.deps.patchKnowledgeIndexCache(entity, preBumpRevision);
   }
 
   /**
    * Read all entity files and return lightweight EntityFile objects.
    * Parsing is fast (~50-100ms for ~1,800 files) since entity files are small.
+   *
+   * COS-825: the parsed cache is validated by an entities-dir listing snapshot
+   * plus the entity-mutation version — NOT the memory-status version, which
+   * churns with unrelated memory lifecycle writes and used to force a full
+   * re-read on every recall under observe traffic. When it does not match, only
+   * the files whose stamp changed are read again.
    */
   async readAllEntityFiles(options?: CorpusReadOptions): Promise<EntityFile[]> {
     checkCorpusReadAbort(options);
-    const currentVersion = this.deps.getMemoryStatusVersion();
-    const cacheKey = [
+    const reuseKey = [
       this.deps.getEntityCacheSecureStoreKey(),
       buildEntitySchemaCacheKey(this.deps.entitySchemas),
-      this.deps.getEntityMutationVersion(),
     ].join("\u0000");
-    const cached = getCachedEntities(this.deps.baseDir, currentVersion, cacheKey);
-    if (cached) return cached;
+    const cacheKey = [reuseKey, this.deps.getEntityMutationVersion()].join("\u0000");
+    const read = beginEntityFiles(this.deps.baseDir);
 
     try {
-      if (!(await isTrustedEntitiesRoot(this.deps.baseDir, this.deps.entitiesDir))) return [];
-      const listed = await readdir(this.deps.entitiesDir);
-      const { kept: entries, ignored } = withoutMacOsReplicationJunk(listed, (name) => name);
-      warnIgnoredMacOsReplicationJunk(this.deps.entitiesDir, ignored, (message) => {
-        log.warn(`entity load ${message}`);
-      });
-      const mdFiles = entries.filter((e) => e.endsWith(".md"));
-      if (mdFiles.length === 0) return [];
+      const scanned = await scanEntitiesDir(this.deps, /* warn */ false, options);
+      checkCorpusReadAbort(options);
+      const cached = getCachedEntities(this.deps.baseDir, cacheKey);
+      if (cached && scanned && isSameListing(scanned.listing, cached.listing)) {
+        entityCacheStats.hits++;
+        return cached.entities;
+      }
+      entityCacheStats.rebuilds++;
+      // A symlinked/replaced entities root has no readable entries (merged
+      // #3207 semantics): resolve empty rather than following it. Within a
+      // trusted root, readdir directly so planted entries reach the secure
+      // read instead of being swallowed by the listing guards.
+      if (!scanned) return [];
+      warnIgnoredEntityFiles(this.deps.entitiesDir, scanned.ignored);
+      const reusable = reusableEntityFiles(this.deps.baseDir, reuseKey);
+      const mdFiles = scanned.names.filter((e) => e.endsWith(".md"));
+      if (mdFiles.length === 0) {
+        setCachedEntities(this.deps.baseDir, [], cacheKey, scanned.listing);
+        return [];
+      }
 
       const historicalIds = this.deps.currentHistoricalIds();
       const seen = new Map<string, Set<string>>();
 
-      const BATCH_SIZE = 100;
+      // Read all entity files in parallel batches to avoid O(N) sequential I/O.
+      // With 3000+ entity files, sequential reads can take 15-20s under load.
+      // Bound the batch so it stays safe at a low process fd limit (a 1000-wide
+      // batch exceeds a 256-fd limit and drops entries mid-scan, #3821).
+      const BATCH_SIZE = 200;
       const entities: EntityFile[] = [];
+      // Scan-scoped realpath reuse: resolve root/entities realpaths once for the
+      // whole walk instead of the per-file ancestor-lstat + 3 realpaths in
+      // readStoreFileBuffer (#3821 follow-up — the syscall hot path a cold
+      // scan still pays per entity). Seeded into the resolve-roots cache so the
+      // existing read path keeps decrypt/lock semantics unchanged.
+      await createStoreFileScanner(this.deps.baseDir);
       for (let i = 0; i < mdFiles.length; i += BATCH_SIZE) {
+        // Per batch, so an abandoned caller stops within one batch of I/O instead
+        // of reading every entity file for a result nobody awaits (issue #2307).
         checkCorpusReadAbort(options);
         const batch = mdFiles.slice(i, i + BATCH_SIZE);
         const results = await Promise.all(
-          batch.map(async (entry) => {
+          batch.map(async (entry): Promise<{ id: string; content: string; entity?: EntityFile } | null> => {
             const entityId = entry.slice(0, -".md".length);
             const entryPath = path.join(this.deps.entitiesDir, entry);
+            const known = reusable.get(entry);
+            if (known && known.stamp === scanned.listing.get(entry)) return known;
             try {
               if (!(await this.isContainedRegularEntityFile(entry))) {
+                // A listed entry that vanished races a background migration
+                // rename: resolve through historical ids like a direct read.
+                // Still-present symlinks/dirs stay skipped.
                 if (await this.isMissingEntry(entry)) {
                   return await readEntityFileResolvingRename(this.deps, entryPath, entityId);
                 }
@@ -644,14 +752,28 @@ export class EntityStore {
               }
               return await readEntityFileResolvingRename(this.deps, entryPath, entityId);
             } catch (err) {
-              if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
+              // Lock, decrypt, and fd-exhaustion failures abort the corpus read:
+              // a dropped entity would otherwise be cached as a complete scan
+              // (#3821). Anything else isolates to this entry.
+              // SAFETY: caught values are not typed; reading `.code` off an
+              // ErrnoException is defined even when it is absent (undefined).
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError
+                || code === "EMFILE" || code === "ENFILE") throw err;
               log.warn(`entity read isolated failure for ${entry}: ${err instanceof Error ? err.message : String(err)}`);
               return null;
             }
           }),
         );
-        for (const result of results) {
+        for (const [index, result] of results.entries()) {
           if (result === null) continue;
+          const entry = batch[index];
+          const stamp = scanned.listing.get(entry);
+          const entity = result.entity ?? parseEntityFile(result.content, this.deps.entitySchemas);
+          // Not a file resolved through a rename: its stamp belongs to another name.
+          if (stamp && stamp !== "missing" && !scanned.unsettled.has(entry) && result.id === entry.slice(0, -".md".length)) {
+            read.set(entry, { stamp, id: result.id, content: result.content, entity });
+          }
           const canonical = resolveHistoricalEntityCanonicalId(result.id, historicalIds);
           let contents = seen.get(canonical);
           if (contents?.has(result.content)) continue;
@@ -660,89 +782,56 @@ export class EntityStore {
             seen.set(canonical, contents);
           }
           contents.add(result.content);
-          const entity = parseEntityFile(result.content, this.deps.entitySchemas);
           if (!entity.name.trim() || !entity.type.trim()) continue;
           entities.push(entity);
         }
+        // Yield the event loop between batches: parsing 100 entities is
+        // synchronous CPU work, and without a yield the full-corpus scan
+        // pins the loop for 15-20 s under load (the jarvis-ml 102 % CPU /
+        // 1201 ms event-lag P0).
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setImmediate(resolve);
+        await promise;
       }
+      // A signal that fired during the last batch's await would otherwise publish
+      // and return as if uncancelled (issue #2307 review).
       checkCorpusReadAbort(options);
-      setCachedEntities(this.deps.baseDir, entities, currentVersion, cacheKey);
+      keepEntityFiles(this.deps.baseDir, reuseKey, read);
+      setCachedEntities(this.deps.baseDir, entities, cacheKey, scanned.listing);
       return entities;
     } catch (err) {
       if (err instanceof SecureStoreLockedError || !isErrnoCode(err, "ENOENT")) throw err;
+      // Directory doesn't exist yet
       return [];
     }
   }
 
-  /**
-   * Build the Knowledge Index: a compact markdown table of top-scored entities.
-   * Respects maxEntities and maxChars limits from config.
-   */
+  /** The in-flight corpus rebuild, or null when the cache is being served as-is. */
+  whenKnowledgeIndexFresh(): Promise<void> | null {
+    return this.knowledgeIndexSwr().whenFresh();
+  }
+
   async buildKnowledgeIndex(
     config: PluginConfig,
     overrides?: { maxEntities?: number; maxChars?: number },
   ): Promise<{ result: string; cached: boolean }> {
-    const useDefaultLimits =
-      overrides?.maxEntities === undefined &&
-      overrides?.maxChars === undefined;
-    if (
-      useDefaultLimits &&
-      this.deps.knowledgeIndexCache &&
-      Date.now() - this.deps.knowledgeIndexCache.builtAt < this.deps.storageManagerClass.KNOWLEDGE_INDEX_CACHE_TTL_MS
-    ) {
-      return { result: this.deps.knowledgeIndexCache.result, cached: true };
-    }
-
-    const entities = await this.deps.readAllEntityFiles();
-    if (entities.length === 0) {
-      if (useDefaultLimits) this.deps.knowledgeIndexCache = { result: "", builtAt: Date.now() };
-      return { result: "", cached: false };
-    }
-
-    const now = new Date();
-    const scored: ScoredEntity[] = entities.map((e) => ({
-      name: e.name,
-      type: e.type,
-      score: this.deps.storageManagerClass.scoreEntity(e, now),
-      factCount: e.facts.length,
-      summary: e.synthesis ?? e.summary,
-      topRelationships: e.relationships.slice(0, 3).map((r) => r.target),
-    }));
-
-    scored.sort((a, b) => b.score - a.score);
-    const maxEntities = typeof overrides?.maxEntities === "number"
-      ? Math.max(0, Math.floor(overrides.maxEntities))
-      : config.knowledgeIndexMaxEntities;
-    const topN = scored.slice(0, maxEntities);
-
-    if (topN.length === 0) {
-      if (useDefaultLimits) this.deps.knowledgeIndexCache = { result: "", builtAt: Date.now() };
-      return { result: "", cached: false };
-    }
-
-    const header = "## Knowledge Index\n\n| Entity | Type | Summary | Connected to |\n|--------|------|---------|-------------|";
-    const rows: string[] = [];
-    let totalChars = header.length;
-    const maxChars = typeof overrides?.maxChars === "number"
-      ? Math.max(0, Math.floor(overrides.maxChars))
-      : config.knowledgeIndexMaxChars;
-
-    for (const entity of topN) {
-      const summary = entity.summary || `${entity.factCount} facts`;
-      const connected = entity.topRelationships.length > 0
-        ? entity.topRelationships.join(", ")
-        : "—";
-      const row = `| ${entity.name} | ${entity.type} | ${summary} | ${connected} |`;
-
-      if (totalChars + row.length + 1 > maxChars) break;
-      rows.push(row);
-      totalChars += row.length + 1;
-    }
-
-    const result = rows.length === 0 ? "" : `${header}\n${rows.join("\n")}\n`;
-    if (useDefaultLimits) this.deps.knowledgeIndexCache = { result, builtAt: Date.now() };
-    return { result, cached: false };
+    return this.knowledgeIndexSwr().build(config, overrides);
   }
+
+  /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
+  patchKnowledgeIndexCache(entity: EntityFile, preBumpRevision: number): void {
+    this.knowledgeIndexSwr().patchWrittenEntity(entity, preBumpRevision);
+  }
+
+  /** Lazy SWR helper over the live deps (selfDeps stays the single wiring point). */
+  private knowledgeIndexSwr(): KnowledgeIndexSwr {
+    if (!this._knowledgeIndexSwr) {
+      this._knowledgeIndexSwr = new KnowledgeIndexSwr(this.deps);
+    }
+    return this._knowledgeIndexSwr;
+  }
+
+  private _knowledgeIndexSwr: KnowledgeIndexSwr | null = null;
 
   /**
    * Merge fragmented entity files that resolve to the same canonical name.
@@ -768,9 +857,11 @@ export class EntityStore {
         mdFiles.push(file);
       }
 
+      // Group files by their canonical name
       const groups = new Map<string, string[]>();
       for (const file of mdFiles) {
         const baseName = file.replace(".md", "");
+        // Extract type and name from filename (type-rest-of-name)
         const dashIdx = baseName.indexOf("-");
         if (dashIdx === -1) continue;
         const type = baseName.slice(0, dashIdx);
@@ -781,6 +872,9 @@ export class EntityStore {
         groups.get(canonical)!.push(file);
       }
 
+      // A malformed or otherwise non-indexable file is absent from `files`.
+      // Writing the canonical path anyway would replace that file, then
+      // delete the fragments that still hold the only readable copy.
       const canonicalDestinationOccupied = async (
         canonicalName: string,
         members: readonly string[],
@@ -795,6 +889,7 @@ export class EntityStore {
         }
       };
 
+      // Merge groups with more than one file
       for (const [canonical, files] of groups) {
         if (files.length <= 1) continue;
         const canonicalName = `${canonical}.md`;
@@ -803,6 +898,7 @@ export class EntityStore {
           continue;
         }
 
+        // Parse all files and merge into a single EntityFile
         const mergedEntity: EntityFile = {
           name: "",
           type: "other",
@@ -832,10 +928,12 @@ export class EntityStore {
             const content = await this.deps.readStorageSecureFile(filePath);
             const parsed = parseEntityFile(content, this.deps.entitySchemas);
 
+            // Prefer specific types over "other"
             if (!mergedEntity.type || mergedEntity.type === "other") {
               mergedEntity.type = parsed.type;
             }
 
+            // Keep latest update time
             if (!mergedEntity.updated || compareEntityTimestamps(parsed.updated, mergedEntity.updated) > 0) {
               mergedEntity.updated = parsed.updated;
             }
@@ -866,6 +964,7 @@ export class EntityStore {
               mergedEntity.created = parsedCreated;
             }
 
+            // Keep longest/best name
             if (parsed.name.length > mergedEntity.name.length) {
               mergedEntity.name = parsed.name;
             }
@@ -873,6 +972,7 @@ export class EntityStore {
             const parsedSynthesisUpdatedAt = parsed.synthesisUpdatedAt?.trim() || undefined;
             const mergedSynthesisUpdatedAt = mergedEntity.synthesisUpdatedAt?.trim() || undefined;
 
+            // Prefer the freshest synthesis/summary available.
             if (
               parsed.synthesis &&
               (!mergedEntity.synthesis
@@ -898,12 +998,16 @@ export class EntityStore {
               mergedEntity.synthesisVersion = parsed.synthesisVersion;
             }
 
+            // Collect all timeline evidence; facts are derived below.
             mergedEntity.timeline.push(...parsed.timeline);
 
+            // Collect relationships (dedup later)
             mergedEntity.relationships.push(...parsed.relationships);
 
+            // Collect activity entries
             mergedEntity.activity.push(...parsed.activity);
 
+            // Collect aliases
             mergedEntity.aliases.push(...parsed.aliases);
 
             const mergedStructuredSectionMap = new Map(
@@ -954,6 +1058,7 @@ export class EntityStore {
             }
             mergedEntity.structuredSections = Array.from(mergedStructuredSectionMap.values());
 
+            // Preserve custom metadata and user-authored freeform content from fragments.
             mergedEntity.extraFrontmatterLines!.push(...(parsed.extraFrontmatterLines ?? []));
             mergedEntity.preSectionLines!.push(...(parsed.preSectionLines ?? []));
             mergedEntity.extraSections!.push(...(parsed.extraSections ?? []).map((section) => ({
@@ -984,6 +1089,7 @@ export class EntityStore {
           }
         }
         mergedEntity.timeline = [...timelineByKey.values()];
+        // Deduplicate relationships by target+label
         const relKeys = new Set<string>();
         mergedEntity.relationships = mergedEntity.relationships.filter((r) => {
           const key = `${r.target}::${r.label}`;
@@ -992,6 +1098,7 @@ export class EntityStore {
           return true;
         });
 
+        // Sort activity by date descending, deduplicate by date+note
         const actKeys = new Set<string>();
         mergedEntity.activity = mergedEntity.activity
           .filter((a) => {
@@ -1002,6 +1109,7 @@ export class EntityStore {
           })
           .sort((a, b) => b.date.localeCompare(a.date));
 
+        // Deduplicate aliases
         mergedEntity.aliases = [...new Set(mergedEntity.aliases)];
         mergedEntity.structuredSections = sortStructuredSectionsBySchema(
           mergedEntity.type,
@@ -1018,6 +1126,7 @@ export class EntityStore {
           return true;
         });
 
+        // Fallback name from canonical
         if (!mergedEntity.name) {
           const dashIdx = canonical.indexOf("-");
           mergedEntity.name = dashIdx !== -1 ? canonical.slice(dashIdx + 1) : canonical;
@@ -1032,8 +1141,13 @@ export class EntityStore {
           continue;
         }
         await this.deps.writeStorageSecureFile(canonicalPath, serializeEntityFile(mergedEntity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
+        // Clear before the cleanup loop: a later group's write can throw
+        // after this bump, and the stale pre-merge rows must never survive
+        // into the writing manager's next recall (#3529 freshness).
+        this.deps.invalidateKnowledgeIndexCache();
         this.deps.bumpEntityMutationVersion();
 
+        // Remove non-canonical files
         for (const file of files) {
           const filePath = path.join(this.deps.entitiesDir, file);
           if (filePath !== canonicalPath) {

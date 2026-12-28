@@ -137,6 +137,7 @@ export function startCompoundingWeeklyScheduler(
       }
       await options.synthesizeWeekly(weekId);
       await markWeekDone(weekId);
+      if (retryWeekId === weekId) retryWeekId = null;
       logger.info(`compounding weekly cron: synthesized ${weekId}`);
       return { status: "synthesized", weekId };
     } catch (error) {
@@ -164,7 +165,7 @@ export function startCompoundingWeeklyScheduler(
     const due = previousIsoWeekId(now());
     const weekId = retryWeekId ?? due;
     const first = await runWeek(weekId);
-    if (first.status === "failed" || weekId === due) return first;
+    if (stopped || first.status === "failed" || weekId === due) return first;
     return runWeek(due);
   };
 

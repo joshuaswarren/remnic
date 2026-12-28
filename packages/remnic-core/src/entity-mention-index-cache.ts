@@ -1,5 +1,6 @@
 import path from "node:path";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { mkdir, open, rm, stat, writeFile } from "node:fs/promises";
 import { raceAbort } from "./abort-error.js";
 import { entityMentionEpoch } from "./entity-mention-epoch.js";
 import { log } from "./logger.js";
@@ -45,6 +46,13 @@ export type EntityMentionIdentity = {
 type ScopedStorage = {
   dir: string;
   hotCacheKeyId?(): string;
+  /**
+   * Stable fingerprint of the secure-store key BYTES (issue #1902 across a
+   * restart): `hotCacheKeyId` is a process-local instance id, so two keys
+   * can share its id after a restart — only the fingerprint keeps a keyed
+   * store from serving an index another key wrote.
+   */
+  secureStoreKeyFingerprint?(): string;
   entityAliases?: Readonly<Record<string, string>> | null;
   getEntityMutationVersion?(): number;
 };
@@ -69,6 +77,17 @@ let clearEpoch = 0;
 const localGenerationByDir = new Map<string, number>();
 const publishedGenerationByDir = new Map<string, number>();
 const persistTailByDir = new Map<string, Promise<void>>();
+
+let persistedReadObserverForTest: ((file: string) => void) | undefined;
+
+/** Test-only: observe every whole-file read of a persisted mention index (#3752). */
+export function setPersistedMentionIndexReadObserverForTest(observer?: (file: string) => void): void {
+  persistedReadObserverForTest = observer;
+}
+
+function notePersistedMentionIndexRead(file: string): void {
+  persistedReadObserverForTest?.(file);
+}
 
 function resolveMentionDir(dir: string): string {
   return path.resolve(dir);
@@ -99,7 +118,7 @@ function dirsInScope(scopeKey: string): string[] {
 }
 
 function persistedMentionIndexFiles(scopeKey: string): string[] {
-  return dirsInScope(scopeKey).map((dir) => path.join(dir, "state", "entity-mention-index.json"));
+  return dirsInScope(scopeKey).map(persistedIndexFile);
 }
 
 function bumpScopeDirs(scopeKey: string): void {
@@ -127,29 +146,184 @@ function publishDirGenerations(captured: Map<string, number>): void {
   }
 }
 
+type PersistedFileIdentity = { size: number; mtimeMs: number; ctimeMs: number; ino: number };
+
+/** `digest` hashes the persisted entities; `key` hashes everything the file renders. */
+export type PersistedMentionIndexSummary = { digest: string; key: string };
+
+type PersistedEntry = {
+  identity: PersistedFileIdentity;
+  key: string;
+  // Absent after this process writes the file: the next reader parses it once.
+  loaded?: { index: unknown; digest: string };
+};
+
+// One parsed copy per persisted index file, reused while the file identity holds.
+// Each whole-file decode of the incident's 30.5 MB file was a 58.2 MiB two-byte
+// string; recalls and rebuilds paid it every time, concurrently (#3752).
+const persistedByFile = new Map<string, PersistedEntry>();
+const persistedLoads = new Map<string, Promise<PersistedEntry | null>>();
+
+/** Test-only: the persisted index files currently held in memory. */
+export function persistedMentionIndexCachedFilesForTest(): string[] {
+  return [...persistedByFile.keys()];
+}
+
+function persistedIndexFile(dir: string): string {
+  return path.join(resolveMentionDir(dir), "state", "entity-mention-index.json");
+}
+
+/**
+ * Sidecar for the identity a persisted index was built at. Kept OUT of the
+ * index file itself: the file's content key stays stable when a rebuild only
+ * moves freshness, so an unchanged rebuild updates this small file instead of
+ * rewriting the whole index (#3752). Consumers compare the sidecar's recorded
+ * `key` against the index's own key before trusting `mentionIdentity`.
+ */
+export function persistedMentionIndexMetaFile(dir: string): string {
+  return `${persistedIndexFile(dir)}.meta`;
+}
+
+// Least-recently-used: a long-running process that touches many storage roots
+// keeps at most MAX_SLOTS parsed indexes, the same bound as `slots` (#3752 review).
+function rememberPersisted(file: string, entry: PersistedEntry): void {
+  persistedByFile.delete(file);
+  persistedByFile.set(file, entry);
+  for (const oldest of persistedByFile.keys()) {
+    if (persistedByFile.size <= MAX_SLOTS) break;
+    persistedByFile.delete(oldest);
+  }
+}
+
+function fileIdentity(st: Stats): PersistedFileIdentity {
+  return { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
+}
+
+function sameFileIdentity(left: PersistedFileIdentity, right: PersistedFileIdentity): boolean {
+  return left.size === right.size && left.mtimeMs === right.mtimeMs &&
+    left.ctimeMs === right.ctimeMs && left.ino === right.ino;
+}
+
+async function loadPersistedEntry<T>(
+  file: string,
+  parse: (raw: string) => T | null,
+  summarize: (index: T) => PersistedMentionIndexSummary,
+): Promise<PersistedEntry | null> {
+  let handle;
+  try {
+    handle = await open(file, "r");
+  } catch {
+    persistedByFile.delete(file);
+    return null;
+  }
+  try {
+    // The identity comes from the handle that is read, so it always matches the bytes parsed.
+    const identity = fileIdentity(await handle.stat());
+    const cached = persistedByFile.get(file);
+    if (cached?.loaded && sameFileIdentity(cached.identity, identity)) {
+      rememberPersisted(file, cached);
+      return cached;
+    }
+    notePersistedMentionIndexRead(file);
+    const index = parse(await handle.readFile("utf-8"));
+    if (!index) {
+      persistedByFile.delete(file);
+      return null;
+    }
+    const { digest, key } = summarize(index);
+    const entry: PersistedEntry = { identity, key, loaded: { index, digest } };
+    rememberPersisted(file, entry);
+    return entry;
+  } catch {
+    persistedByFile.delete(file);
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Read the persisted index for `dir`. Concurrent callers share one load, and an
+ * unchanged file is never decoded again. Treat the returned index as read-only:
+ * every caller shares it. A missing or unreadable file reads as null.
+ */
+export async function readPersistedEntityMentionIndex<T>(
+  dir: string,
+  parse: (raw: string) => T | null,
+  summarize: (index: T) => PersistedMentionIndexSummary,
+  abortSignal?: AbortSignal,
+): Promise<{ index: T; digest: string } | null> {
+  const file = persistedIndexFile(dir);
+  let load = persistedLoads.get(file);
+  if (!load) {
+    const started = loadPersistedEntry(file, parse, summarize);
+    load = started.finally(() => {
+      if (persistedLoads.get(file) === load) persistedLoads.delete(file);
+    });
+    persistedLoads.set(file, load);
+  }
+  const entry = await raceAbort(load, abortSignal, "entity recall aborted");
+  if (!entry?.loaded) return null;
+  // SAFETY: an entry is loaded only through `parse`, and every reader of a
+  // persisted index file passes the same parser, so the stored index is its T.
+  return { index: entry.loaded.index as T, digest: entry.loaded.digest };
+}
+
+/**
+ * A warm slot just served this scope: its index is what the persisted file
+ * already renders (equal keys mean equal file content), so let it answer the
+ * next persisted load without a parse. The write path deliberately leaves
+ * `loaded` absent — every written file must be parsed once — but a slot that
+ * already passed its freshness check is that parse, one recall earlier (#3529).
+ */
+export function noteWarmPersistedMentionIndex<T>(
+  dir: string,
+  summarize: () => PersistedMentionIndexSummary,
+  index: T,
+): void {
+  const file = persistedIndexFile(dir);
+  const cached = persistedByFile.get(file);
+  if (!cached || cached.loaded) return;
+  // The summary walks every entity (~45 MB of JSON + sha256 on the #3752
+  // host); pay it only when an un-parsed entry can actually be filled.
+  const summary = summarize();
+  if (cached.key !== summary.key) return;
+  rememberPersisted(file, { ...cached, loaded: { index, digest: summary.digest } });
+}
+
 export async function writePersistedEntityMentionIndex(
   dir: string,
   generation: number,
-  content: string,
+  key: string,
+  render: () => Iterable<string>,
 ): Promise<void> {
   const resolved = resolveMentionDir(dir);
   const previous = persistTailByDir.get(resolved) ?? Promise.resolve();
   const run = previous.catch(() => undefined).then(async () => {
     if (entityMentionCacheGeneration(resolved) !== generation) return;
-    const file = path.join(resolved, "state", "entity-mention-index.json");
+    const file = persistedIndexFile(resolved);
     await mkdir(path.dirname(file), { recursive: true });
-    const current = await readFile(file, "utf-8").catch(() => "");
-    if (current === content) return;
+    // Unchanged content is detected from the key of the bytes last seen on disk,
+    // with the file identity proving nobody rewrote them since; the file is never
+    // decoded just to compare it (#3752).
+    const known = persistedByFile.get(file);
+    if (known?.key === key) {
+      const current = await stat(file).catch(() => null);
+      if (current && sameFileIdentity(known.identity, fileIdentity(current))) return;
+    }
     if (entityMentionCacheGeneration(resolved) !== generation) return;
-    await writeFile(file, content, "utf-8");
+    // Chunks go straight to the file, so no concatenated copy of the content is built.
+    await writeFile(file, render(), "utf-8");
+    rememberPersisted(file, { identity: fileIdentity(await stat(file)), key });
   });
   persistTailByDir.set(resolved, run.then(() => undefined, () => undefined));
   await run;
 }
 
 function discardPersistedMentionIndex(scopeKey: string): void {
-  for (const file of persistedMentionIndexFiles(scopeKey)) {
-    void rm(file, { force: true }).catch(() => undefined);
+  for (const dir of dirsInScope(scopeKey)) {
+    void rm(persistedIndexFile(dir), { force: true }).catch(() => undefined);
+    void rm(persistedMentionIndexMetaFile(dir), { force: true }).catch(() => undefined);
   }
 }
 
@@ -171,8 +345,12 @@ function deduped(values: readonly string[]): string[] {
   return out;
 }
 
-function sameIdentity(left: EntityMentionIdentity, right: EntityMentionIdentity): boolean {
+export function sameEntityMentionIdentity(left: EntityMentionIdentity, right: EntityMentionIdentity): boolean {
   return left.mentionEpoch === right.mentionEpoch && left.entityMutation === right.entityMutation;
+}
+
+function sameIdentity(left: EntityMentionIdentity, right: EntityMentionIdentity): boolean {
+  return sameEntityMentionIdentity(left, right);
 }
 
 function noteRebuild(scopeKey: string): void {
@@ -198,6 +376,8 @@ function forgetScope(scopeKey: string, bumpPersisted = false): void {
     slot.again = false;
   }
   if (bumpPersisted) bumpScopeDirs(scopeKey);
+  // An evicted scope releases its parsed persisted indexes along with its slot.
+  for (const file of persistedMentionIndexFiles(scopeKey)) persistedByFile.delete(file);
   slots.delete(scopeKey);
   rebuildsByScope.delete(scopeKey);
 }
@@ -282,7 +462,7 @@ export function entityMentionScopeKey(
       const aliases = Object.entries(storage.entityAliases ?? {}).sort(([left], [right]) =>
         compareStrings(left, right),
       );
-      return `${path.resolve(storage.dir)}\u001d${storage.hotCacheKeyId?.() ?? ""}\u001d${JSON.stringify(aliases)}`;
+      return `${path.resolve(storage.dir)}\u001d${storage.secureStoreKeyFingerprint?.() ?? storage.hotCacheKeyId?.() ?? ""}\u001d${JSON.stringify(aliases)}`;
     })
     .join("\u001f");
   return `${namespaceKey}\u001e${storageKey}\u001e${nativeRevision}`;
@@ -306,6 +486,7 @@ export function entityMentionIndexScopeKeys(): string[] {
 export function dropEntityMentionIndexCache(scopeKey?: string): void {
   if (scopeKey === undefined) {
     clearEpoch += 1;
+    persistedByFile.clear();
     for (const key of [...slots.keys()]) {
       discardPersistedMentionIndex(key);
       forgetScope(key);
@@ -314,6 +495,24 @@ export function dropEntityMentionIndexCache(scopeKey?: string): void {
   }
   discardPersistedMentionIndex(scopeKey);
   forgetScope(scopeKey, true);
+}
+
+/**
+ * Test-only: drop every in-memory structure a process restart resets —
+ * slots, parsed persisted entries, in-flight loads, and generation maps —
+ * while leaving all on-disk state (the persisted index file and the version
+ * sentinel logs) untouched. `dropEntityMentionIndexCache` cannot simulate a
+ * restart: it also deletes the persisted index file.
+ */
+export function resetEntityMentionIndexMemoryForTest(): void {
+  clearEpoch = 0;
+  slots.clear();
+  rebuildsByScope.clear();
+  localGenerationByDir.clear();
+  publishedGenerationByDir.clear();
+  persistTailByDir.clear();
+  persistedByFile.clear();
+  persistedLoads.clear();
 }
 
 export async function settleEntityMentionIndex(scopeKey?: string): Promise<void> {
@@ -332,11 +531,44 @@ export async function settleEntityMentionIndex(scopeKey?: string): Promise<void>
   }
 }
 
+/**
+ * The index a fully current slot would serve without any I/O (issue #3529).
+ * Used by the recall path to run its fast absence check on the warm index
+ * instead of rereading the persisted index file. The gate is stricter than
+ * `resolveEntityMentionIndex`'s serve rule on purpose: resolve serves a
+ * mention-epoch-drifted slot while arming its background reconciliation,
+ * but a peek that served the same stale slot would bypass resolve entirely
+ * and the rebuild would never be scheduled. Any identity drift — mutation
+ * or mention epoch — must fall through to the resolver.
+ */
+export function peekWarmEntityMentionIndex<T>(
+  scopeKey: string,
+  currentIdentity: () => EntityMentionIdentity,
+): T | undefined {
+  const existing = slots.get(scopeKey);
+  if (!existing) return undefined;
+  if (!sameIdentity(existing.identity, currentIdentity())) return undefined;
+  // SAFETY: the slot stores whatever index T this scope's resolver built;
+  // sameIdentity above established the slot belongs to this scope's caller.
+  return existing.index as T;
+}
+
 export async function resolveEntityMentionIndex<T>(options: {
   scopeKey: string;
   currentIdentity: () => EntityMentionIdentity;
   buildFull: (abortSignal?: AbortSignal) => Promise<T>;
   rebuildEntities: (previous: T, abortSignal?: AbortSignal) => Promise<T>;
+  /**
+   * A persisted index the caller already loaded for this scope, offered with
+   * the identity recorded when it was built. Served only when that identity
+   * still equals the live identity — i.e. no corpus or entity write has
+   * landed since the publish — in which case the cold slot is seeded with it
+   * and `buildFull`'s full corpus scan is skipped entirely. Any drift falls
+   * through to the normal build path; a write racing the serve leaves the
+   * slot one identity behind, which the next recall reconciles exactly like
+   * a warm slot's.
+   */
+  loadServablePersisted?: () => { index: T; identity: EntityMentionIdentity } | null;
   abortSignal?: AbortSignal;
 }): Promise<T> {
   const live = options.currentIdentity();
@@ -344,6 +576,31 @@ export async function resolveEntityMentionIndex<T>(options: {
   if (!existing) {
     evictSameFamily(options.scopeKey);
     evictOldest(options.scopeKey);
+    // Generations captured before the persisted read: a clear or family
+    // eviction landing mid-read must not let the serve re-publish the files
+    // it just invalidated, same rule as the buildFull path below.
+    const serveCaptured = captureDirGenerations(options.scopeKey);
+    const persisted = options.loadServablePersisted?.() ?? null;
+    if (
+      persisted &&
+      sameIdentity(persisted.identity, options.currentIdentity()) &&
+      generationsCurrent(serveCaptured)
+    ) {
+      publishDirGenerations(serveCaptured);
+      slots.set(options.scopeKey, {
+        scopeKey: options.scopeKey,
+        index: persisted.index,
+        identity: persisted.identity,
+        token: 0,
+        rebuild: null,
+        entityJob: null,
+        again: false,
+        followUps: 0,
+        currentIdentity: options.currentIdentity,
+        buildFull: options.buildFull,
+      });
+      return persisted.index;
+    }
     noteRebuild(options.scopeKey);
     const captured = captureDirGenerations(options.scopeKey);
     const started = options.currentIdentity();

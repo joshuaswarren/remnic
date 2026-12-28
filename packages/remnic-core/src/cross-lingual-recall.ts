@@ -20,6 +20,8 @@ import type { SearchDegradation } from "./search/port.js";
 type CorpusLanguageStorage = {
   dir: string;
   readAllMemories: () => Promise<MemoryFile[]>;
+  /** Bounded windowed read; when present the sample reads only what it needs. */
+  readMemoriesWindow?: (options: { maxMemories: number; reuseUnchanged: boolean }) => Promise<{ memories: MemoryFile[] }>;
   getCorpusScanVersion: () => string;
 };
 
@@ -153,29 +155,87 @@ export function planCrossScript(input: {
 
 const CORPUS_SAMPLE_CAP = 500;
 
-/** Memoized dominant corpus language per storage dir, keyed by corpus scan version. */
-const corpusLanguageCache = new Map<string, { version: string; language: LanguageHint | undefined }>();
+/**
+ * A known corpus language is sampled again at most this often. Every write moves the
+ * scan version, and each sample lists every memory path in the store.
+ */
+export const CORPUS_LANGUAGE_RESAMPLE_MS = 5 * 60_000;
+
+/** Memoized dominant corpus language per storage dir. */
+const corpusLanguageCache = new Map<
+  string,
+  { version: string; language: LanguageHint | undefined; sampledAt: number }
+>();
+
+/** One in-flight corpus refresh per dir; a second caller during a refresh reuses it. */
+const corpusLanguageRefreshInFlight = new Map<string, Promise<void>>();
+
+/** Read only what the sample needs when the storage offers a bounded windowed read. */
+async function readCorpusLanguageSample(storage: CorpusLanguageStorage): Promise<MemoryFile[]> {
+  if (storage.readMemoriesWindow) {
+    return (await storage.readMemoriesWindow({ maxMemories: CORPUS_SAMPLE_CAP, reuseUnchanged: true })).memories;
+  }
+  return storage.readAllMemories();
+}
+
+/**
+ * Re-sample the corpus and update the cache for `version`. Failures are
+ * swallowed (the stale entry stays and a later call retries); the single-flight
+ * slot is always released so a failed refresh never wedges the next one.
+ */
+function refreshCorpusLanguage(storage: CorpusLanguageStorage, version: string, now: number): Promise<void> {
+  const existing = corpusLanguageRefreshInFlight.get(storage.dir);
+  if (existing) return existing;
+  const refresh = (async () => {
+    try {
+      const memories = await readCorpusLanguageSample(storage);
+      const language = corpusDominantLanguage(
+        memories.slice(0, CORPUS_SAMPLE_CAP).map((memory: MemoryFile) => memory.frontmatter.language),
+      );
+      if (corpusLanguageCache.size > 8) corpusLanguageCache.clear();
+      corpusLanguageCache.set(storage.dir, { version, language, sampledAt: now });
+    } catch {
+      // A failed sample keeps the stale entry; the next stale call retries.
+    } finally {
+      // Single-flight guarantees the slot can only hold this refresh here.
+      corpusLanguageRefreshInFlight.delete(storage.dir);
+    }
+  })();
+  corpusLanguageRefreshInFlight.set(storage.dir, refresh);
+  return refresh;
+}
+
+/**
+ * Wait for a current language sample. For startup, where nobody is blocked:
+ * until a sample exists, a recall skips its cross-script plan.
+ */
+export async function warmCorpusLanguage(storage: CorpusLanguageStorage, now: number = Date.now()): Promise<void> {
+  const version = storage.getCorpusScanVersion();
+  if (corpusLanguageCache.get(storage.dir)?.version === version) return;
+  await refreshCorpusLanguage(storage, version, now);
+}
 
 /**
  * Dominant corpus language for a storage manager, sampled from the newest
- * frontmatter `language` hints (capped, memoized on the corpus scan version so
- * recurring recalls pay one pass per corpus generation, not per query).
+ * frontmatter `language` hints. NEVER blocks recall on a corpus read: a fresh
+ * cache entry answers from the cache; a stale or missing entry answers
+ * immediately (the stale language, or `undefined` = plan skipped) while ONE
+ * single-flight refresh per dir re-samples in the background. An entry is
+ * stale when the corpus changed and {@link CORPUS_LANGUAGE_RESAMPLE_MS} has
+ * passed; a corpus with no known language yet is sampled after any change.
  * Read failures degrade to `undefined` — never break recall.
  */
 export async function dominantCorpusLanguage(
   storage: CorpusLanguageStorage,
+  now: number = Date.now(),
 ): Promise<LanguageHint | undefined> {
   try {
     const version = storage.getCorpusScanVersion();
     const cached = corpusLanguageCache.get(storage.dir);
     if (cached?.version === version) return cached.language;
-    const memories = await storage.readAllMemories();
-    const language = corpusDominantLanguage(
-      memories.slice(0, CORPUS_SAMPLE_CAP).map((memory: MemoryFile) => memory.frontmatter.language),
-    );
-    if (corpusLanguageCache.size > 8) corpusLanguageCache.clear();
-    corpusLanguageCache.set(storage.dir, { version, language });
-    return language;
+    if (cached?.language !== undefined && now - cached.sampledAt < CORPUS_LANGUAGE_RESAMPLE_MS) return cached.language;
+    void refreshCorpusLanguage(storage, version, now);
+    return cached?.language;
   } catch {
     return undefined;
   }

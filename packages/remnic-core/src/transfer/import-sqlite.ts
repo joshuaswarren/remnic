@@ -1,4 +1,5 @@
 import path from "node:path";
+import { bumpMemoryCorpusVersionForDir } from "../memory-corpus-version.js";
 import { SQLITE_SCHEMA_VERSION } from "./sqlite-schema.js";
 import {
   fileExists,
@@ -9,6 +10,7 @@ import {
 import { parseConflictPolicy, type ConflictPolicy } from "./conflict-policy.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { validateManifestRecords } from "./integrity.js";
+import { isNodeLocalStatePath } from "./node-local-state.js";
 
 export type { ConflictPolicy };
 
@@ -64,6 +66,10 @@ export async function importSqlite(opts: ImportSqliteOptions): Promise<{ written
 
     for (const r of rows) {
       const absTarget = await resolveSafeArchiveTarget(memoryRoot, r.path_rel);
+      if (isNodeLocalStatePath(r.path_rel)) {
+        skipped += 1;
+        continue;
+      }
 
       const exists = await fileExists(absTarget);
       if (exists) {
@@ -91,8 +97,14 @@ export async function importSqlite(opts: ImportSqliteOptions): Promise<{ written
 
   if (opts.dryRun) return { written: 0, skipped };
 
-  for (const w of written) {
-    await writeSafeArchiveTarget(memoryRoot, w.relPath, w.content);
+  try {
+    for (const w of written) {
+      await writeSafeArchiveTarget(memoryRoot, w.relPath, w.content);
+    }
+  } finally {
+    // Also after a failed write: the records before it are on disk, and a
+    // process with a warm cache must read them.
+    if (written.length > 0) bumpMemoryCorpusVersionForDir(memDirAbs);
   }
 
   return { written: written.length, skipped };

@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { isErrnoCode } from "./utils/errno.js";
+import { mapInBatches } from "./map-in-batches.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
 
 async function listJsonFilesStrictInner(dir: string, allowMissingDirectory: boolean): Promise<string[]> {
@@ -42,6 +43,75 @@ export async function listJsonFilesStrict(
   options: { allowMissingDirectory?: boolean } = {}
 ): Promise<string[]> {
   return listJsonFilesStrictInner(dir, options.allowMissingDirectory === true);
+}
+
+export interface JsonFileStat {
+  filePath: string;
+  size: number;
+  mtimeMs: number;
+  /** Status-change time; catches content swaps that spoof mtime/size. */
+  ctimeMs: number;
+  dev: number;
+  /** String so bigint ino survives JSON/compare without precision loss. */
+  ino: string;
+}
+
+/**
+ * Same recursive walk as `listJsonFilesStrict` but also stats each JSON file, so a
+ * caller comparing file identity tuples sees in-place and atomic replacements that
+ * preserve mtime/size. Stats are far cheaper than reading and parsing every file.
+ */
+async function listJsonFileStatsInner(dir: string, allowMissingDirectory: boolean): Promise<JsonFileStat[]> {
+  let entries: Dirent[];
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (allowMissingDirectory && isErrnoCode(error, "ENOENT")) return [];
+    throw error;
+  }
+  const out: JsonFileStat[] = [];
+  // Joined once: `path.join` per entry is most of the listing's CPU time in a 24k-file folder.
+  const prefix = path.join(dir, path.sep);
+  const filePaths: string[] = [];
+  for (const entry of entries) {
+    if (isMacOsReplicationJunkBasename(entry.name)) continue;
+    const fullPath = prefix + entry.name;
+    if (entry.isDirectory()) {
+      out.push(...(await listJsonFileStatsInner(fullPath, false)));
+    } else if (entry.isFile() && entry.name.endsWith(".json")) {
+      filePaths.push(fullPath);
+    }
+  }
+  // Batched: one await per file makes a 30k-file store take seconds, and starting every stat of a
+  // 24k-file folder at once blocks the main thread for about 400 ms.
+  const stats = await mapInBatches(filePaths, async (filePath) => {
+    try {
+      const fileStat = await lstat(filePath);
+      return fileStat.isFile()
+        ? {
+            filePath,
+            size: fileStat.size,
+            mtimeMs: fileStat.mtimeMs,
+            ctimeMs: fileStat.ctimeMs,
+            dev: fileStat.dev,
+            ino: String(fileStat.ino),
+          }
+        : null;
+    } catch {
+      // A file unlinked mid-walk simply does not take part in this snapshot.
+      return null;
+    }
+  });
+  for (const fileStat of stats) if (fileStat) out.push(fileStat);
+  return out;
+}
+
+export async function listJsonFileStats(
+  dir: string,
+  options: { allowMissingDirectory?: boolean } = {}
+): Promise<JsonFileStat[]> {
+  const stats = await listJsonFileStatsInner(dir, options.allowMissingDirectory === true);
+  return stats.sort((a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0));
 }
 
 export async function listJsonFiles(dir: string): Promise<string[]> {
@@ -367,7 +437,21 @@ export async function withJsonStoreMutationLock<T>(key: string, operation: () =>
   }
 }
 
+type JsonStoreReadTestHooks = {
+  /** Return false once to simulate a transient read failure without changing file metadata. */
+  shouldReadJsonFile?: (filePath: string) => boolean;
+};
+
+let jsonStoreReadTestHooks: JsonStoreReadTestHooks | null = null;
+
+export function setJsonStoreReadTestHooks(hooks: JsonStoreReadTestHooks | null): void {
+  jsonStoreReadTestHooks = hooks;
+}
+
 export async function readJsonFile(filePath: string): Promise<unknown> {
+  if (jsonStoreReadTestHooks?.shouldReadJsonFile?.(filePath) === false) {
+    throw new Error("injected transient read failure");
+  }
   return JSON.parse(await readFile(filePath, "utf8")) as unknown;
 }
 

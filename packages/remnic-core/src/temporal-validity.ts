@@ -120,6 +120,132 @@ export function isValidityExpiredNow(
   return invalidAtMs <= nowMs;
 }
 
+// Strict ISO shape with an explicit offset: `Date.parse` silently normalizes
+// calendar overflow (`2026-02-30` -> Mar 2) and resolves offset-free strings
+// against the host timezone, both of which would pick an unintended rewind
+// window (#3880 r2).
+const AS_OF_ISO_INSTANT =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Ingestion-rewind filter (`as_of_ts`).
+ *
+ * Returns `true` when the memory's `created` timestamp is at-or-before
+ * `anchorMs` — the corpus view a checkpoint-replay eval must see: nothing
+ * written after the frozen anchor may surface, regardless of its validity
+ * interval. This complements `isValidAsOf`: a fact backdated with
+ * `valid_at < anchor` but only written later would pass the historical pin
+ * and must still be dropped here.
+ *
+ * Unparseable `created` drops the memory (conservative): a replay filter
+ * that keeps records it cannot date would leak exactly what it exists to
+ * exclude.
+ */
+export function isCreatedOnOrBefore(
+  fm: Pick<MemoryFrontmatter, "created" | "createdSynthesized">,
+  anchorMs: number,
+): boolean {
+  if (!Number.isFinite(anchorMs)) return true;
+  // Undated stored record (parse synthesized "now") — unknowable relative to
+  // the anchor, so it drops like any unparseable `created` (fail closed).
+  if (fm.createdSynthesized === true) return false;
+  const createdMs = Date.parse(fm.created);
+  if (!Number.isFinite(createdMs)) return false;
+  return createdMs <= anchorMs;
+}
+
+/** Temporal pins shared by recall filter bags: `asOfMs` is the #680 validity
+ * instant; `asOfTsMs` is the as_of_ts creation-time rewind anchor. */
+export interface TemporalRecallPins {
+  asOfMs?: number;
+  asOfTsMs?: number;
+}
+
+/** Recall sections whose every row is checked against the `asOf` pin. */
+const AS_OF_CHECKED_SECTIONS = new Set(["memories", "event-order", "verbatim-artifacts"]);
+
+/**
+ * Under an `asOf` pin, remove every section that is not on the checked list.
+ * Profiles, entity hints, transcripts and summaries carry no validity interval,
+ * so they describe the present and would leak it into a historical answer. An
+ * allowlist keeps a section added later out until it checks the pin.
+ */
+export function dropSectionsUncheckedForAsOf(sectionBuckets: Map<string, unknown>): void {
+  for (const sectionId of sectionBuckets.keys()) {
+    if (!AS_OF_CHECKED_SECTIONS.has(sectionId)) sectionBuckets.delete(sectionId);
+  }
+}
+
+/**
+ * Drop-check used inside candidate loops: true when the rewind anchor is
+ * active (finite) and the memory was created after it.  A missing or
+ * non-finite anchor means "no rewind" — every candidate passes.
+ */
+export function createdAfterRewindAnchor(
+  fm: Pick<MemoryFrontmatter, "created" | "createdSynthesized">,
+  anchorMs: number | undefined,
+): boolean {
+  return (
+    anchorMs !== undefined &&
+    Number.isFinite(anchorMs) &&
+    !isCreatedOnOrBefore(fm, anchorMs)
+  );
+}
+
+/**
+ * True when `raw` carries an ISO `YYYY-MM-DD` date prefix that names a day
+ * the calendar does not have — `Date.parse` normalizes "2026-02-30" into
+ * March 2 instead of rejecting it, so boundary checks must catch this. Only
+ * the leading date component is inspected; non-ISO forms that still parse
+ * (e.g. "2026-08-01 12:30 UTC") are untouched.
+ */
+export function hasImpossibleIsoCalendarDate(raw: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw.trim());
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12) return true;
+  // Proleptic-Gregorian month lengths — Date.UTC maps years 0–99 onto 1900+y,
+  // which would misjudge the leap rule for e.g. "0000-02-29" (year 0 is leap).
+  const monthDays = [31, year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day < 1 || day > (monthDays[month - 1] ?? 0);
+}
+
+/**
+ * Lenient in-pipeline form of `parseRewindTimestamp`: input surfaces reject
+ * malformed values with structured errors, so an unparseable or absent value
+ * here means "no rewind" rather than a throw (rule 51 two-layer contract).
+ */
+export function rewindAnchorMs(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.length === 0) return undefined;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms) || hasImpossibleIsoCalendarDate(raw)) return undefined;
+  return ms;
+}
+
+/**
+ * Parse and validate an `as_of_ts` rewind anchor supplied at an input
+ * boundary (CLI flag, HTTP query param, MCP field).  Returns parsed
+ * milliseconds on success; throws a `RangeError` with a helpful message
+ * on malformed input — same contract as `parseAsOfTimestamp`, named for
+ * the rewind knob (rule 51).
+ */
+export function parseRewindTimestamp(raw: string | null | undefined): number {
+  if (raw === undefined || raw === null || raw.trim().length === 0) {
+    throw new RangeError(
+      `as_of_ts must be a non-empty ISO 8601 timestamp string (got: ${JSON.stringify(raw) ?? "undefined"})`,
+    );
+  }
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms) || hasImpossibleIsoCalendarDate(raw)) {
+    throw new RangeError(
+      `as_of_ts must be a parseable ISO 8601 timestamp (got: "${raw}")`,
+    );
+  }
+  return ms;
+}
+
 /**
  * Parse and validate an `as_of` value supplied at an input boundary
  * (CLI flag, HTTP query param, MCP field).  Returns parsed milliseconds
@@ -132,10 +258,29 @@ export function parseAsOfTimestamp(raw: unknown): number {
       `as_of must be a non-empty ISO 8601 timestamp string (got: ${typeof raw === "string" ? `"${raw}"` : typeof raw})`,
     );
   }
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) {
+  const trimmed = raw.trim();
+  const m = AS_OF_ISO_INSTANT.exec(trimmed);
+  if (!m) {
     throw new RangeError(
-      `as_of must be a parseable ISO 8601 timestamp (got: "${raw}")`,
+      `as_of must be an ISO 8601 date-time with an explicit timezone offset (e.g. 2026-07-01T00:00:00Z) (got: "${raw}")`,
+    );
+  }
+  const y = Number(m[1]), mo = Number(m[2]), da = Number(m[3]);
+  const h = Number(m[4]), mi = Number(m[5]), se = Number(m[6]);
+  // Date.UTC normalizes overflow (Feb 30 -> Mar 2, :60 -> next minute); the
+  // component round-trip catches what Date.parse silently accepts.
+  const roundTrip = new Date(Date.UTC(y, mo - 1, da, h, mi, se));
+  const ms = Date.parse(trimmed);
+  const calendarValid =
+    roundTrip.getUTCFullYear() === y &&
+    roundTrip.getUTCMonth() === mo - 1 &&
+    roundTrip.getUTCDate() === da &&
+    roundTrip.getUTCHours() === h &&
+    roundTrip.getUTCMinutes() === mi &&
+    roundTrip.getUTCSeconds() === se;
+  if (!Number.isFinite(ms) || !calendarValid) {
+    throw new RangeError(
+      `as_of must be a valid ISO 8601 calendar timestamp with no overflow (got: "${raw}")`,
     );
   }
   return ms;

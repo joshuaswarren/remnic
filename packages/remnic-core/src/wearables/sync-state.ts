@@ -2,13 +2,13 @@
  * Wearable sync-state ledger — per-source bookkeeping for incremental
  * syncs, stored at `state/wearables/sync.json`.
  *
- * State is written only AFTER a source's transcripts (and any memories)
- * were persisted successfully, so a failed sync never advances the
- * watermark past data that didn't land.
+ * Only a completed sync advances the watermark. Cancelled syncs can
+ * still invalidate memory passes for data that already landed.
  */
 
 import { promises as fsPromises } from "node:fs";
 import * as path from "node:path";
+import { serializeMutations } from "../utils/serialize-mutations.js";
 
 export interface WearableSourceSyncState {
   /** ISO timestamp of the last successful sync run. */
@@ -65,6 +65,7 @@ export async function loadSyncState(
   try {
     parsed = JSON.parse(raw);
   } catch {
+    // A corrupt state file should not brick syncing forever; treat it
     // as a cold start (the worst case is re-syncing days we already
     // have, which the day-hash skip makes cheap and idempotent).
     return emptySyncState();
@@ -101,6 +102,37 @@ export async function saveSyncState(
   }
 }
 
+export function modifySyncState(
+  memoryDir: string,
+  modify: (state: WearableSyncStateFile) => WearableSyncStateFile | undefined,
+): Promise<void> {
+  return serializeMutations(path.resolve(syncStateFilePath(memoryDir)), async () => {
+    const updated = modify(await loadSyncState(memoryDir));
+    if (updated) await saveSyncState(memoryDir, updated);
+  });
+}
+
+/** Clear completion markers in the state snapshot owned by a sync-state mutation. */
+export function invalidateMemoryPasses(
+  state: WearableSyncStateFile,
+  sourceId: string,
+  ownDays: readonly string[],
+  siblingDays: readonly string[],
+): boolean {
+  let changed = false;
+  for (const [id, { memoryDayHashes }] of Object.entries(state.sources)) {
+    if (!memoryDayHashes) continue;
+    for (const date of id === sourceId ? ownDays : siblingDays) {
+      if (date in memoryDayHashes) {
+        delete memoryDayHashes[date];
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/** Merge a completed source sync into the state file shape. */
 export function updateSourceSyncState(
   state: WearableSyncStateFile,
   sourceId: string,
@@ -108,6 +140,7 @@ export function updateSourceSyncState(
     syncedAt: string;
     days: string[];
     dayHashes: Record<string, string>;
+    /** Days whose memory pass completed cleanly this run. */
     memoryDayHashes?: Record<string, string>;
     /**
      * Days whose memory pass ran this sync but did NOT complete
@@ -124,6 +157,7 @@ export function updateSourceSyncState(
     ...(previous?.dayHashes ?? {}),
     ...update.dayHashes,
   };
+  // Bound the hash map: keep the lexicographically-largest (most
   // recent) dates, which sort naturally for YYYY-MM-DD keys.
   const hashKeys = Object.keys(mergedHashes).sort();
   while (hashKeys.length > MAX_TRACKED_DAY_HASHES) {

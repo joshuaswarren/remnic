@@ -69,6 +69,14 @@ export interface RebuildMemoryLifecycleLedgerOptions {
    * rebuild is already bounded by the corpus). `0`/undefined disables bounding.
    */
   maxLedgerBytes?: number;
+  /**
+   * Skip the backup+rewrite when it drops no overflow row and the rewritten
+   * ledger would still be at or above this many bytes (issue #3752). Auto-
+   * compaction passes its trigger: such a rewrite leaves the ledger over the
+   * trigger, so it only re-sorts and re-archives the whole ledger on every
+   * interval. Only applies with `preserveExistingEvents` and `maxLedgerBytes`.
+   */
+  skipRewriteAtOrAboveBytes?: number;
 }
 
 export interface SkippedLifecycleBlankIdMemory {
@@ -116,8 +124,17 @@ export interface RebuildMemoryLifecycleLedgerResult {
   rewritten?: boolean;
 }
 
+/** Serialized on-disk size (bytes, incl. trailing newline) of one ledger row. */
 function lifecycleRowBytes(event: MemoryLifecycleEvent): number {
   return Buffer.byteLength(`${JSON.stringify(event)}\n`, "utf8");
+}
+
+/** Rows kept under a byte cap, how many were dropped, and the kept rows' serialized bytes. */
+export interface BoundedLifecycleEvents {
+  kept: MemoryLifecycleEvent[];
+  dropped: number;
+  /** NaN when no cap was applied. */
+  bytes: number;
 }
 
 /**
@@ -136,8 +153,8 @@ function lifecycleRowBytes(event: MemoryLifecycleEvent): number {
 export function boundLifecycleEventsToByteCap(
   events: MemoryLifecycleEvent[],
   cap: number,
-): { kept: MemoryLifecycleEvent[]; dropped: number } {
-  if (!(cap > 0)) return { kept: events, dropped: 0 };
+): BoundedLifecycleEvents {
+  if (!(cap > 0)) return { kept: events, dropped: 0, bytes: Number.NaN };
   const sizes = new Map<MemoryLifecycleEvent, number>();
   let total = 0;
   for (const event of events) {
@@ -145,7 +162,7 @@ export function boundLifecycleEventsToByteCap(
     sizes.set(event, bytes);
     total += bytes;
   }
-  if (total <= cap) return { kept: events, dropped: 0 };
+  if (total <= cap) return { kept: events, dropped: 0, bytes: total };
   const byRecency = [...events].sort((a, b) => {
     if (a.timestamp !== b.timestamp) return b.timestamp.localeCompare(a.timestamp);
     return -compareMemoryLifecycleEvents(a, b);
@@ -159,7 +176,7 @@ export function boundLifecycleEventsToByteCap(
     keep.add(event);
   }
   const kept = events.filter((event) => keep.has(event));
-  return { kept, dropped: events.length - kept.length };
+  return { kept, dropped: events.length - kept.length, bytes: running };
 }
 
 export async function backupExistingLedger(
@@ -245,12 +262,27 @@ export async function rebuildMemoryLifecycleLedger(
   let finalEvents = events;
   let preservedAppendOnlyRows: number | undefined;
   let archivedOverflowRows: number | undefined;
+  let finalBytes: number | undefined;
   let backupPath: string | undefined;
   let rewritten = false;
+  // The preserve-read + whole-file rewrite are serialized against concurrent
+  // lifecycle appends ONLY in write mode (issue #1910, codex):
+  // appendMemoryLifecycleEvents holds this same cross-process lock, so an event
+  // appended after the preserve-read but before the atomic rename waits and
+  // lands on the compacted ledger instead of being clobbered by the rename. A
+  // DRY RUN takes no lock — it reads the ledger read-only to compute the
+  // preserve/merge/byte-cap PREVIEW and never rewrites, so it must not block
+  // appends (#2033 Cursor). The corpus scan above stays outside the lock in
+  // both modes — frontmatter-derived rows come from the memory files.
   const runLedgerCriticalSection = async (
     acquired: boolean,
     lock: HeldFileLockController | null,
   ): Promise<void> => {
+    // A WRITE that read or rewrote the ledger without the lock could race a
+    // concurrent append/rewrite and lose data, so REFUSE the unlocked fallback
+    // withHeldFileLock takes on acquisition timeout (issue #2033 CodeRabbit
+    // Critical / codex). A dry run passes lock=null and acquired=true: it never
+    // reaches the rewrite, so the unlocked preview read is safe.
     if (!dryRun && !acquired) {
       throw new Error(
         "lifecycle ledger rebuild aborted: could not acquire the ledger lock within the "
@@ -259,6 +291,18 @@ export async function rebuildMemoryLifecycleLedger(
       );
     }
     if (options.preserveExistingEvents) {
+      // Merge the frontmatter reconstruction (`events`) with the CURRENT ledger
+      // so compaction never deletes a lifecycle row that raced the scan (issue
+      // #1910, #2033). Read the existing ledger through the uncapped BUFFER
+      // path — it decrypts with the live key when `storage` carries the secure
+      // context and bypasses the whole-file string decrypt cap, so an oversize
+      // encrypted ledger (the exact file compaction must shrink) is still
+      // readable here rather than aborting (#2033 Cursor High).
+      // preserveExistingEvents means "never lose history": if the current
+      // ledger genuinely cannot be read (corruption, or a locked required
+      // store), ABORT rather than rewrite from frontmatter only and silently
+      // drop that history. An absent ledger reads as [] (ENOENT swallowed
+      // downstream), so a throw here is always a real read failure.
       let existing: MemoryLifecycleEvent[];
       try {
         existing = await storage.readAllMemoryLifecycleEventsForCompaction();
@@ -268,6 +312,21 @@ export async function rebuildMemoryLifecycleLedger(
           + `(${displayErrorDetail(err) || "unknown error"})`,
         );
       }
+      // The corpus scan (`events`) runs OUTSIDE the lock and is therefore a
+      // stale snapshot; `existing` is read here under the lock and is
+      // authoritative for what the ledger holds at rewrite time. A
+      // frontmatter-derived row (created/updated/superseded/archived) is safe to
+      // collapse into the reconstruction ONLY when the scan actually reproduced
+      // the same logical event — same (memoryId, eventType, timestamp), which is
+      // exactly what the live append stamps (fm.created/updated/...) and what
+      // makeRebuiltMemoryLifecycleEvent emits. A frontmatter-derived row whose
+      // content key the reconstruction did NOT produce raced in after the scan
+      // (a memory created/updated between the scan and this locked read); the
+      // reconstruction has no equivalent, so dropping it by eventType alone
+      // would delete it. Preserve it instead, deduped by content key so a
+      // retried append of the same logical event still collapses to one. Rows
+      // that are not frontmatter-derived are append-only history with no
+      // reconstruction — always carried over, deduped by eventId in the merge.
       const reconstructedKeys = new Set(events.map(memoryLifecycleEventProjectionIdentity));
       const racedFrontmatterByKey = new Map<string, MemoryLifecycleEvent>();
       const appendOnly: MemoryLifecycleEvent[] = [];
@@ -290,8 +349,20 @@ export async function rebuildMemoryLifecycleLedger(
       }
       finalEvents = [...mergedById.values()];
       preservedAppendOnlyRows = finalEvents.length - events.length;
+      // Bound the rewritten ledger so a preserving compaction can never leave it
+      // over the whole-file read/decrypt cap (#2033). This must run whenever a
+      // cap is set — NOT only when `existing.length > 0`: an oversized on-disk
+      // ledger whose every row fails validation reads as `existing === []`, yet
+      // `finalEvents` (the frontmatter reconstruction) can itself exceed the cap.
+      // Overflow (oldest) rows are dropped from the active ledger but survive
+      // both in the timestamped backup (a verbatim copy when the ledger is
+      // plaintext, re-encrypted under the backup path's own AAD when it is
+      // encrypted so it still decrypts there, #2033) and, for frontmatter-derived
+      // rows, in the memory files they were reconstructed from — so a later full
+      // rebuild regenerates them.
       if (options.maxLedgerBytes && options.maxLedgerBytes > 0) {
         const bounded = boundLifecycleEventsToByteCap(finalEvents, options.maxLedgerBytes);
+        finalBytes = bounded.bytes;
         if (bounded.dropped > 0) {
           finalEvents = bounded.kept;
           archivedOverflowRows = bounded.dropped;
@@ -304,6 +375,15 @@ export async function rebuildMemoryLifecycleLedger(
       }
     }
 
+    // Re-assert the lock immediately before the destructive active-ledger
+    // rewrite. Everything above (the preserve read, merge, sort, byte-cap
+    // bound, and JSON serialize) is CPU-bound and blocks the event loop, so the
+    // timer heartbeat inside withHeldFileLock cannot refresh the lock's mtime;
+    // a peer that judged the lock stale within the 30s window could have broken
+    // it and appended to the current ledger. `lock.refresh()` (a) reports the
+    // lock LOST so we ABORT rather than rename our compacted file over that
+    // peer's append, and (b) when still held, re-stamps the mtime so the bounded
+    // write below cannot itself be judged stale mid-rename (issue #1910/#2033).
     const abortIfLockLost = async (): Promise<void> => {
       if (lock && await lock.refresh()) return;
       throw new Error(
@@ -313,29 +393,93 @@ export async function rebuildMemoryLifecycleLedger(
       );
     };
     if (!dryRun) {
-      const payload = finalEvents.map((event) => JSON.stringify(event)).join("\n");
-      const content = payload.length > 0 ? `${payload}\n` : "";
-      let currentEncrypted = false;
-      let priorRawBuffer: Buffer | null = null;
+      // Read the on-disk size and at-rest format first: both the overflow skip
+      // and the no-op skip below are valid only for an existing ledger whose
+      // format the rewrite would keep. The probe reports an absent file as
+      // plaintext, so existence comes from stat; ENOENT means a create, which
+      // is always a real change. Any other error propagates.
+      let ledgerSize: number | null = null;
       try {
-        currentEncrypted = await probeEncryptedRegularFileHeader(outputPath);
-        priorRawBuffer = await storage.readMemoryLifecycleLedgerRawBufferForCompaction();
+        ledgerSize = (await stat(outputPath)).size;
       } catch (err) {
         if (!isErrnoCode(err, "ENOENT")) throw err;
       }
+      const currentEncrypted = ledgerSize !== null && await probeEncryptedRegularFileHeader(outputPath);
+      // Preserve encryption at rest (#2033). An already-encrypted ledger (or its
+      // encrypted backup) MUST be rewritten encrypted even when the
+      // `secureStoreEncryptOnWrite` policy is paused — otherwise the compaction
+      // silently DOWNGRADES encrypted state to plaintext. Force encryption
+      // whenever the current ledger is encrypted and the store is unlocked (a
+      // key is available); an encrypted ledger reaching this point implies an
+      // unlocked store, since the preserve-read above decrypts it and would have
+      // thrown under a locked key. A plaintext ledger keeps the ordinary policy
+      // (`willEncryptStateWrites`), so existing plaintext behavior holds.
       const forceEncrypt =
         secureRewrite && currentEncrypted && storage.isSecureStoreUnlocked();
       const replacementEncrypted =
         secureRewrite && (storage.willEncryptStateWrites() || forceEncrypt);
+      // Overflow skip (#3752): a rewrite that drops no overflow row and still
+      // leaves the ledger over the caller's trigger frees nothing. It only
+      // re-sorts appended rows, so it would rewrite and re-archive the whole
+      // ledger on every maintenance interval. Decide before serializing so the
+      // whole-ledger string is never built for it. The on-disk ledger must
+      // already be under the cap: duplicate or malformed rows can push it over
+      // while its valid history fits, and only the rewrite brings it back.
+      if (
+        ledgerSize !== null &&
+        currentEncrypted === replacementEncrypted &&
+        options.skipRewriteAtOrAboveBytes !== undefined &&
+        options.maxLedgerBytes !== undefined &&
+        !(options.maxLedgerBytes <= 0) &&
+        archivedOverflowRows === undefined &&
+        finalBytes !== undefined &&
+        finalBytes >= options.skipRewriteAtOrAboveBytes &&
+        ledgerSize < options.maxLedgerBytes
+      ) {
+        rewritten = false;
+        return;
+      }
+      const payload = finalEvents.map((event) => JSON.stringify(event)).join("\n");
+      const content = payload.length > 0 ? `${payload}\n` : "";
+      // No-op skip (#2033 thread PRRT_kwDORJXyws6SExst): skip the backup+rewrite
+      // when it would change neither the logical (decrypted) content NOR the
+      // at-rest format. The raw read here doubles as the source for the
+      // encrypted verbatim backup below, so the current ledger is read at most
+      // once.
+      let priorRawBuffer: Buffer | null = null;
+      if (ledgerSize !== null) {
+        try {
+          priorRawBuffer = await storage.readMemoryLifecycleLedgerRawBufferForCompaction();
+        } catch (err) {
+          if (!isErrnoCode(err, "ENOENT")) throw err;
+        }
+      }
+      // Compare as buffers, never decoding the raw ledger to one giant string:
+      // a multi-hundred-MB decrypted ledger can exceed V8's max string length,
+      // so `priorRawBuffer.equals(...)` (byte compare) must be used, NOT
+      // `.toString()` (#2033 giant-string invariant). `content` is the freshly
+      // serialized replacement, already a string; Buffer.from() reuses it.
       if (
         priorRawBuffer !== null &&
         currentEncrypted === replacementEncrypted &&
         priorRawBuffer.equals(Buffer.from(content, "utf8"))
       ) {
+        // Nothing to change: leave the active ledger and archive untouched.
         rewritten = false;
       } else {
         const desiredBackup = await backupExistingLedger(options.memoryDir, outputPath, now);
         if (secureRewrite) {
+          // Preserve encrypted-at-rest (issue #1910). The BACKUP needs care under
+          // secure-store (#2033): when the existing ledger is encrypted, its bytes
+          // are path-bound via AAD, so a byte-for-byte copy to the archive path
+          // cannot be decrypted there — it would silently orphan the overflow rows
+          // a bounded rewrite claims to preserve. Reuse the RAW decrypted ledger
+          // content read above (no event parsing, so malformed/truncated/future
+          // rows survive exactly as the plaintext verbatim copy keeps them) and
+          // re-encrypt it under the backup path's own AAD, yielding a directly
+          // decryptable backup that retains every original byte. A PLAINTEXT
+          // existing ledger is already readable, so a verbatim copy is correct.
+          // Then rewrite the active ledger through the secure writer.
           if (desiredBackup && currentEncrypted) {
             const rawForBackup =
               priorRawBuffer ?? (await storage.readMemoryLifecycleLedgerRawBufferForCompaction());
@@ -356,6 +500,13 @@ export async function rebuildMemoryLifecycleLedger(
       }
     }
   };
+  // Write mode holds the ledger lock across the preserve-read and atomic
+  // rewrite so a concurrent append lands on the compacted ledger instead of
+  // being clobbered. A dry run computes the SAME preserve/merge/byte-cap
+  // preview but WITHOUT the lock (read-only, no rewrite), so `rebuiltRows`,
+  // `preservedAppendOnlyRows`, and `archivedOverflowRows` report what a --write
+  // would apply while never blocking concurrent appends (#2033 Cursor). A dry
+  // run with nothing to preserve touches nothing at all.
   if (!dryRun) {
     await withHeldFileLock(
       memoryLifecycleLedgerLockPath(outputPath),

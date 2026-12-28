@@ -22,7 +22,10 @@ const PREFERRED_SDK_SURFACE_FILES = [
   "dist/plugin-sdk/src/plugins/memory-embedding-providers.d.ts",
   "dist/plugin-sdk/src/plugins/compaction-provider.d.ts",
   "src/plugins/types.ts",
+  "src/plugins/plugin-api.types.ts",
   "src/plugins/hook-types.ts",
+  "src/plugins/manifest-types.ts",
+  "src/plugins/manifest-contract-keys.ts",
   "src/plugins/manifest.ts",
   "src/plugins/manifest-registry.ts",
   "src/plugins/memory-embedding-providers.ts",
@@ -169,11 +172,26 @@ async function inspectOpenClawSurface(root) {
   const hooks = new Set();
   const manifestContracts = new Set();
 
+  // Prefer the authoritative plugin-author surface:
+  //  - plugin hooks from the `PLUGIN_HOOK_NAMES` array / `PluginHookName` union
+  //  - registrars from the `OpenClawPluginApi` type body
+  // Sourcing from these declarations excludes AgentHarness-internal events
+  // (e.g. session_before_compact, after_provider_response, agent_message_chunk)
+  // and non-plugin registrars (e.g. registerCommandGroups, registerCliMetadata)
+  // that merely appear as tokens elsewhere in the plugin-sdk type tree — those
+  // are not registerable via `api.on(...)` / `OpenClawPluginApi`, so reporting
+  // them as "drift" was a false positive (issue #1431).
   let sawHookSource = false;
   let sawRegistrarSource = false;
   for (const file of files) {
     const text = await readFile(file, "utf-8").catch(() => "");
-    const hookNames = extractPluginHookNames(text);
+    const hookNames = [...extractPluginHookNames(text), ...extractPluginHookMetadataKeys(text)];
+    const handlerMap = extractTypeBody(text, "PluginHookHandlerMap");
+    if (handlerMap) {
+      for (const name of handlerMap.matchAll(/\b[a-z][a-z0-9_]*\b/g)) {
+        if (looksLikeHookName(name[0])) hookNames.push(name[0]);
+      }
+    }
     if (hookNames.length > 0) {
       sawHookSource = true;
       for (const name of hookNames) hooks.add(name);
@@ -185,6 +203,10 @@ async function inspectOpenClawSurface(root) {
     }
   }
 
+  // Fallback for older OpenClaw layouts (or test fixtures) that do not expose
+  // the canonical `PLUGIN_HOOK_NAMES` / `OpenClawPluginApi` declarations: keep
+  // the historical token heuristic so the check still runs. Only applied to the
+  // dimension whose authoritative source was missing.
   if (!sawHookSource || !sawRegistrarSource) {
     for (const file of files) {
       const text = await readFile(file, "utf-8").catch(() => "");
@@ -204,10 +226,12 @@ async function inspectOpenClawSurface(root) {
 
   for (const file of contractFiles) {
     const text = await readFile(file, "utf-8").catch(() => "");
-    const contractsText = extractPluginManifestContractsBlock(text);
-    if (!contractsText) continue;
+    const contractsText = extractPluginManifestContractsBlock(text) ?? "";
     for (const match of contractsText.matchAll(/\b([A-Za-z][A-Za-z0-9]+Providers|tools|commands|hooks|services|memory[A-Za-z0-9]+)\b/g)) {
       const value = match[1];
+      if (looksLikeManifestContract(value)) manifestContracts.add(value);
+    }
+    for (const value of extractNamedStringArray(text, "PLUGIN_MANIFEST_CONTRACT_KEYS")) {
       if (looksLikeManifestContract(value)) manifestContracts.add(value);
     }
   }
@@ -255,8 +279,11 @@ function extractPluginManifestContractsBlock(text) {
 }
 
 function extractTypeBody(text, name) {
+  // Match a real declaration (not a re-export): `interface Name ... {` or
+  // `type Name ... = ... & {`. Re-export forms like `type Name, Other` end at
+  // `;` before any `=` and are intentionally not matched.
   const re = new RegExp(
-    `\\b(?:export\\s+)?(?:interface\\s+${name}\\b[^{};]*\\{|type\\s+${name}\\b[^=;{]*=\\s*\\{)`,
+    `\\b(?:export\\s+)?(?:interface\\s+${name}\\b[^{};]*\\{|type\\s+${name}\\b[^=;]*=)`,
   );
   const match = re.exec(text);
   if (!match) return null;
@@ -274,14 +301,37 @@ function extractTypeBody(text, name) {
   return null;
 }
 
-function extractPluginHookNames(text) {
-  const names = new Set();
-  const arrayMatch = /\bPLUGIN_HOOK_NAMES\b[^[]*\[([^\]]*)\]/.exec(text);
-  if (arrayMatch) {
-    for (const m of arrayMatch[1].matchAll(/["'`]([a-z][a-z0-9_]*)["'`]/g)) {
-      names.add(m[1]);
+function extractNamedStringArray(text, name) {
+  const match = new RegExp(`\\b${name}\\b[^\\[]*\\[([^\\]]*)\\]`).exec(text);
+  return match ? [...match[1].matchAll(/["'`]([A-Za-z][A-Za-z0-9_]*)["'`]/g)].map((entry) => entry[1]) : [];
+}
+
+function extractPluginHookMetadataKeys(text) {
+  const match = /\bPLUGIN_HOOK_METADATA\b[^=]*=\s*\{/.exec(text);
+  if (!match) return [];
+  const openBraceIndex = text.indexOf("{", match.index);
+  if (openBraceIndex === -1) return [];
+  let depth = 0;
+  let end = -1;
+  for (let index = openBraceIndex; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "{") depth += 1;
+    if (char === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = index;
+        break;
+      }
     }
   }
+  if (end === -1) return [];
+  const body = text.slice(openBraceIndex + 1, end);
+  return [...body.matchAll(/(?:^|[{,]\s*)([a-z][a-z0-9_]*)\s*:/g)].map((entry) => entry[1]);
+}
+
+function extractPluginHookNames(text) {
+  const names = new Set(extractNamedStringArray(text, "PLUGIN_HOOK_NAMES"));
+  // `PluginHookName` string-literal union type.
   const unionMatch = /\b(?:export\s+)?type\s+PluginHookName\b[^=]*=\s*([^;]+);/.exec(text);
   if (unionMatch) {
     for (const m of unionMatch[1].matchAll(/["'`]([a-z][a-z0-9_]*)["'`]/g)) {

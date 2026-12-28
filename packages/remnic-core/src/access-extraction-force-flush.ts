@@ -69,67 +69,32 @@ export async function extractionForceFlush(
     committed = true;
     request.onCommitted?.();
   };
-  let abortHandler: (() => void) | undefined;
 
+  // COS-825: a force-flush caller going away (client abort or deadline) stops
+  // only the flush's OWN wait and drain. Extractions already queued by other
+  // observes are accepted work — they keep running and clear their own turns,
+  // so a disconnecting or timed-out flush caller can never stall the backlog.
   const reservationScopeHint = pendingObserveScopeHint(request);
-  const cancelBeforeScopeResolution = (): void => {
-    const explicitNamespace = request.namespace?.trim();
-    if (explicitNamespace) {
-      deps.cancelPendingObserveExtractions?.(
-        request.sessionKey,
-        authenticatedPrincipal ?? sessionPrincipal,
-        explicitNamespace,
-        reservationScopeHint,
-      );
-      return;
-    }
-    if (reservationScopeHint !== undefined) {
-      deps.cancelPendingObservePreparations?.(request.sessionKey, reservationScopeHint);
-      return;
-    }
-    if (!namespacesEnabled) {
-      deps.cancelPendingObserveExtractions?.(request.sessionKey);
-    }
-  };
 
   try {
-    let scope: MemoryScopePlan;
-    try {
-      scope = await awaitSessionFlushPhase(
-        () => deps.resolveMemoryScopePlan(request),
-        {
-          abortSignal: request.abortSignal,
-          extractionDeadlineMs: deadlineAt,
-          reason: "access_force_flush",
-          deadlineStage: "scope_resolution",
-          onDeadline: cancelBeforeScopeResolution,
-        },
-      );
-    } catch (error) {
-      if (request.abortSignal?.aborted) cancelBeforeScopeResolution();
-      throw error;
-    }
-    const cancelScopedPendingObserveExtractions = (): void => {
-      deps.cancelPendingObserveExtractions?.(
-        request.sessionKey,
-        scope.principal,
-        scope.writeNamespace,
-        reservationScopeHint,
-      );
-    };
-    if (request.abortSignal?.aborted) cancelScopedPendingObserveExtractions();
+    const scope: MemoryScopePlan = await awaitSessionFlushPhase(
+      () => deps.resolveMemoryScopePlan(request),
+      {
+        abortSignal: request.abortSignal,
+        extractionDeadlineMs: deadlineAt,
+        reason: "access_force_flush",
+        deadlineStage: "scope_resolution",
+      },
+    );
     throwIfAborted(request.abortSignal, "extraction force-flush aborted");
     if (deadlineAt !== undefined && deadlineAt <= Date.now()) {
-      cancelScopedPendingObserveExtractions();
       throw new EngramAccessInputError("extraction force-flush deadline exceeded before buffer drain");
     }
-    abortHandler = cancelScopedPendingObserveExtractions;
-    request.abortSignal?.addEventListener("abort", abortHandler, { once: true });
     // #3251: wait for in-flight observe extractions BEFORE draining —
     // drain-first could queue the same accepted turns twice. Scoped key, so
     // never waits on another scope.
     if (waitForPendingObserveExtraction) {
-      let cancelPendingObserveExtraction: (() => void) | undefined;
+      let stopWaitingForPending: (() => void) | undefined;
       await awaitSessionFlushPhase(
         () =>
           waitForPendingObserveExtraction(
@@ -137,8 +102,8 @@ export async function extractionForceFlush(
             scope.principal,
             scope.writeNamespace,
             request.abortSignal,
-            (cancel) => {
-              cancelPendingObserveExtraction = cancel;
+            (stop) => {
+              stopWaitingForPending = stop;
             },
             reservationScopeHint,
           ),
@@ -147,9 +112,9 @@ export async function extractionForceFlush(
           extractionDeadlineMs: deadlineAt,
           reason: "access_force_flush",
           deadlineStage: "pending_observe_extraction",
+          // The flush budget stops the WAIT; the queued extractions continue.
           onDeadline: () => {
-            cancelScopedPendingObserveExtractions();
-            cancelPendingObserveExtraction?.();
+            stopWaitingForPending?.();
           },
         }
       );
@@ -175,9 +140,10 @@ export async function extractionForceFlush(
         extractionDeadlineMs: deadlineAt,
         reason: "access_force_flush",
         deadlineStage: "buffer_drain",
+        // The flush budget aborts its OWN drain; queued observe extractions
+        // keep running (COS-825).
         onDeadline: () => {
           drainAbort.abort();
-          cancelScopedPendingObserveExtractions();
         },
       }
     );
@@ -234,7 +200,5 @@ export async function extractionForceFlush(
       throw new EngramAccessInputError(error.message);
     }
     throw error;
-  } finally {
-    if (abortHandler) request.abortSignal?.removeEventListener("abort", abortHandler);
   }
 }

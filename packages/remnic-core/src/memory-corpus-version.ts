@@ -3,6 +3,7 @@ import path from "node:path";
 import { entityMentionEpoch } from "./entity-mention-epoch.js";
 import { deleteInFlightReadsForDir } from "./in-flight-reads.js";
 import { invalidateDerivedAndGlobalForDir } from "./memory-cache.js";
+import { bumpCorpusMembershipVersion } from "./projected-path-cache.js";
 
 export const MEMORY_CORPUS_VERSION_SENTINEL = ".memory-corpus-version.log";
 
@@ -26,6 +27,9 @@ export function bumpMemoryCorpusVersionForDir(
     const stateDir = path.join(memoryDir, "state");
     mkdirSync(stateDir, { recursive: true });
     appendFileSync(path.join(stateDir, MEMORY_CORPUS_VERSION_SENTINEL), "x");
+    // Out-of-band writers (imports, migrations, governance restore) can add or
+    // move files without going through StorageManager: membership moves too.
+    bumpCorpusMembershipVersion(memoryDir);
   } catch {
     /* fail-open: never let a cache-coherence bump crash the primary operation */
   }

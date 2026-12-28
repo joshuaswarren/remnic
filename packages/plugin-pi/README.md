@@ -22,7 +22,7 @@ This package is the first-class Remnic extension for Pi. It uses Pi's extension 
 Install through the Remnic CLI. This writes the Pi auto-discovery wrapper, private connector config, and local operator notes into Pi's extension directory.
 
 ```bash
-npm install -g @remnic/cli
+npm install -g @remnic/cli@alpha
 remnic daemon start
 remnic connectors install pi
 ```
@@ -139,6 +139,7 @@ The extension registers these Pi slash commands:
 - The connector config stores the daemon token locally and is written with `0600` permissions by the Remnic installer.
 - Invalid config values fail closed instead of silently falling back to unsafe defaults.
 - The default daemon URL is local: `http://127.0.0.1:4318`.
+- A plain `http://` daemon URL pointing at a non-loopback host is refused at config load — including when a caller injects `config` directly into `createRemnicPiExtension` — because the connector token would travel cleartext. Error and warning messages redact the URL to its origin. Use `https://` or a loopback address, or set `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` on a trusted network (warns and proceeds). Same gate as the AGY and Devin plugins.
 
 ## Troubleshooting
 

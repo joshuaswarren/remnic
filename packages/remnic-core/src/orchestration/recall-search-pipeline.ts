@@ -1,3 +1,20 @@
+/**
+ * Recall search-pipeline coordinator — extracted from the orchestrator
+ * (issue #1526, seam 19).
+ *
+ * Owns the QMD search post-processing helpers that feed recall assembly:
+ *   - query-aware prefiltering and artifact top-up fetch
+ *   - embedding/archive/cold-collection fallback pipelines
+ *   - recall-safety filtering and memory-map loading
+ *   - result boosting (recency, access, importance, relevance)
+ *
+ * Behavior-preserving move from orchestrator.ts. No logic changes — the
+ * orchestrator keeps thin delegating methods (the private API callers and
+ * tests keep working), and every member the moved code consults flows back
+ * through RecallSearchPipelineDeps into the orchestrator's own overridable
+ * members, so instance-level test stubs keep taking effect (the same
+ * late-binding rule as seam 18).
+ */
 
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -8,17 +25,19 @@ import { StorageManager } from "../index.js";
 import { applyDirectorySidecarDrillDown, isDirectorySidecarsEnabledForDir } from "../directory-sidecars.js";
 import { inferIntentFromText, intentCompatibilityScore } from "../intent.js";
 import { log } from "../logger.js";
+import { yieldToEventLoop } from "../recall-qos.js";
 import { NamespaceStorageRouter } from "../namespaces/storage.js";
 import { NegativeExampleStore } from "../negative.js";
 import { normalizeFlatQmdResults, qmdCollectionPathParts } from "./qmd-result-resolver.js";
 import type { RecallRerankCoordinator, RecallResultPartitionSink } from "./recall-rerank-coordinator.js";
 import type { GraphRecallExpansionOptions, GraphRecallExpansionResult } from "./graph-recall-coordinator.js";
 import { RelevanceStore } from "../relevance.js";
-import { RerankCache, rerankLocalOrNoop, reorderByRankedKeys } from "../rerank.js";
+import type { RerankCache } from "../rerank.js";
+import { applyRecallRerankProvider } from "../rerank-provider.js";
 import type { SearchBackend, SearchDegradation, SearchExecutionOptions, SearchQueryOptions } from "../search/port.js";
 import { SecureStoreLockedError } from "../secure-store/index.js";
 import { isPathInsideStorageRoot } from "../storage-paths.js";
-import { applyRecencyBoost, collectMtimeFallbackContext } from "../memory-age.js";
+import { collectMtimeFallbackContext } from "../memory-age.js"; import { applyDurabilityProtectedRecencyBoost } from "../truth-durability.js";
 import type { CorpusReadOptions } from "../corpus-read-cancellation.js";
 import { extractTagsFromPrompt, isTemporalQuery, queryByDateRangeAsync, queryByTagsAsync, readIndexSnapshotAsync, recencyWindowFromPrompt } from "../temporal-index.js";
 import {
@@ -29,9 +48,10 @@ import {
   type ArtifactRecallOptions,
 } from "./recall-search-prefilter.js";
 import { shouldFilterSupersededFromRecall } from "../temporal-supersession.js";
-import { isValidAsOf, isValidityExpiredNow } from "../temporal-validity.js";
+import { createdAfterRewindAnchor, isValidAsOf, isValidityExpiredNow, type TemporalRecallPins } from "../temporal-validity.js";
 import { StateViewAnchorTracker, stateViewPacketActive } from "../recall-state-view-anchors.js";
 import type { TrustStageResultItem } from "../trust-score-stage.js";
+import { calibratedConfidence } from "../memory-worth.js";
 import type { MemoryFile, PluginConfig, QmdSearchResult, RecallPlanMode } from "../types.js";
 import {
   dedupeResultsByNamespace,
@@ -54,6 +74,10 @@ import {
 } from "../orchestrator.js";
 import { isActivityDigestPath } from "./orchestrator-helpers.js";
 import { runInQmdSearchCacheRecallScope } from "../memory-cache.js";
+import {
+  recallQmdFetchExecutionSignal,
+  resolveRecallQmdSupportedSearchOptions,
+} from "./recall-qmd-fetch-signal.js";
 import { isGenericRecallExcludedPath, isTopLevelArchivePath } from "./generic-recall-paths.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -76,7 +100,7 @@ export interface RecallSearchPipelineDeps {
     _recallNamespaces: string[],
     prompt?: string,
     preloadedMemoryMap?: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       /**
@@ -86,7 +110,6 @@ export interface RecallSearchPipelineDeps {
        * responsible for parsing/validating the user-supplied ISO
        * string at the input boundary (CLI / HTTP / MCP).
        */
-      asOfMs?: number;
       /** #1952 state-view admission — see filterSearchResultsByRecallSafety. */
       stateViewActive?: boolean;
       requestingConnector?: string;
@@ -117,7 +140,7 @@ export interface RecallSearchPipelineDeps {
   readonly fastLlmForRerank: {
     chatCompletion: (
       messages: Array<{ role: string; content: string }>,
-      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background" },
+      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background"; signal?: AbortSignal },
     ) => Promise<{ content: string } | null>;
   };
   fetchQmdMemoryResultsWithArtifactTopUp(
@@ -140,10 +163,9 @@ export interface RecallSearchPipelineDeps {
   filterSearchResultsByRecallSafety(
     results: QmdSearchResult[],
     memoryByPath: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
-      asOfMs?: number;
       blockedPaths?: Set<string>;
       requestingConnector?: string;
     },
@@ -151,10 +173,9 @@ export interface RecallSearchPipelineDeps {
   filterSearchResultsForRecall(
     results: QmdSearchResult[],
     preloadedMemoryMap?: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
-      asOfMs?: number;
       deadlineAtMs?: number | null;
       abortSignal?: AbortSignal;
       dropUnresolved?: boolean;
@@ -284,10 +305,12 @@ export class RecallSearchPipelineCoordinator {
       ? await this.deps.searchScopedMemoryCandidates(
           queryAwarePrefilter.candidatePaths,
           prompt,
+          // Exclude dedicated surfaces before capping the bounded prefilter set.
           queryAwarePrefilter.candidatePaths.size,
           { allowArchived: options.collection !== undefined },
         )
       : [];
+    // Drop generic-recall-excluded records before the fetchLimit cap so they can't starve valid memories (#1995).
     const recallable = (r: QmdSearchResult) => !isGenericRecallExcludedPath(r.path, this.deps.config, "qmd");
 
     let fetchLimit = Math.max(qmdFetchLimit, qmdHybridFetchLimit);
@@ -297,6 +320,7 @@ export class RecallSearchPipelineCoordinator {
     );
     const qmdRecallBudgetMs = this.deps.config.recallEnrichmentDeadlineMs ?? 60_000;
     const qmdRecallBudgetEnabled = qmdRecallBudgetMs > 0;
+    const qmdFetchSignal = recallQmdFetchExecutionSignal(this.deps.config, options.abortSignal);
     const startedAtMs = Date.now();
     return runInQmdSearchCacheRecallScope(qmdRecallBudgetMs, async () => {
     let lastPrimaryResultCount = 0;
@@ -305,19 +329,10 @@ export class RecallSearchPipelineCoordinator {
     let lastHybridTopUpSkippedReason: string | undefined;
     const backendHonorsQmdSearchSignals =
       (this.deps.config.searchBackend ?? "qmd") === "qmd";
-    const resolvedSearchOptions = (() => {
-      const resolver = (
-        this.deps.qmd as {
-          resolveSupportedSearchOptions?: (
-            options?: SearchQueryOptions,
-          ) => SearchQueryOptions | undefined;
-        }
-      ).resolveSupportedSearchOptions;
-      if (typeof resolver === "function") {
-        return resolver.call(this.deps.qmd, options.searchOptions);
-      }
-      return options.searchOptions;
-    })();
+    const resolvedSearchOptions = resolveRecallQmdSupportedSearchOptions(
+      this.deps.qmd,
+      options.searchOptions,
+    );
     const primarySearchOptions = backendHonorsQmdSearchSignals
       ? resolvedSearchOptions
       : options.searchOptions;
@@ -375,14 +390,14 @@ export class RecallSearchPipelineCoordinator {
       }
 
       let primaryResults = options.collection
-        ? options.abortSignal
+        ? qmdFetchSignal
           ? await this.deps.qmd.search(
               prompt,
               options.collection,
               fetchLimit,
               primarySearchOptions,
               {
-                signal: options.abortSignal,
+                signal: qmdFetchSignal,
                 onDegradation: options.onDegradation,
               },
             )
@@ -402,7 +417,7 @@ export class RecallSearchPipelineCoordinator {
             mode: "search",
             searchOptions: primarySearchOptions,
             execution: {
-              signal: options.abortSignal,
+              signal: qmdFetchSignal,
               onDegradation: options.onDegradation,
             },
           });
@@ -431,8 +446,14 @@ export class RecallSearchPipelineCoordinator {
       ) {
         if (debugSearchOptions?.intent) {
           lastHybridTopUpSkippedReason = "intent_hint_active";
-        } else if (this.deps.config.qmdSearchStrategy === "lex") {
-          lastHybridTopUpSkippedReason = "lex_strategy";
+        } else if (this.deps.config.qmdSearchStrategy === "lex" || this.deps.config.qmdSearchStrategy === "lex-vec") {
+          // "lex" is BM25-only end-to-end (gotcha #39 / issue #1335): a hybrid
+          // top-up runs vectorSearch (see QmdClient.hybridSearch), which would
+          // reintroduce the vector path the operator opted out of. "lex-vec"
+          // already runs its lex+vec legs inside one QMD plan via
+          // buildDefaultStructuredSearches, so a separate hybrid pass is
+          // redundant rather than harmful — skipped for the same reason.
+          lastHybridTopUpSkippedReason = this.deps.config.qmdSearchStrategy === "lex" ? "lex_strategy" : "lex_vec_strategy";
         } else {
           let hybridResults = options.collection
             ? await this.deps.qmd.hybridSearch(
@@ -440,7 +461,7 @@ export class RecallSearchPipelineCoordinator {
                 options.collection,
                 fetchLimit,
                 {
-                  signal: options.abortSignal,
+                  signal: qmdFetchSignal,
                   onDegradation: options.onDegradation,
                 },
               )
@@ -452,7 +473,7 @@ export class RecallSearchPipelineCoordinator {
                 maxResults: fetchLimit,
                 mode: "hybrid",
                 execution: {
-                  signal: options.abortSignal,
+                  signal: qmdFetchSignal,
                   onDegradation: options.onDegradation,
                 },
               });
@@ -460,6 +481,7 @@ export class RecallSearchPipelineCoordinator {
           lastHybridResultCount = hybridResults.length;
           lastHybridTopUpUsed = hybridResults.length > 0;
           if (hybridResults.length > 0) {
+            // Dedup by composite (namespace, path) so a hit never injects twice (#2020).
             mergedResults = dedupeResultsByNamespace(
               [...primaryResults, ...hybridResults],
               this.deps.namespaceFromPath,
@@ -503,6 +525,8 @@ export class RecallSearchPipelineCoordinator {
       if (filteredResults.length > bestFiltered.length) {
         bestFiltered = filteredResults;
       }
+      // A full raw page may filter down to nothing (for example, archive-only
+      // hits). Keep widening until the backend itself underfills the page.
       if (primaryResults.length < fetchLimit) {
         await emitDebugSnapshot(filteredResults, fetchLimit);
         return await applyDirectorySidecarDrillDown(this.deps.storage?.dir ?? "", prompt, filteredResults, { enabled: Boolean(this.deps.storage?.dir) && isDirectorySidecarsEnabledForDir(this.deps.storage.dir), namespaces: options.namespacesEnabled ? options.recallNamespaces ?? [] : undefined });
@@ -528,6 +552,10 @@ export class RecallSearchPipelineCoordinator {
     return searchEmbeddingFallbackHelper(this.deps, query, limit);
   }
 
+  /**
+   * Cold fallback retains qualifying query-aware candidates. Archive records
+   * belong to dedicated surfaces and never re-enter generic recall.
+   */
   async searchQueryAwareFallback(
     prompt: string,
     limit: number,
@@ -537,19 +565,25 @@ export class RecallSearchPipelineCoordinator {
     return searchQueryAwareFallbackHelper(this.deps, prompt, limit, queryAwarePrefilter, abortSignal);
   }
 
-  async applyColdFallbackPipeline(options: {
+  async applyColdFallbackPipeline(options: TemporalRecallPins & {
     prompt: string;
     recallNamespaces: string[];
     recallResultLimit: number;
     recallMode: RecallPlanMode;
+    /**
+     * Recall-operation capability gates resolved once at recall entry (#1523).
+     * OPTIONAL and additive: the recall pipeline threads a resolved set, but
+     * callers that omit it (e.g. direct unit-test invocations) get an
+     * equivalent config-derived set — behavior-preserving.
+     */
     caps?: CapabilitySet;
+    /** Graph-construction gates resolved at recall entry (#1566 Cluster A). */
     graphCaps?: GraphConstructionCapabilitySet;
     queryAwarePrefilter?: QueryAwarePrefilter;
     abortSignal?: AbortSignal;
     /** Backend degradation observer — cold-tier QMD must report like hot (#1536). */
     onDegradation?: (degradation: SearchDegradation) => void;
     /** Issue #680 — historical recall point in ms-since-epoch. */
-    asOfMs?: number;
     requestingConnector?: string;
     /**
      * Optional out-parameter that receives the pre-MMR / pre-truncation
@@ -568,6 +602,8 @@ export class RecallSearchPipelineCoordinator {
     stateViewActive?: boolean;
     searchOptions?: SearchQueryOptions;
   }): Promise<QmdSearchResult[]> {
+    // Prefer the threaded set; fall back to a config-derived set so direct
+    // callers (unit tests) behave identically to the recall pipeline (#1523).
     const caps = options.caps ?? resolveCapabilities(this.deps.config);
     const graphCaps = options.graphCaps ?? resolveGraphConstructionCapabilities(this.deps.config);
     if (options.queryAwarePrefilter?.candidatePaths?.size === 0) {
@@ -582,10 +618,15 @@ export class RecallSearchPipelineCoordinator {
       label: string,
       fallback: T,
       task: (stepSignal: AbortSignal) => Promise<T>,
+      // Invoked when the deadline abandons this step (before it started or
+      // while it runs), so callers can report the abandonment and gate off
+      // late observer callbacks (#1536, cursor round-6 on #1544).
       onDeadline?: () => void,
     ): Promise<T> => {
       throwIfRecallAborted(options.abortSignal);
       const remainingMs = deadlineRemainingMs();
+      // Step-level deadline abort (#1907): compose the caller's request signal with
+      // a per-step controller so a disconnect OR this step's deadline stops the task.
       const stepController = new AbortController();
       const stepSignal = options.abortSignal
         ? AbortSignal.any([options.abortSignal, stepController.signal])
@@ -647,6 +688,11 @@ export class RecallSearchPipelineCoordinator {
           false,
           0,
         );
+        // Deadline-gated observer (#1536, cursor round-6 on #1544): when the
+        // shared assembly deadline abandons this lookup, the still-running
+        // fetch's LATE reports must not land after the recall snapshot has
+        // been recorded — gate them off and report the abandonment itself
+        // deterministically at resolution time instead.
         let coldQmdObserverActive = true;
         const reportColdQmdDeadline = () => {
           coldQmdObserverActive = false;
@@ -685,6 +731,9 @@ export class RecallSearchPipelineCoordinator {
             ),
           reportColdQmdDeadline,
         );
+        // Normal completion also closes the gate: a deadline that fires
+        // after this await has nothing left to suppress, and a fetch that
+        // limps home later cannot mutate a recorded recall's collector.
         coldQmdObserverActive = false;
         if (longTerm.length > 0) {
           log.debug(`cold-tier recall source=cold-qmd collection=${coldCollection} hits=${longTerm.length}`);
@@ -756,6 +805,7 @@ export class RecallSearchPipelineCoordinator {
       }
       results = scopedResults;
     }
+    // Dedicated-surface isolation keeps generic recall out of artifacts, activity digests, and archives.
     results = results.filter((r) => !isGenericRecallExcludedPath(r.path, this.deps.config, "qmd"));
     if (results.length === 0) return [];
 
@@ -777,6 +827,7 @@ export class RecallSearchPipelineCoordinator {
         deadlineAtMs: options.deadlineAtMs,
         ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
         ...(typeof options.asOfMs === "number" ? { asOfMs: options.asOfMs } : {}),
+        asOfTsMs: options.asOfTsMs,
       });
       results = merged;
     }
@@ -789,7 +840,7 @@ export class RecallSearchPipelineCoordinator {
       undefined,
       {
         allowLifecycleFiltered: true,
-        asOfMs: options.asOfMs,
+        asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
         deadlineAtMs: options.deadlineAtMs,
         abortSignal: options.abortSignal,
         dropUnresolved: true,
@@ -815,7 +866,7 @@ export class RecallSearchPipelineCoordinator {
                 boostInput.memoryByPath,
                 {
                   allowLifecycleFiltered: true,
-                  asOfMs: options.asOfMs,
+                  asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
                   stateViewActive: options.stateViewActive,
                   requestingConnector: options.requestingConnector,
                 },
@@ -834,7 +885,7 @@ export class RecallSearchPipelineCoordinator {
               boostInput.memoryByPath,
               {
                 allowLifecycleFiltered: true,
-                asOfMs: options.asOfMs,
+                asOfMs: options.asOfMs, asOfTsMs: options.asOfTsMs,
                 stateViewActive: options.stateViewActive,
                 requestingConnector: options.requestingConnector,
               },
@@ -860,30 +911,30 @@ export class RecallSearchPipelineCoordinator {
       log.debug("cold-tier recall boost skipped: shared assembly deadline already expired");
     }
 
-    if (caps.rerank && this.deps.config.rerankProvider === "local") {
-      const rerankId = (r: QmdSearchResult): string => `${r.namespace ?? ""}|${r.path}`;
-      const ranked = await rerankLocalOrNoop({
-        query: options.prompt,
-        candidates: results
-          .slice(0, this.deps.config.rerankMaxCandidates)
-          .map((r) => ({
-            id: rerankId(r),
-            snippet: r.snippet || r.path,
-          })),
-        local: this.deps.fastLlmForRerank,
-        enabled: true,
-        timeoutMs: this.deps.config.rerankTimeoutMs,
-        maxCandidates: this.deps.config.rerankMaxCandidates,
-        cache: this.deps.rerankCache,
-        cacheEnabled: caps.rerankCache,
-        cacheTtlMs: this.deps.config.rerankCacheTtlMs,
-      });
-      if (ranked && ranked.length > 0) {
-        results = reorderByRankedKeys(results, ranked, rerankId);
-      }
-    }
-    if (caps.rerank && this.deps.config.rerankProvider === "cloud") {
-      log.debug("rerankProvider=cloud is reserved/experimental in v2.2.0; skipping rerank");
+    // Optional reranking (default off). "local" uses the LLM prompt;
+    // "cloud" calls a /v1/rerank cross-encoder endpoint (#3867). Fail-open;
+    // the shared cold-tier deadline and request signal bound the stage.
+    if (caps.rerank) {
+      results = await runColdStepWithinDeadline(
+        "rerank",
+        results,
+        (stepSignal) =>
+          applyRecallRerankProvider({
+            provider: this.deps.config.rerankProvider,
+            query: options.prompt,
+            results,
+            local: this.deps.fastLlmForRerank,
+            cloudUrl: this.deps.config.rerankCloudUrl,
+            cloudModel: this.deps.config.rerankCloudModel,
+            cloudApiKeyEnv: this.deps.config.rerankCloudApiKeyEnv,
+            timeoutMs: this.deps.config.rerankTimeoutMs,
+            maxCandidates: this.deps.config.rerankMaxCandidates,
+            cache: this.deps.rerankCache,
+            cacheEnabled: caps.rerankCache,
+            cacheTtlMs: this.deps.config.rerankCacheTtlMs,
+            signal: stepSignal,
+          }),
+      );
     }
 
     if (caps.recallTrustScore && results.length > 0) {
@@ -905,6 +956,9 @@ export class RecallSearchPipelineCoordinator {
         });
       }
     }
+    // Cold fallback boosts inline rather than through applyTrustScoreToBranch,
+    // so the preference-drift stage is applied here explicitly — otherwise
+    // damping would silently not apply to this branch (§27 fallback parity).
     if (results.length > 0) {
       results = await this.deps.recallRerankCoordinator.applyPreferenceDriftStage(
         results,
@@ -926,6 +980,7 @@ export class RecallSearchPipelineCoordinator {
         options.recallResultLimit,
         options.prompt,
         caps,
+        // #2859: packet semantics are off under a historical asOf pin.
         stateViewPacketActive(options.stateViewActive, options.asOfMs),
       );
       options.resultPartitionSink.partition = partition;
@@ -1021,6 +1076,7 @@ export class RecallSearchPipelineCoordinator {
       return { memoryByPath, checkedPaths, unreadablePaths, completed: true };
     }
 
+    let scanned = 0;
     for (const result of results) {
       if (!result.path) continue;
       if (hasMemoryForResult(memoryByPath, result)) {
@@ -1046,6 +1102,10 @@ export class RecallSearchPipelineCoordinator {
         }
         throw err;
       }
+      scanned += 1;
+      if (scanned % 8 === 0) {
+        await yieldToEventLoop();
+      }
     }
 
     return { memoryByPath, checkedPaths, unreadablePaths, completed: true };
@@ -1054,15 +1114,29 @@ export class RecallSearchPipelineCoordinator {
   filterSearchResultsByRecallSafety(
     results: QmdSearchResult[],
     memoryByPath: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
-      asOfMs?: number;
       blockedPaths?: Set<string>;
       requestingConnector?: string;
+      /**
+       * #1952 state-aware recall views. When true (config `recallStateViews`
+       * or per-call override, AND a change-intent query — resolved by the
+       * caller), a superseded candidate is admitted iff its successor
+       * (`frontmatter.supersededBy`) is also in this candidate set. The
+       * admitted row carries `id`/`status`/`supersededBy`/`supersededAt` so
+       * the inject seam can label it; every other path is unchanged.
+       */
       stateViewActive?: boolean;
     },
   ): QmdSearchResult[] {
+    // #1952 state-aware recall views. A superseded row is admitted only
+    // when its successor SURVIVES this filter — a successor rejected by
+    // the connector/lifecycle/validity/dedicated-surface/status gates
+    // must never anchor (or spend a result slot on) its superseded row.
+    // #2859: anchors are namespace-qualified and include the successor
+    // `supersedes` back-pointer (see StateViewAnchorTracker); superseded
+    // rows defer admission to the post-pass fixpoint.
     const stateViewActive = options?.stateViewActive === true;
     const stateViewAnchors = stateViewActive ? new StateViewAnchorTracker() : null;
     const stateViewDeferred: number[] = [];
@@ -1071,10 +1145,14 @@ export class RecallSearchPipelineCoordinator {
       : null;
     const buildRecallRow = (r: QmdSearchResult, memory: MemoryFile | undefined): QmdSearchResult => ({
       ...r,
+      // Render loaded flat memories, not QMD's front-matter/chunk preview (#3194).
       snippet: memory && !resolveNamespaceCapabilities(this.deps.config).namespaces ? memory.content : r.snippet,
       line: memory && !resolveNamespaceCapabilities(this.deps.config).namespaces ? undefined : r.line,
       sourceConnector: memory ? memory.frontmatter.sourceConnector : undefined,
       origin: memory ? memory.frontmatter.origin : undefined,
+      confidence: memory ? calibratedConfidence(memory.frontmatter) : undefined,
+      // #1952: an active state view carries the chain fields the inject
+      // seam labels from (id/status/supersededBy/supersededAt).
       ...(stateViewActive && memory
         ? {
             id: memory.frontmatter.id,
@@ -1119,6 +1197,11 @@ export class RecallSearchPipelineCoordinator {
           connectorPartitionFilteredCount += 1;
           continue;
         }
+        // Review-lifecycle statuses never enter active recall injection
+        // (forgotten, pending_review, rejected, quarantined). Superseded and
+        // archived have dedicated filters below. #1576: the faithfulness gate
+        // routes unsupported/contradicted facts to pending_review — they must
+        // not leak back via the QMD/embedding path. chatgpt P2.
         const recallStatus = memory.frontmatter.status;
         if (
           recallStatus === "forgotten" ||
@@ -1147,6 +1230,19 @@ export class RecallSearchPipelineCoordinator {
           continue;
         }
 
+        // Historical recall (issue #680): when the caller pinned the
+        // recall to a specific point in time, evaluate temporal validity
+        // at that instant FIRST and bypass the supersession filter
+        // entirely. A fact that is currently superseded but was valid
+        // at `as_of` is exactly what historical recall should surface;
+        // running supersession filtering before the as_of check would
+        // drop it and break the worked example in docs/temporal-recall.md.
+        // Ingestion rewind (as_of_ts): independent of the asOf validity pin —
+        // post-anchor writes never enter a replayed corpus view.
+        if (createdAfterRewindAnchor(memory.frontmatter, options?.asOfTsMs)) {
+          temporalSupersededFilteredCount += 1;
+          continue;
+        }
         const asOfActive =
           typeof options?.asOfMs === "number" && Number.isFinite(options.asOfMs);
         if (asOfActive) {
@@ -1155,6 +1251,19 @@ export class RecallSearchPipelineCoordinator {
             continue;
           }
         } else if (
+          // Temporal supersession filter (issue #375): drop memories that
+          // a newer fact has retired, unless the caller opted in to history.
+          // NOTE: This check is intentionally independent of
+          // allowLifecycleFiltered (Finding A fix) — cold fallback sets
+          // allowLifecycleFiltered=true to include archived/retired
+          // candidates, but superseded memories must still be filtered
+          // unless temporalSupersessionIncludeInRecall is set.
+          // #1952: an active state view ADMITS the superseded row when its
+          // successor also survives this filter — history never renders
+          // unanchored, and a successor rejected by any gate here can
+          // never anchor. Admission defers to the post-pass fixpoint.
+          // Skipped entirely when `as_of` is active (above branch);
+          // isValidAsOf stays the authoritative historical gate.
           shouldFilterSupersededFromRecall(memory.frontmatter, {
             enabled: lifecycleCaps.temporalSupersession,
             includeInRecall: this.deps.config.temporalSupersessionIncludeInRecall,
@@ -1167,6 +1276,17 @@ export class RecallSearchPipelineCoordinator {
             continue;
           }
         }
+        // Bi-temporal INJECTION filter (issue #1578): when the master gate
+        // is on and the caller did NOT pin `as_of`, drop facts whose event-
+        // time interval has ended before now. This lives ONLY in the recall
+        // injection path (filterSearchResultsByRecallSafety) — explicit
+        // search (access-service.memorySearch → searchAcrossNamespaces /
+        // qmd.search) never routes through here, so expired-validity facts
+        // remain findable by memory_search and `as_of` queries (escape
+        // hatch: the as_of branch above also admits historically-valid
+        // records). Gated off entirely when `temporalExpiredInInjection` is
+        // set. Status-orthogonal: an `active` fact can be validity-expired;
+        // a `superseded` one may still be within its window.
         if (
           !asOfActive &&
           this.deps.config.temporalBiTemporal &&
@@ -1177,6 +1297,10 @@ export class RecallSearchPipelineCoordinator {
           continue;
         }
 
+        // Activity day-digests are a dedicated searchable surface (explicit
+        // activity search), never generic recall — captured screen text must not
+        // auto-inject into ordinary prompts (issue #1899). Keyed on the PATH:
+        // the digest's `kind` frontmatter marker does not survive parseFrontmatter.
         if (
           options?.allowDedicatedSurface !== true &&
           (memory.frontmatter.memoryKind === "dream" ||
@@ -1187,7 +1311,10 @@ export class RecallSearchPipelineCoordinator {
           continue;
         }
       }
+      // Persisted provenance comes only from hydrated frontmatter; the formatter parses it.
       if (stateViewPending) {
+        // Survived every other gate; admission now hinges on the
+        // successor surviving too — decided by the fixpoint below.
         stateViewDeferred.push(resultIdx);
         continue;
       }
@@ -1199,6 +1326,10 @@ export class RecallSearchPipelineCoordinator {
       filtered.push(builtRow);
     }
     if (stateViewDeferred.length > 0) {
+      // #1952 admission fixpoint: a deferred superseded row joins the
+      // output only when its successor is (or becomes) part of the
+      // filter-surviving set. An admitted row can itself anchor the next
+      // link of a chain, so iterate to a fixpoint.
       const admitted = new Set<number>();
       for (let progress = true; progress; ) {
         progress = false;
@@ -1223,6 +1354,8 @@ export class RecallSearchPipelineCoordinator {
           temporalSupersededFilteredCount += 1;
         }
       }
+      // Re-emit in the order candidates entered this filter so an
+      // admitted predecessor keeps its rank position (no slot swap).
       filtered.length = 0;
       for (const builtRow of stateViewBuilt!) {
         if (builtRow) filtered.push(builtRow);
@@ -1277,10 +1410,9 @@ export class RecallSearchPipelineCoordinator {
   async filterSearchResultsForRecall(
     results: QmdSearchResult[],
     preloadedMemoryMap?: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
-      asOfMs?: number;
       deadlineAtMs?: number | null;
       abortSignal?: AbortSignal;
       dropUnresolved?: boolean;
@@ -1309,6 +1441,9 @@ export class RecallSearchPipelineCoordinator {
         `recall safety filter stopped before validating all candidates (${candidateResults.length}/${results.length} eligible)`,
       );
     }
+    // Always block secure-store-locked candidates that failed to load: they
+    // must never re-enter ranking/injection without a loaded memory, whether or
+    // not dropUnresolved is set. Keyed by composite (namespace, path).
     const blockedPaths = new Set<string>(loaded.unreadablePaths);
     if (options?.dropUnresolved === true) {
       for (const result of candidateResults) {
@@ -1327,12 +1462,16 @@ export class RecallSearchPipelineCoordinator {
     };
   }
 
+  /**
+   * Apply recency, access count, and importance boosting to QMD search results.
+   * Returns re-ranked results.
+   */
   async boostSearchResults(
     results: QmdSearchResult[],
     _recallNamespaces: string[],
     prompt?: string,
     preloadedMemoryMap?: Map<string, MemoryFile>,
-    options?: {
+    options?: TemporalRecallPins & {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       /**
@@ -1342,9 +1481,8 @@ export class RecallSearchPipelineCoordinator {
        * responsible for parsing/validating the user-supplied ISO
        * string at the input boundary (CLI / HTTP / MCP).
        */
-      asOfMs?: number;
       /** #1952 state-view admission — flows into filterSearchResultsForRecall. */
-      stateViewActive?: boolean;
+      stateViewActive?: boolean; /** Forwarded to filterSearchResultsForRecall — callers set it under an active as_of_ts anchor so hits with no loadable memory drop fail-closed. */ dropUnresolved?: boolean;
       requestingConnector?: string;
     },
   ): Promise<QmdSearchResult[]> {
@@ -1362,6 +1500,7 @@ export class RecallSearchPipelineCoordinator {
 
     const now = Date.now();
 
+    // Determine temporal/tag query params before index I/O (pure computation).
     const resultPaths = new Set(
       safeResults.map((r) => r.path).filter(Boolean) as string[],
     );
@@ -1374,6 +1513,9 @@ export class RecallSearchPipelineCoordinator {
       promptTags = extractTagsFromPrompt(prompt);
     }
 
+    // Consistent temporal+tag snapshot (issue #1911, Codex Medium): read both
+    // indexes under one op-lock so an in-flight async mutation is never observed
+    // half-applied.
     const [rawTemporal, rawTags] = await readIndexSnapshotAsync(
       this.deps.config.memoryDir,
       () =>
@@ -1393,12 +1535,14 @@ export class RecallSearchPipelineCoordinator {
         : null;
 
     // v8.1: Temporal + Tag prefilter candidate set
+    // Scope to result paths first so cross-namespace paths don't consume the cap.
     let temporalCandidates: Set<string> | null = null;
     let tagCandidates: Set<string> | null = null;
     if (resolveIndexingCapabilities(this.deps.config).queryAwareIndexing && prompt) {
       const maxCandidates = this.deps.config.queryAwareIndexingMaxCandidates;
       const capSet = (s: Set<string> | null): Set<string> | null => {
         if (!s) return null;
+        // Intersect with result paths first so out-of-scope paths don't exhaust the budget
         const scoped = new Set(Array.from(s).filter((p) => resultPaths.has(p)));
         if (maxCandidates === 0 || scoped.size <= maxCandidates)
           return scoped;
@@ -1414,6 +1558,8 @@ export class RecallSearchPipelineCoordinator {
 
     const boosted: QmdSearchResult[] = [];
     const recencyWeight = this.deps.effectiveRecencyWeight();
+    // #2976: mtime backs age only for memories without content dates, and a
+    // same-day mtime cluster (bulk import / restore / cp -r) is distrusted.
     const mtimeFallback =
       recencyWeight > 0
         ? await collectMtimeFallbackContext(
@@ -1428,7 +1574,7 @@ export class RecallSearchPipelineCoordinator {
         // Recency boost: 7-day exponential decay over the shared age resolver
         // (#2976): content dates first, trusted mtime as fallback, unknown
         // age never fresh. See memory-age.ts.
-        score = applyRecencyBoost(score, memory, recencyWeight, now, mtimeFallback);
+        score = applyDurabilityProtectedRecencyBoost(score, memory, recencyWeight, now, mtimeFallback);
 
         // Access count boost: log scale, capped
         if (this.deps.config.boostAccessCount && memory.frontmatter.accessCount) {
@@ -1441,6 +1587,7 @@ export class RecallSearchPipelineCoordinator {
           );
         }
 
+        // Importance boost (Phase 1B): higher importance = higher rank
         if (memory.frontmatter.importance) {
           const importanceScore = memory.frontmatter.importance.score;
           // Boost important memories, slightly penalize trivial ones
@@ -1502,6 +1649,7 @@ export class RecallSearchPipelineCoordinator {
         }
 
         // v8.1: Temporal + Tag index boost
+        // Results that match the detected temporal window or tag query get a small additive boost.
         if (resolveIndexingCapabilities(this.deps.config).queryAwareIndexing && r.path) {
           if (temporalCandidates?.has(r.path)) {
             score += applyUtilityRankingRuntimeDelta(
@@ -1565,6 +1713,7 @@ export class RecallSearchPipelineCoordinator {
 
     if (outcomePriorBoostActive(this.deps.config)) applyOutcomePriorScores(boosted, memoryByPath, this.deps.config);
 
+    // Re-sort by boosted score
     return boosted.sort((a, b) => b.score - a.score);
   }
 }

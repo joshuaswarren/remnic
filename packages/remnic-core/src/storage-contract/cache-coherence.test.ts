@@ -1,12 +1,28 @@
+/**
+ * Issue #1533 — Phase A contract test: cache coherence across instances.
+ *
+ * Rule 37 (memory-cache): write via instance A, read via a FRESH instance B
+ * over the same dir → B sees the write. The module-level caches
+ * (readAllMemories in-flight, version sentinels) are keyed by baseDir and
+ * shared/static — this test pins that a write invalidates correctly so a
+ * second instance never serves stale data.
+ */
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendFile, mkdtemp, readFile, rm, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdtemp, readFile, rm, mkdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import type { MemoryFile, MemoryFrontmatter } from "../types.js";
 import { StorageManager } from "../storage.js";
+import {
+  bumpCorpusMembershipVersion,
+  getCorpusMembershipVersion,
+  getCorpusMembershipVersionKey,
+} from "../projected-path-cache.js";
 import { resetStaticCaches } from "./harness.js";
+import { getCachedQmdSearch, setCachedQmdSearch } from "../memory-cache.js";
 
 test("cache-coherence: write via instance A, read via fresh instance B → B sees the write", async () => {
   const { mkdtemp, rm } = await import("node:fs/promises");
@@ -20,6 +36,7 @@ test("cache-coherence: write via instance A, read via fresh instance B → B see
 
     const { id: id } = await smA.writeMemory("fact", "written by A");
 
+    // Fresh instance over the same dir
     const smB = new StorageManager(dir);
     await smB.ensureDirectories();
     const found = await smB.getMemoryById(id);
@@ -42,12 +59,15 @@ test("cache-coherence: delete via instance A is reflected in fresh instance B", 
     await smA.ensureDirectories();
     const { id: id } = await smA.writeMemory("fact", "to be deleted");
 
+    // Confirm B sees it
     const smB = new StorageManager(dir);
     await smB.ensureDirectories();
     assert.ok(await smB.getMemoryById(id));
 
+    // A deletes
     await smA.invalidateMemory(id);
 
+    // Fresh instance C must NOT see it
     const smC = new StorageManager(dir);
     await smC.ensureDirectories();
     const found = await smC.getMemoryById(id);
@@ -75,6 +95,7 @@ test("cache-coherence: readAllMemories reflects writes across instances after in
     const all = await smB.readAllMemories();
     assert.ok(all.length >= 2, "fresh instance must list all written memories");
 
+    // Write more via A
     await smA.writeMemory("principle", "third");
 
     const smC = new StorageManager(dir);
@@ -94,9 +115,12 @@ function installScanSpy(sm: StorageManager): { scans: () => number } {
   const spy = sm as unknown as ScanSpy;
   const orig = spy._readAllMemoriesFromDisk.bind(sm);
   let count = 0;
-  spy._readAllMemoriesFromDisk = async () => {
+  // Argument-transparent: the COS-825 snapshot parameter must reach the real
+  // scan or the spy itself would disable snapshot publication.
+  spy._readAllMemoriesFromDisk = async (...args: Parameters<StorageManager["_readAllMemoriesFromDisk"]>) => {
     count += 1;
-    return orig();
+    // @ts-expect-error -- the private method is exposed for observation only.
+    return orig(...args);
   };
   return { scans: () => count };
 }
@@ -139,7 +163,7 @@ test("hot cache (#1902): a single-file write patches the cache in place — next
   }
 });
 
-test("hot cache (#1902): a peer corpus-version bump forces exactly one rescan (cross-process coherence)", async () => {
+test("hot cache (#1902+COS-825): a peer corpus-version bump with unchanged disk promotes instead of rescanning", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-hot-peer-"));
   try {
     resetStaticCaches();
@@ -148,10 +172,46 @@ test("hot cache (#1902): a peer corpus-version bump forces exactly one rescan (c
     await sm.writeMemory("fact", "A");
     await sm.readAllMemories(); // warm
     const spy = installScanSpy(sm);
+    // Simulate a peer process advancing the on-disk corpus sentinel (its byte
+    // size IS the version) without touching any file. The disk is provably
+    // unchanged, so the warm entry is validated and promoted — no re-read.
     await appendFile(path.join(dir, "state", ".memory-corpus-version.log"), "x");
     const afterPeer = await sm.readAllMemories();
-    assert.equal(spy.scans(), 1, "a peer sentinel bump must force exactly one rescan");
+    assert.equal(spy.scans(), 0, "an unchanged disk must promote, not rescan");
     assert.ok(afterPeer.some((m) => m.content === "A"));
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("hot cache (#1902+COS-825): a peer write forces exactly one rescan and is served", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-hot-peer-write-"));
+  try {
+    resetStaticCaches();
+    const sm = new StorageManager(dir);
+    await sm.ensureDirectories();
+    await sm.writeMemory("fact", "A");
+    await sm.readAllMemories(); // warm
+    const spy = installScanSpy(sm);
+    // A peer process writes a NEW memory file out-of-band (plain fs write, no
+    // shared cache to patch) and advances the sentinel, its own write order.
+    const dateToken = new Date().toISOString().slice(0, 10);
+    const peerDir = path.join(dir, "facts", dateToken);
+    await mkdir(peerDir, { recursive: true });
+    await writeFile(
+      path.join(peerDir, "peerfact1.md"),
+      "---\nid: peerfact1\ncategory: fact\ncreated: 2026-12-02T00:00:00.000Z\n---\n\nPEER BODY\n",
+    );
+    await appendFile(path.join(dir, "state", ".memory-corpus-version.log"), "x");
+    const afterPeer = await sm.readAllMemories();
+    assert.equal(spy.scans(), 1, "a real peer write must force exactly one rescan");
+    assert.ok(afterPeer.some((m) => m.content === "PEER BODY"), "the peer's memory is served after the rescan");
+    assert.ok(afterPeer.some((m) => m.content === "A"));
+    // The rescan re-arms a valid snapshot: a further unchanged-disk bump promotes.
+    await appendFile(path.join(dir, "state", ".memory-corpus-version.log"), "x");
+    await sm.readAllMemories();
+    assert.equal(spy.scans(), 1, "the re-armed snapshot validates a second peer bump");
   } finally {
     resetStaticCaches();
     await rm(dir, { recursive: true, force: true });
@@ -219,8 +279,12 @@ test("hot cache (#1902): the gate default is isolated per memory dir (Codex P2)"
   const dirOn = await mkdtemp(path.join(os.tmpdir(), "remnic-hot-perdir-on-"));
   try {
     resetStaticCaches();
+    // Register divergent per-dir settings; a later registration must NOT flip
+    // an earlier dir's behavior (the "last orchestrator wins" bug).
     StorageManager.setHotMemoriesCacheDefault(dirOff, false);
     StorageManager.setHotMemoriesCacheDefault(dirOn, true);
+    // Constructed WITHOUT a per-instance override, so each resolves its own
+    // dir's registered default.
     const smOff = new StorageManager(dirOff);
     const smOn = new StorageManager(dirOn);
     await smOff.ensureDirectories();
@@ -249,6 +313,7 @@ test("hot cache (#1902): flushAccessTracking patches locally + bumps for cross-p
     const sm = new StorageManager(dir);
     await sm.ensureDirectories();
     const { id } = await sm.writeMemory("fact", "trackable");
+    // Warm the cache.
     const warm = await sm.readAllMemories();
     assert.equal(warm.length, 1);
     const versionBefore = sm.getMemoryCorpusVersion();
@@ -257,10 +322,13 @@ test("hot cache (#1902): flushAccessTracking patches locally + bumps for cross-p
       { memoryId: id, newCount: 7, lastAccessed: "2026-07-16T00:00:00.000Z" },
     ]);
     const after = await sm.readAllMemories();
+    // Local process: patched in place + re-keyed, so no rescan and fresh counts.
     assert.equal(spy.scans(), 0, "access-tracking flush must not rescan the corpus locally");
     const m = after.find((x) => x.frontmatter.id === id);
     assert.equal(m?.frontmatter.accessCount, 7, "hot cache reflects the flushed access count");
     assert.equal(m?.frontmatter.lastAccessed, "2026-07-16T00:00:00.000Z");
+    // Cross-process: the shared sentinel advanced so peer processes rescan and
+    // never overwrite this process's increment (Codex P2).
     assert.ok(
       sm.getMemoryCorpusVersion() > versionBefore,
       "access-tracking flush advances the corpus sentinel for peer coherence",
@@ -275,10 +343,14 @@ test("hot cache (#1902): ensureDirectories activates a version-0 corpus so reads
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-hot-zero-"));
   try {
     resetStaticCaches();
+    // Simulate an existing corpus with NO sentinel yet: write a fact file
+    // directly to disk (bypassing StorageManager, so nothing bumps the sentinel).
     await mkdir(path.join(dir, "facts"), { recursive: true });
     await writeFile(path.join(dir, "facts", "a.md"), "---\nid: fact-a\n---\nA");
     const sm = new StorageManager(dir);
     assert.equal(sm.getMemoryCorpusVersion(), 0, "precondition: sentinel starts at 0");
+    // The daemon calls ensureDirectories() at startup (before serving reads); it
+    // seeds a nonzero sentinel so the hot path engages on a read-heavy workload.
     await sm.ensureDirectories();
     assert.ok(sm.getMemoryCorpusVersion() > 0, "ensureDirectories activates the sentinel");
     const spy = installScanSpy(sm);
@@ -297,12 +369,15 @@ test("hot cache (#1902): an empty corpus is served from cache, not rescanned (ki
   try {
     resetStaticCaches();
     const sm = new StorageManager(dir);
+    // ensureDirectories activates the sentinel (version > 0); the corpus is empty.
     await sm.ensureDirectories();
     const first = await sm.readAllMemories();
     assert.equal(first.length, 0, "corpus is empty");
     const spy = installScanSpy(sm);
     await sm.readAllMemories();
     await sm.readAllMemories();
+    // getCachedMemories returns [] (falsy) for an empty corpus; the read guard
+    // must null-check, not truthiness-check, or every read rescans.
     assert.equal(spy.scans(), 0, "empty corpus is served from cache on repeat reads");
   } finally {
     resetStaticCaches();
@@ -797,6 +872,436 @@ test("archive mutation version advances once for an offline archive delete", asy
     await storage.deleteOfflineSyncFile(archivePath);
     assert.equal(storage.getArchiveMutationVersion() - initial, 1);
     assert.ok(storage.getMemoryStatusVersion() > statusBeforeRetry);
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("offline sync creates and deletes move corpus membership; content writes do not", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-offline-membership-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const hotPath = path.join(dir, "facts", "offline-membership.md");
+    const frontmatter = ["---", "id: offline-membership", "category: fact", "---"];
+
+    const initial = getCorpusMembershipVersion(dir);
+    await storage.writeOfflineSyncFile(
+      hotPath, Buffer.from([...frontmatter, "offline membership create"].join("\n")));
+    assert.equal(getCorpusMembershipVersion(dir), initial + 1, "a synced-in file is a membership change");
+
+    const afterCreate = getCorpusMembershipVersion(dir);
+    await storage.writeOfflineSyncFile(
+      hotPath, Buffer.from([...frontmatter, "offline membership content edit"].join("\n")));
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate, "an offline sync content write is not a membership change");
+    const chunked = Buffer.from([...frontmatter, "offline membership chunked edit"].join("\n"));
+    await storage.writeOfflineSyncFileChunks(hotPath, (async function* () {
+      yield chunked.subarray(0, 21);
+      yield chunked.subarray(21);
+    })());
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate, "a chunked overwrite is not a membership change");
+
+    await storage.deleteOfflineSyncFile(hotPath);
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate + 1, "an offline sync delete is a membership change");
+
+    const afterDelete = getCorpusMembershipVersion(dir);
+    await storage.deleteOfflineSyncFile(hotPath);
+    assert.equal(getCorpusMembershipVersion(dir), afterDelete, "deleting an absent path is not a membership change");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("offline sync overwrites that change the frontmatter id move corpus membership", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-offline-membership-rekey-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const hotPath = path.join(dir, "facts", "offline-membership-rekey.md");
+    const body = (id: string, content: string) =>
+      Buffer.from(["---", `id: ${id}`, "category: fact", "---", content].join("\n"));
+
+    await storage.writeOfflineSyncFile(hotPath, body("offline-rekey-a", "create"));
+    const afterCreate = getCorpusMembershipVersion(dir);
+    await storage.writeOfflineSyncFile(hotPath, body("offline-rekey-a", "same id edit"));
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate, "a same-id overwrite is not a membership change");
+
+    await storage.writeOfflineSyncFile(hotPath, body("offline-rekey-b", "buffered re-key"));
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate + 1, "a buffered re-key overwrite is a membership change");
+
+    const afterBufferedRekey = getCorpusMembershipVersion(dir);
+    await storage.writeOfflineSyncFile(hotPath, body("offline-rekey-b", "same id after re-key"));
+    assert.equal(getCorpusMembershipVersion(dir), afterBufferedRekey, "a same-id edit after a re-key stays neutral");
+
+    const chunkedRekey = body("offline-rekey-c", "chunked re-key");
+    await storage.writeOfflineSyncFileChunks(hotPath, (async function* () {
+      yield chunkedRekey.subarray(0, 21);
+      yield chunkedRekey.subarray(21);
+    })());
+    assert.equal(getCorpusMembershipVersion(dir), afterBufferedRekey + 1, "a chunked re-key overwrite is a membership change");
+
+    const afterChunkedRekey = getCorpusMembershipVersion(dir);
+    const chunkedSameId = body("offline-rekey-c", "chunked same id edit");
+    await storage.writeOfflineSyncFileChunks(hotPath, (async function* () {
+      yield chunkedSameId;
+    })());
+    assert.equal(getCorpusMembershipVersion(dir), afterChunkedRekey, "a chunked same-id overwrite is not a membership change");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a chunked overwrite that turns an unparseable corpus file into a memory is a membership change", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-offline-unparsed-to-memory-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const hotPath = path.join(dir, "facts", "offline-unparsed.md");
+    await mkdir(path.dirname(hotPath), { recursive: true });
+    await writeFile(hotPath, "not a memory (no frontmatter)");
+    const before = getCorpusMembershipVersion(dir);
+
+    // Over 1 MiB forces the staged (unparsed) chunk path; CRLF frontmatter defeats
+    // the staged "\n---\n" delimiter scan, so the staged parse yields no `after` record.
+    const frontmatter = ["---", "id: offline-unparsed", "category: fact", "---", ""].join("\r\n");
+    const body = Buffer.concat([Buffer.from(`${frontmatter}\r\n`), Buffer.alloc(1_100_000, "x")]);
+    await storage.writeOfflineSyncFileChunks(hotPath, (async function* () {
+      for (let i = 0; i < body.length; i += 64 * 1024) yield body.subarray(i, i + 64 * 1024);
+    })());
+    assert.ok(await storage.readMemoryByPath(hotPath), "the durable file parses as a memory");
+    assert.equal(getCorpusMembershipVersion(dir), before + 1, "the path became a parseable memory");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+type TombstoneFrontmatterWriteSeam = {
+  writeTombstoneBlockedFrontmatter: (
+    this: StorageManager,
+    before: MemoryFile,
+    fileContent: string,
+    frontmatter: MemoryFrontmatter,
+    beforeIndexUpdate?: () => Promise<void>,
+    onLockedCurrent?: (current: MemoryFile | null) => void
+  ) => Promise<string | undefined>;
+};
+
+test("writeMemoryFrontmatter bumps membership when the file vanishes before the locked write", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-frontmatter-vanished-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const written = await storage.writeMemory("fact", "vanishing fact", { source: "test" });
+    const memory = await storage.getMemoryById(written.id);
+    assert.ok(memory);
+    const before = getCorpusMembershipVersion(dir);
+
+    // SAFETY: the instance exposes the protected tombstone-blocked frontmatter write
+    // that writeMemoryFrontmatter calls; the wrapper keeps the same signature and is
+    // restored in the finally block.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions
+    const internals = storage as unknown as TombstoneFrontmatterWriteSeam;
+    const original = internals.writeTombstoneBlockedFrontmatter;
+    internals.writeTombstoneBlockedFrontmatter = async function (this: StorageManager, ...args) {
+      await rm(memory.path); // another invalidation deletes the path after the existence read
+      return await original.apply(this, args);
+    };
+    try {
+      await storage.writeMemoryFrontmatter(memory, { entityRef: "person:vanished" });
+    } finally {
+      internals.writeTombstoneBlockedFrontmatter = original;
+    }
+    assert.equal(getCorpusMembershipVersion(dir), before + 1, "recreating the vanished path is a membership change");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("corpus membership keeps failed sentinel appends visible while the sentinel stays stat-able", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-membership-readonly-"));
+  try {
+    resetStaticCaches();
+    const sentinel = path.join(dir, "state", ".corpus-membership-version.log");
+    await mkdir(path.dirname(sentinel), { recursive: true });
+    await writeFile(sentinel, "x");
+    const before = getCorpusMembershipVersion(dir);
+    assert.equal(before, 1);
+
+    // chmod is a no-op for root and on Windows: only assert the failed-append
+    // path where the filesystem actually enforces the read-only mode.
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    await chmod(sentinel, 0o444);
+    t.after(async () => {
+      await chmod(sentinel, 0o644).catch(() => {});
+    });
+
+    bumpCorpusMembershipVersion(dir);
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      before + 1,
+      "a failed append still moves the observed membership version",
+    );
+    assert.equal(
+      getCorpusMembershipVersionKey(dir),
+      `local:${process.pid}:${before + 1}`,
+      "a process-local epoch is tagged so it cannot collide with a durable disk version",
+    );
+
+    await chmod(sentinel, 0o644);
+    bumpCorpusMembershipVersion(dir);
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      before + 2,
+      "the failed append stays counted after a later append succeeds",
+    );
+    assert.equal(
+      getCorpusMembershipVersionKey(dir),
+      `local:${process.pid}:${before + 2}`,
+      "the local epoch stays distinct from durable versions once appends recover",
+    );
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("corpus membership falls back to the last observed size when stat fails", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-membership-statfail-"));
+  try {
+    resetStaticCaches();
+    const stateDir = path.join(dir, "state");
+    const sentinel = path.join(stateDir, ".corpus-membership-version.log");
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(sentinel, "xxx");
+    assert.equal(getCorpusMembershipVersion(dir), 3, "a reader observes the sentinel size");
+
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    await chmod(stateDir, 0o000);
+    try {
+      assert.equal(getCorpusMembershipVersion(dir), 3, "a stat error falls back to the last observed size");
+    } finally {
+      await chmod(stateDir, 0o755);
+    }
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("offline sync membership ignores non-corpus paths and unparseable overwrites", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-offline-membership-paths-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const initial = getCorpusMembershipVersion(dir);
+
+    const statePath = path.join(dir, "state", "sync-state.json");
+    await storage.writeOfflineSyncFile(statePath, Buffer.from('{"a":1}'));
+    await storage.writeOfflineSyncFile(statePath, Buffer.from('{"a":2}'));
+    assert.equal(getCorpusMembershipVersion(dir), initial, "non-corpus state files do not move membership");
+
+    const junkPath = path.join(dir, "facts", "junk-sync.md");
+    await mkdir(path.dirname(junkPath), { recursive: true });
+    await writeFile(junkPath, "not a memory (no frontmatter)");
+    await storage.writeOfflineSyncFile(junkPath, Buffer.from("still not a memory"));
+    assert.equal(getCorpusMembershipVersion(dir), initial, "an existing unparseable file is not a new corpus file");
+
+    const nowMemory = ["---", "id: junk-now-memory", "category: fact", "---", "now a memory"].join("\n");
+    await storage.writeOfflineSyncFile(junkPath, Buffer.from(nowMemory));
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      initial + 1,
+      "a parsed memory appearing at the existing path is a membership change",
+    );
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a new chunk bumps corpus membership; re-writing the same chunk does not", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-chunk-membership-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const initial = getCorpusMembershipVersion(dir);
+    await storage.writeChunk("chunk-parent", 0, 1, "fact", "first chunk body", { source: "test" });
+    assert.equal(getCorpusMembershipVersion(dir), initial + 1, "a new chunk file is a membership change");
+    await storage.writeChunk("chunk-parent", 0, 1, "fact", "same chunk rewritten", { source: "test" });
+    assert.equal(getCorpusMembershipVersion(dir), initial + 1, "overwriting the same chunk is not a membership change");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("writeMemoryFrontmatter bumps membership when it recreates a deleted file", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-frontmatter-restore-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const written = await storage.writeMemory("fact", "restorable fact", { source: "test" });
+    const memory = await storage.getMemoryById(written.id);
+    assert.ok(memory);
+    const afterCreate = getCorpusMembershipVersion(dir);
+    await storage.writeMemoryFrontmatter(memory, { confidence: 0.85 });
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate, "an ordinary same-id frontmatter edit stays neutral");
+
+    await rm(memory.path);
+    assert.equal(await storage.writeMemoryFrontmatter(memory, { confidence: 0.9 }), true);
+    assert.equal(getCorpusMembershipVersion(dir), afterCreate + 1, "restoring a deleted file is a membership change");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("writeMemoryFrontmatter bumps membership when a stale caller writes back a re-keyed id", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-frontmatter-stale-id-"));
+  try {
+    resetStaticCaches();
+    const caller = new StorageManager(dir);
+    const rekeyer = new StorageManager(dir);
+    await caller.ensureDirectories();
+    const written = await caller.writeMemory("fact", "stale copy fact", { source: "test" });
+    const staleCopy = await caller.getMemoryById(written.id);
+    assert.ok(staleCopy);
+
+    // A second writer re-keys the path to a new frontmatter id before the stale caller writes.
+    const onDisk = await rekeyer.getMemoryById(written.id);
+    assert.ok(onDisk);
+    assert.equal(await rekeyer.writeMemoryFrontmatter(onDisk, { id: "stale-rekeyed-id" }), true);
+    const afterRekey = getCorpusMembershipVersion(dir);
+
+    // The stale caller's copy still carries the old id, so it writes that id back onto the path.
+    assert.equal(await caller.writeMemoryFrontmatter(staleCopy, { confidence: 0.5 }), true);
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      afterRekey + 1,
+      "writing back a stale id over a re-keyed path is a membership change"
+    );
+
+    // Now the on-disk id matches the caller's copy again: a same-id edit stays neutral.
+    const afterRestore = getCorpusMembershipVersion(dir);
+    assert.equal(await caller.writeMemoryFrontmatter(staleCopy, { confidence: 0.6 }), true);
+    assert.equal(getCorpusMembershipVersion(dir), afterRestore, "a same-id edit after the restore stays neutral");
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("overwriting an existing chunk with a changed id bumps membership; same id stays neutral", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-chunk-rekey-membership-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const initial = getCorpusMembershipVersion(dir);
+    const chunkId = await storage.writeChunk("chunk-overwrite-parent", 0, 1, "fact", "first chunk body", {
+      source: "test",
+    });
+    assert.equal(getCorpusMembershipVersion(dir), initial + 1, "a new chunk file is a membership change");
+    const chunk = await storage.getMemoryById(chunkId);
+    assert.ok(chunk);
+    await storage.writeMemoryFrontmatter(chunk, { id: "chunk-rekeyed-id" });
+    const rekeyed = await storage.getMemoryById("chunk-rekeyed-id");
+    assert.ok(rekeyed);
+    assert.equal(rekeyed.frontmatter.id, "chunk-rekeyed-id");
+
+    // Seed a QMD result-cache entry; an existing-file overwrite is a mutation scope and must evict it.
+    setCachedQmdSearch("chunk-overwrite-probe", [{ path: "stale.md" }]);
+    const beforeOverwrite = getCorpusMembershipVersion(dir);
+    await storage.writeChunk("chunk-overwrite-parent", 0, 1, "fact", "second chunk body", { source: "test" });
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      beforeOverwrite + 1,
+      "an overwrite that changes the existing chunk's frontmatter id bumps membership"
+    );
+    assert.equal(
+      getCachedQmdSearch("chunk-overwrite-probe"),
+      null,
+      "overwriting an existing chunk evicts QMD result caches"
+    );
+    const restored = await storage.getMemoryById(chunkId);
+    assert.ok(restored);
+    assert.equal(restored.frontmatter.id, chunkId, "the overwrite restores the deterministic chunk id");
+
+    const afterOverwrite = getCorpusMembershipVersion(dir);
+    await storage.writeChunk("chunk-overwrite-parent", 0, 1, "fact", "third chunk body", { source: "test" });
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      afterOverwrite,
+      "a same-id overwrite after the restore stays neutral"
+    );
+  } finally {
+    resetStaticCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+type DurableRevisionSeam = {
+  beginDurableMemoryRevision: (
+    pathname: string,
+    expectedContent?: string | Buffer | null
+  ) => Promise<
+    | {
+        pendingRevision: string;
+        writeLanded: () => Promise<void>;
+        commit: () => Promise<void>;
+        abort: () => Promise<void>;
+      }
+    | undefined
+  >;
+};
+
+test("writeMemoryFrontmatter bumps membership before receipt publication can fail", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-frontmatter-receipt-failure-"));
+  try {
+    resetStaticCaches();
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const written = await storage.writeMemory("fact", "receipt failure fact", { source: "test" });
+    const memory = await storage.getMemoryById(written.id);
+    assert.ok(memory);
+    // SAFETY: the instance exposes the protected revision hook the tombstone-blocked mutation
+    // calls; the replacement returns a transaction whose commit fails so the durable write lands
+    // while receipt publication throws.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions
+    const seams = storage as unknown as DurableRevisionSeam;
+    seams.beginDurableMemoryRevision = async () => ({
+      pendingRevision: "pending-test-revision",
+      writeLanded: async () => {},
+      commit: async () => {
+        throw new Error("simulated receipt publication failure");
+      },
+      abort: async () => {},
+    });
+
+    const before = getCorpusMembershipVersion(dir);
+    await assert.rejects(
+      storage.writeMemoryFrontmatter(memory, { id: "receipt-failure-rekeyed-id" }),
+      /simulated receipt publication failure/
+    );
+    assert.equal(
+      getCorpusMembershipVersion(dir),
+      before + 1,
+      "the landed re-key bumps membership even when receipt publication fails"
+    );
+    const onDisk = await readFile(memory.path, "utf8");
+    assert.match(onDisk, /id: receipt-failure-rekeyed-id/, "the re-keyed file landed on disk");
   } finally {
     resetStaticCaches();
     await rm(dir, { recursive: true, force: true });

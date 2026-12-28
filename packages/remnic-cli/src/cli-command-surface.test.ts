@@ -33,13 +33,25 @@ import { after, before, test } from "node:test";
 
 import { runCli } from "./run-cli.js";
 
+// ── Isolate HOME and the remote daemon for the entire file ──────────────────
+// The dispatcher runs migrateFromEngram() for every non-migrate command; that
+// reads/writes ~/.engram + ~/.remnic. Point HOME at a temp dir so the one-shot
+// migration is a no-op against empty state and no test touches the developer's
+// real config. A host-level REMNIC_DAEMON_URL (or legacy ENGRAM_DAEMON_URL)
+// switches status and doctor to remote mode, so clear it to pin local mode.
+const DAEMON_URL_ENV = ["REMNIC_DAEMON_URL", "ENGRAM_DAEMON_URL"];
 let tempHome = "";
 let originalHome: string | undefined;
+const originalDaemonUrls = new Map<string, string | undefined>();
 
 before(async () => {
   originalHome = process.env.HOME;
   tempHome = await mkdtemp(path.join(os.tmpdir(), "remnic-surface-"));
   process.env.HOME = tempHome;
+  for (const name of DAEMON_URL_ENV) {
+    originalDaemonUrls.set(name, process.env[name]);
+    delete process.env[name];
+  }
 });
 
 after(async () => {
@@ -47,6 +59,10 @@ after(async () => {
     delete process.env.HOME;
   } else {
     process.env.HOME = originalHome;
+  }
+  for (const [name, value] of originalDaemonUrls) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
   }
   await rm(tempHome, { recursive: true, force: true });
 });
@@ -56,6 +72,19 @@ after(async () => {
 // dispatch-contract discriminator.
 const BANNER_MARKER = "remnic — Remnic memory CLI";
 
+/**
+ * The full set of top-level command names handled by `main()`'s switch
+ * (CommandName union in index.ts). Every entry must dispatch to a handler, not
+ * the default banner. Keeping this list explicit means a renamed or dropped
+ * command is caught here even before the docs-parity check runs.
+ */
+/**
+ * Commands advertised in the catch-all help banner (the user-facing
+ * inventory). Every entry here MUST appear in the banner — otherwise the
+ * command is unreachable through documented usage (the #1518 regression
+ * class). `action-confidence` is a real dispatch target but is intentionally
+ * not user-documented (advisory-only); it is covered by the dispatch test.
+ */
 const DOCUMENTED_COMMANDS = [
   "init",
   "migrate",
@@ -88,17 +117,27 @@ const DOCUMENTED_COMMANDS = [
   "training:export",
   "import",
   "import-lossless-claw",
+  "backfill",
   "xray",
   "wearables",
   "meetings",
   "location",
   "capsule",
+  "extraction",
   "offline",
   "oauth",
  ] as const;
 
+/**
+ * The full set of top-level command names handled by `main()`'s switch
+ * (CommandName union in index.ts), including the undocumented advisory
+ * command. Used by the dispatch test to confirm each routes to a handler.
+ */
 const ALL_COMMAND_NAMES = [...DOCUMENTED_COMMANDS, "action-confidence"] as const;
 
+// ════════════════════════════════════════════════════════════════════════════
+// 1. Surface enumeration — the catch-all help lists every documented command
+// ════════════════════════════════════════════════════════════════════════════
 
 test("unknown command prints the catch-all help banner", async () => {
   const result = await runCli(["__definitely_not_a_command__"]);
@@ -125,11 +164,29 @@ test("the catch-all banner advertises every top-level command", async () => {
 });
 
 // ════════════════════════════════════════════════════════════════════════════
+// 2. Dispatch contract — recognised commands never print the catch-all banner
 // ════════════════════════════════════════════════════════════════════════════
 
 test("every recognised command dispatches to its own handler, not the banner", async () => {
+  // Invoke each command with a minimal argument shape that reaches its handler
+  // WITHOUT initialising the orchestrator, hitting the network, or requiring a
+  // daemon / API key. We assert ONLY that the catch-all banner is absent —
+  // i.e. the dispatcher routed to the command's case, not default.
   //
-  const fast: Record<string, string[]> = {
+  // Heavy commands (query, xray, briefing, enrich, binary, onboard, curate,
+  // review, sync, wearables-sync) are deliberately excluded: they boot the
+  // orchestrator or scan the filesystem and would make this suite slow /
+  // environment-dependent. Their dispatch is covered by the per-command
+  // signature tests + their own subsystem suites. The fast commands here give
+  // full coverage of the switch's routing branches that can be exercised
+  // deterministically.
+  const fast = new Map<string, string[]>(Object.entries({
+    // NOTE: `init` and `migrate` are intentionally excluded — both have
+    // filesystem side effects (init writes remnic.config.json to cwd;
+    // migrate writes ~/.remnic state). init is covered by its dedicated
+    // cwd-isolated test below; migrate's dispatch is covered by its own
+    // subsystem tests. Keeping them out of this map avoids polluting the
+    // worktree root with stray files.
     status: ["status"],
     doctor: ["doctor"],
     config: ["config"],
@@ -151,15 +208,17 @@ test("every recognised command dispatches to its own handler, not the banner", a
     "training:export": ["training:export", "--help"],
     import: ["import", "--help"],
     "import-lossless-claw": ["import-lossless-claw", "--help"],
+    backfill: ["backfill", "--help"],
     "action-confidence": ["action-confidence"],
     capsule: ["capsule"],
+    extraction: ["extraction"],
     offline: ["offline", "status"],
     location: ["location", "--help"],
     oauth: ["oauth", "--help"],
-   };
+  }));
 
   for (const command of ALL_COMMAND_NAMES) {
-    const argv = fast[command];
+    const argv = fast.get(command);
     if (!argv) continue;
     const result = await runCli(argv);
     assert.equal(
@@ -287,6 +346,7 @@ test("bench attribute dispatch forwards paired QMD fallback arguments", async ()
 });
 
 // ════════════════════════════════════════════════════════════════════════════
+// 3. Happy-path signatures — deterministic output for load-bearing commands
 // ════════════════════════════════════════════════════════════════════════════
 
 test("status prints the server-status label (running state is environment-dependent)", async () => {
@@ -304,11 +364,65 @@ test("status --json emits a JSON object with the running + pidFile fields", asyn
 });
 
 test("config with no config file reports it is missing", async () => {
+  // resolveConfigPath() walks up from cwd, so isolate cwd in a temp dir with
+  // no remnic.config.json ancestor (the worktree root has a real one).
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cfg-"));
   try {
     const result = await runCli(["config"], { cwd: dir });
     assert.equal(result.exitCode, 0);
     assert.match(result.stdout, /No config file found/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("config redacts nested secrets in a parsed config file", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cfg-redact-"));
+  try {
+    await writeFile(
+      path.join(dir, "remnic.config.json"),
+      JSON.stringify({
+        memoryDir: path.join(dir, "memory"),
+        qmdEnabled: true,
+        server: { authToken: "synthetic-server-token", port: 4318 },
+        replicaPeers: {
+          peers: [{ url: "http://peer-one.invalid:9100", token: "synthetic-peer-token" }],
+        },
+        authorName: "kept-author",
+      }),
+      "utf8",
+    );
+    const result = await runCli(["config"], { cwd: dir });
+    assert.equal(result.exitCode, 0);
+    assert.match(result.stdout, /Config: /);
+    assert.equal(result.stdout.includes("synthetic-server-token"), false);
+    assert.equal(result.stdout.includes("synthetic-peer-token"), false);
+    assert.match(result.stdout, /<redacted>/);
+    assert.match(result.stdout, /kept-author/);
+    assert.match(result.stdout, /peer-one\.invalid:9100/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("config redacts secrets when the config file is unparsable", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cfg-redact-raw-"));
+  try {
+    await writeFile(
+      path.join(dir, "remnic.config.json"),
+      [
+        "{",
+        '  "server": { "authToken": "synthetic-server-token" }, // trailing comment',
+        '  "authorName": "kept-author"',
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const result = await runCli(["config"], { cwd: dir });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout.includes("synthetic-server-token"), false);
+    assert.match(result.stdout, /<redacted>/);
+    assert.match(result.stdout, /kept-author/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -401,6 +515,7 @@ test("init creates remnic.config.json in the cwd and reports the path", async ()
     assert.equal(fs.existsSync(created), true, "init did not write the config file");
     const written = JSON.parse(fs.readFileSync(created, "utf8"));
     assert.equal(typeof written, "object");
+    // init is idempotent: a second run reports the config already exists.
     const second = await runCli(["init"], { cwd: dir });
     assert.equal(second.exitCode, 0);
     assert.match(second.stdout, /Config already exists/);
@@ -443,6 +558,7 @@ test("capsule with no subaction prints the capsule usage block (no banner)", asy
 test("tree generate rejects a non-numeric --max-per-category value", async () => {
   const result = await runCli(["tree", "generate", "--max-per-category", "abc"]);
   assert.notEqual(result.exitCode, 0);
+  // The handler prints the invalid value on stderr and exits 1.
   assert.match(result.stderr, /Invalid --max-per-category/);
 });
 
@@ -466,6 +582,9 @@ test("capsule lineage without --fork-id is rejected with an error", async () => 
 });
 
 test("oauth --help renders the oauth usage block (no banner)", async () => {
+  // Same pattern as `tree` / `capsule` no-subaction tests: --help is a
+  // deterministic in-process branch and should never fall through to the
+  // catch-all banner.
   const result = await runCli(["oauth", "--help"]);
   assert.equal(result.exitCode, 0);
   assert.match(result.stdout, /Usage: remnic oauth/);
@@ -480,6 +599,7 @@ test("oauth with an unknown subcommand prints usage and exits non-zero", async (
   // the bogus subcommand. With no REMNIC_AUTH_TOKEN in the test env
   // (the file-level isolation strips it) the token-gate fires before the
   // subcommand switch — but the contract we care about is "non-zero exit
+  // + clear error", which both paths satisfy. Accept either message.
   const result = await runCli(["oauth", "__bogus__"]);
   assert.notEqual(result.exitCode, 0);
   assert.match(
@@ -489,21 +609,30 @@ test("oauth with an unknown subcommand prints usage and exits non-zero", async (
 });
 
 test("oauth pending --format rejects an invalid value", async () => {
+  // Bad --format values are rejected before the operator-token check,
+  // so this is deterministic regardless of env state.
   const result = await runCli(["oauth", "pending", "--format", "xml"]);
   assert.notEqual(result.exitCode, 0);
   assert.match(result.stderr, /Invalid --format/);
 });
 
 test("oauth pending --format rejects a bare flag with no value", async () => {
+  // `--format` requires a value; a bare flag must error rather than
+  // silently default to "text" (CLAUDE.md rule 51 / cursor review #611).
   const result = await runCli(["oauth", "pending", "--format"]);
   assert.notEqual(result.exitCode, 0);
   assert.match(result.stderr, /--format requires a value/);
 });
 
 // ════════════════════════════════════════════════════════════════════════════
+// token generate — flag-value-vs-connector positional parsing (issue #1850 #5)
 // ════════════════════════════════════════════════════════════════════════════
 
 test("token generate: --ops value is not mistaken for the connector (flags-first parse)", async () => {
+  // `token generate --ops recall monitor` must resolve connector=monitor,
+  // not the --ops value "recall". The prior `rest.find(a => !a.startsWith("-"))`
+  // grabbed the first non-flag token, which was the --ops value. HOME is
+  // isolated at the file level so the generated token lands in the temp store.
   const result = await runCli(["token", "generate", "--ops", "recall", "monitor"]);
   assert.equal(result.exitCode, 0, "token generate should succeed with a valid connector");
   assert.match(result.stdout, /Generated token for monitor:/, "connector must be monitor, not the --ops value");
@@ -515,12 +644,17 @@ test("token generate: --ops value is not mistaken for the connector (flags-first
 });
 
 test("token generate: connector-first ordering still resolves the connector", async () => {
+  // Symmetric: connector before the flags must still resolve correctly.
   const result = await runCli(["token", "generate", "monitor", "--ops", "recall"]);
   assert.equal(result.exitCode, 0);
   assert.match(result.stdout, /Generated token for monitor:/);
 });
 
 test("token generate: a bare --ops value with no connector is a usage error, not a misparse", async () => {
+  // `token generate --ops monitor` (no real connector): before the fix the
+  // --ops value "monitor" was grabbed as the connector and a token minted;
+  // now the value is consumed by --ops and the missing connector is a clean
+  // usage error (non-zero exit).
   const result = await runCli(["token", "generate", "--ops", "monitor"]);
   assert.notEqual(result.exitCode, 0, "a missing connector must exit non-zero");
   assert.match(result.stderr, /Usage: remnic token generate <connector-id>/);

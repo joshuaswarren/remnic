@@ -248,6 +248,10 @@ export async function applyCommitmentLedgerLifecycle(options: {
   memoryDir: string;
   commitmentLedgerDir?: string;
   enabled: boolean;
+  /** `false` still moves overdue open entries to `expired` but never unlinks a
+   *  decayed resolved entry (a failover replica leaves retention deletes to the
+   *  primary, #3833). Default `true`. */
+  deletesEnabled?: boolean;
   decayDays: number;
   now?: string;
 }): Promise<CommitmentLedgerLifecycleResult> {
@@ -277,7 +281,7 @@ export async function applyCommitmentLedgerLifecycle(options: {
       continue;
     }
 
-    if (isDecayEligibleResolvedEntry(entry, nowMs, decayDays)) {
+    if (options.deletesEnabled !== false && isDecayEligibleResolvedEntry(entry, nowMs, decayDays)) {
       await unlink(filePath);
       deletedResolved.push(entry);
     }

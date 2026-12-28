@@ -10,11 +10,12 @@
  *   - Critical-importance facts are auto-approved.
  *   - Batches respect extractionJudgeBatchSize.
  *   - Content-hash caching avoids redundant LLM calls.
- *   - LLM calls use extractionJudgeTimeoutMs (default 20s: measured 2.1-2.5 s
+ *   - LLM calls use extractionJudgeTimeoutMs (default 90s: measured 2.1-2.5 s
  *     per compact verdict request with a batch-scaled completion budget on a
  *     small fast judge model; 13-22 s per compact call, 41 s verbose, on the
- *     big shared core model — raise it there; the old 150s default only
- *     papered over 59-305s verbose replies).
+ *     big shared core model, and 20s+ per attempt under queue contention —
+ *     the old 20s default aborted 300 judge calls in one observed hour;
+ *     it papered over 59-305s verbose replies).
  */
 
 import { createHash } from "node:crypto";

@@ -85,3 +85,75 @@ export function prefixStandingMemoryBlock(
   if (!budgetChars || combined.length <= budgetChars) return combined;
   return combined.slice(0, budgetChars);
 }
+
+/**
+ * Per-session/24h freeze for the rendered standing block (Workbook #238).
+ *
+ * The standing block is the UPPER part of the recall payload: everything
+ * after it is per-turn dynamic recall. Rebuilding the block every turn —
+ * a full corpus read plus a `Date.now()` band classification — lets one
+ * drifted band edge or one mid-session memory write change the prefix
+ * bytes and invalidate the whole warm KV prefix. Freezing the RENDERED
+ * text per session (sessionless calls share one slot) for at most 24h
+ * keeps the upper bytes identical across turns; freshness still reaches
+ * the model through the volatile tail.
+ *
+ * A cache hit skips `readAllMemories` entirely — the freeze also removes
+ * the per-turn corpus scan the standing block used to pay for.
+ */
+export const STANDING_BLOCK_FREEZE_TTL_MS = 24 * 60 * 60 * 1000;
+/** Bound on live freeze slots; oldest-inserted entries evict first. */
+export const STANDING_BLOCK_FREEZE_MAX_ENTRIES = 256;
+
+export interface StandingBlockFreezeEntry {
+  text: string;
+  builtAtMs: number;
+}
+
+export class StandingBlockFreezeCache {
+  private readonly entries = new Map<string, StandingBlockFreezeEntry>();
+
+  constructor(
+    private readonly ttlMs: number = STANDING_BLOCK_FREEZE_TTL_MS,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /**
+   * Freeze key: the conversation session plus the requesting connector,
+   * because tool-scoped memories filter differently per connector. A
+   * sessionless call shares one implicit slot.
+   */
+  static keyFor(sessionKey: string | undefined, sourceConnector: string | undefined): string {
+    return `${sessionKey ?? ""}\u0000${sourceConnector?.trim() ?? ""}`;
+  }
+
+  /** Frozen text, or null on miss/expiry. Expired entries are dropped. */
+  get(key: string): string | null {
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    if (this.now() - entry.builtAtMs >= this.ttlMs) {
+      this.entries.delete(key);
+      return null;
+    }
+    return entry.text;
+  }
+
+  /**
+   * Freeze the rendered block. Empty renders are NOT cached: the
+   * empty→content transition is exactly when the TOC must first appear,
+   * and an empty-corpus scan is already hot-cached downstream. Only a
+   * thrown read or render error also bypasses the cache and retries next
+   * turn — a deterministic non-empty build reproduces identical bytes.
+   */
+  set(key: string, text: string): void {
+    if (text.length === 0) {
+      this.entries.delete(key);
+      return;
+    }
+    if (this.entries.size >= STANDING_BLOCK_FREEZE_MAX_ENTRIES && !this.entries.has(key)) {
+      const oldest = this.entries.keys().next();
+      if (!oldest.done) this.entries.delete(oldest.value);
+    }
+    this.entries.set(key, { text, builtAtMs: this.now() });
+  }
+}

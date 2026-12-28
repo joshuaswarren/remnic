@@ -8,7 +8,7 @@ configured. For the OpenClaw-hosted `openclaw engram` surface, see
 ## Install
 
 ```bash
-npm install -g @remnic/cli
+npm install -g @remnic/cli@alpha
 ```
 
 This installs two binaries: `remnic` (canonical) and `engram` (a legacy forwarder kept during the rename window — every command below works under either name). You can pin the binary the auto-runner uses with `REMNIC_CLI_BIN` (or the legacy `ENGRAM_CLI_BIN`).
@@ -105,7 +105,7 @@ remnic connectors status
 
 `remnic openclaw` subcommands take the usual safety flags: `--yes`/`--force` to skip prompts, `--dry-run` to preview, plus `--memory-dir`, `--config`, `--version`, `--plugin-dir`, `--legacy-plugin-dir`, and `--no-restart`.
 
-`remnic wearables speakers` has its own `list|self|set|remove` actions and `corrections` has `list|add|remove`; `fuse`/`fused` merge and read cross-source fused transcripts for a day. Each source ships as an à la carte connector package (for example `npm install @remnic/connector-limitless`).
+`remnic wearables speakers` has its own `list|self|set|remove` actions and `corrections` has `list|add|remove`; `fuse`/`fused` merge and read cross-source fused transcripts for a day. Each source ships as an à la carte connector package (for example `npm install @remnic/connector-limitless@alpha`).
 
 `remnic location` runs the same shared runner as the MCP/HTTP location surfaces. Credentials for built-in providers come from the environment (`REITTI_BASE_URL`, `REITTI_TOKEN`, optional `REITTI_AUTH_MODE=x-api-token|bearer`); an absent provider package reports `provider-not-registered` instead of failing. `sync` covers `location.syncDays` ending yesterday (or `--date`/`--days`), `backfill --from --to` is capped at 90 days, and coordinates are never stored or printed unless `location.retainCoordinates` is enabled.
 
@@ -135,12 +135,24 @@ remnic capsule lineage --fork-id <id> --root <memory-dir>
 |---------|--------------|
 | `remnic import --adapter <name> --file <path> [--dry-run] [--batch-size <n>]` | Import from a supported export file |
 | `remnic import-lossless-claw --src <path> [--dry-run] [--session-filter <id>]` | Migrate a lossless-claw LCM database into Remnic's LCM mode |
+| `remnic backfill [--source <id>] [--dir <path>] [--limit <n>] [--dry-run] [--json]` | Replay past session histories (Hermes, OpenClaw, Claude Code, Codex) into memory |
+| `remnic backfill check --questions <file> [--baseline] [--json]` | Score recall before/after a backfill over a multilingual question set |
 | `remnic training:export --format <name> --output <path>` | Export memories as a fine-tuning dataset |
 
 `remnic import --adapter` supports exactly these adapters: `chatgpt`, `claude`, `gemini`, `mem0`, and `supermemory`. WeClone is not an import adapter — it is hosted-only via `openclaw engram bulk-import --source weclone`. Lossless-claw has its own dedicated `remnic import-lossless-claw` command above.
 
 ```bash
 remnic import --adapter chatgpt --file ./conversations.json --dry-run
+```
+
+`remnic backfill` replays host session logs directly (no export file needed)
+and measures the recall gain. See [Session-history backfill](backfill.md).
+
+```bash
+remnic backfill --dry-run
+remnic backfill check --questions ./backfill-questions.json --baseline
+remnic backfill
+remnic backfill check --questions ./backfill-questions.json
 ```
 
 ## Advanced & research
@@ -150,6 +162,7 @@ remnic import --adapter chatgpt --file ./conversations.json --dry-run
 | `remnic bench <action> [benchmark...]` | Run and manage benchmarks (alias: `remnic benchmark`) |
 | `remnic binary <scan\|status\|run\|clean>` | Binary-file lifecycle: `scan`, `status`, `run [--dry-run]`, `clean --force` |
 | `remnic extensions <list\|show\|validate>` | Manage memory extensions |
+| `remnic extraction replay-skipped --date YYYY-MM-DD` | Re-ingest observe turns the oversize skip (`extractionOversizeSkipEnabled`, COS-825) excluded from LLM extraction, recovering content from the transcript store. `--dry-run` reports recoverable/unresolved turns without re-ingesting. |
 
 Common `bench` actions include `list`, `run`, `datasets` (`download`/`status`), `runs`
 (`list`/`show`/`delete`), `compare`, `results`, `baseline` (`save`/`list`), `export`,

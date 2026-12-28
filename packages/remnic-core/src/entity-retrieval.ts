@@ -1,9 +1,8 @@
-import { resolveNamespaceCapabilities } from "./capabilities.js";
-import { readNativeChunks, readEntityIndexStateText } from "./entity-recall-reads.js";
+import { resolveCapabilities, resolveNamespaceCapabilities } from "./capabilities.js";
+import { readNativeChunks } from "./entity-recall-reads.js";
 import { renderAuthorityBoundContent } from "./recall-context-composition.js";
 import { createHash } from "node:crypto";
 import { sanitizeMemoryContent } from "./sanitize.js";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { NativeKnowledgeChunk } from "./native-knowledge.js";
 import { compareEntityTimestamps, normalizeEntityName, type StorageManager } from "./storage.js";
@@ -16,67 +15,39 @@ import {
   isStructuralEntityFollowUpQuery,
   type EntityQueryMode,
 } from "./entity-retrieval-i18n.js";
-import { buildOriginStructuredSections, sanitizeOriginatedFacts, type EntityOriginStructuredSection } from "./entity-origin-fields.js";
+import { buildOriginStructuredSections, sanitizeOriginatedFacts } from "./entity-origin-fields.js";
 import {
   checkEntityRecallAbort,
   entityRecallSectionAbsent,
   yieldEntityRecallScan,
   yieldEntityRecallScanEvery,
 } from "./entity-recall-cancellation.js";
-import { applyCarriedMemorySnippets } from "./entity-mention-carry.js";
+import { applyCarriedMemorySnippets, type CarriedMemorySnippet } from "./entity-mention-carry.js";
+import { ENTITY_ABSTENTION, withReliableClaims } from "./entity-claim-confidence.js";
+import { calibratedConfidence } from "./memory-worth.js";
 import {
   entityMentionCacheGeneration,
   entityMentionIdentity,
-  entityMentionPersistedIndexReadable,
   entityMentionScopeKey,
+  noteWarmPersistedMentionIndex,
+  peekWarmEntityMentionIndex,
   resolveEntityMentionIndex,
-  writePersistedEntityMentionIndex,
 } from "./entity-mention-index-cache.js";
-const ENTITY_INDEX_VERSION = 3;
+import {
+  ENTITY_INDEX_VERSION,
+  entitiesDigest,
+  readCurrentPersistedEntityIndex,
+  readEntityIndexState,
+  summarizeEntityIndex,
+  writeEntityIndexState,
+  type EntityMentionIndex,
+  type EntityMentionIndexEntry,
+} from "./entity-mention-index-state.js";
 const RECENT_TRANSCRIPT_LOOKBACK_HOURS = 24;
 const INSTRUCTION_LIKE_RE = /\b(always|never|must|should|remember to|do not|don't|process|workflow|template|checklist|instruction)\b/i;
 const METADATA_WRAPPER_RE = /^(source|context|metadata|notes?):/i;
 const BELIEF_LEDGER_SECTION_KEY = "belief_ledger";
 const BELIEF_LEDGER_FACT_RE = /^claim=([^;]+);\s*status=([^;]+);\s*updatedAt=([^;]+);\s*(.+)$/;
-type EntityMentionIndexEntry = {
-  canonicalId: string;
-  name: string;
-  type: string;
-  summary?: string;
-  aliases: string[];
-  facts: string[];
-  timelineFacts: string[];
-  timelineFactOrigins?: Array<string | undefined>;
-  structuredSections: EntityOriginStructuredSection[];
-  timeline: Array<{
-    timestamp: string;
-    text: string;
-    source?: string;
-    sessionKey?: string;
-    principal?: string;
-    origin?: string;
-  }>;
-  relationships: Array<{ target: string; label: string }>;
-  activity: Array<{ date: string; note: string }>;
-  factCount: number;
-  memorySnippets: string[]; memorySnippetOrigins?: Array<string | undefined>;
-  nativeChunks: Array<{
-    chunkId: string;
-    title: string;
-    sourceKind: NativeKnowledgeChunk["sourceKind"];
-    sourcePath: string;
-    snippet: string;
-    derivedDate?: string;
-  }>;
-};
-type EntityMentionIndex = {
-  version: number;
-  updatedAt: string;
-  entityStatusVersion?: number;
-  entities: EntityMentionIndexEntry[];
-  /** In-memory only. A new canonical id had no snippets to carry. */
-  pendingSnippetReconcile?: boolean;
-};
 type EntityCandidate = {
   entry: EntityMentionIndexEntry;
   alias: string;
@@ -112,11 +83,60 @@ export interface BuildEntityRecallSectionOptions {
 function uniqueStrings(values: string[]): string[] {
   return [...new Set(values.map((value) => value.trim()).filter((value) => value.length > 0))];
 }
+/**
+ * COS-825: the output only depends on the first maxLength display units, so
+ * normalization runs over a bounded prefix. Inputs longer than the prefix
+ * always take the truncate path (no short-circuit), so ordinary content keeps
+ * its exact output; only content whose first 4 KiB collapses to under one
+ * line of text (pathological leading whitespace) can differ.
+ */
+const COMPACT_LINE_PRESLICE_UNITS = 4_096;
+
 function compactLine(value: string, maxLength: number = 220): string {
-  const normalized = value.replace(/\s+/g, " ").trim();
-  if (normalized.length <= maxLength) return normalized;
+  let sliced = value.length > COMPACT_LINE_PRESLICE_UNITS ? value.slice(0, COMPACT_LINE_PRESLICE_UNITS) : value;
+  // Never split a surrogate pair at the prefix boundary: a lone high surrogate
+  // would survive normalization and render as a malformed snippet (COS-825
+  // review round 3).
+  if (sliced.length > 0) {
+    const last = sliced.charCodeAt(sliced.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff && sliced.length < value.length) sliced = sliced.slice(0, -1);
+  }
+  const normalized = sliced.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxLength && sliced === value) return normalized;
   return `${truncateGraphemeSafe(normalized, maxLength - 1).trimEnd()}…`;
 }
+
+/**
+ * Key-before-value hygiene: a snippet emitted for a keyed source carries its
+ * key ahead of the value, so a bare value never renders unattributed once the
+ * line is read outside its `- target:` / section context. The key is the
+ * section title (falling back to its key) for structured-section facts and the
+ * entity name for flat/timeline facts. A value that already opens with the
+ * key, or that already names the entity (name + aliases), is left untouched so
+ * keys are never doubled.
+ */
+function keyBeforeValueSnippet(key: string, value: string): string {
+  const trimmedKey = key.trim();
+  const trimmedValue = value.trim();
+  if (trimmedKey.length === 0 || trimmedValue.length === 0) return trimmedValue;
+  const keyTokens = normalizeEntityText(trimmedKey).split(" ").filter(Boolean);
+  if (keyTokens.length === 0) return trimmedValue;
+  const valueTokens = normalizeEntityText(trimmedValue).split(" ").filter(Boolean);
+  const alreadyKeyed = keyTokens.every((token, index) => valueTokens[index] === token);
+  return alreadyKeyed ? trimmedValue : `${trimmedKey}: ${trimmedValue}`;
+}
+
+function entityAttributedFactSnippet(entry: EntityMentionIndexEntry, fact: string): string {
+  const value = fact.trim();
+  if (value.length === 0) return value;
+  const valueTokens = new Set(normalizeEntityText(value).split(" ").filter(Boolean));
+  const attributed = [entry.name, ...entry.aliases].some((name) => {
+    const nameTokens = normalizeEntityText(name).split(" ").filter(Boolean);
+    return nameTokens.length > 0 && nameTokens.every((token) => valueTokens.has(token));
+  });
+  return attributed ? value : `${entry.name.trim()}: ${value}`;
+}
+
 function dedupeHintSnippetsByText(snippets: EntityHintSnippet[]): EntityHintSnippet[] {
   const deduped = new Map<string, EntityHintSnippet>();
   for (const snippet of snippets) {
@@ -268,52 +288,13 @@ async function resolveEntityIndexStorages(
   }
   return storages.length > 0 ? storages : [storage];
 }
-function entityIndexStatePath(storage: StorageManager): string {
-  return path.join(storage.dir, "state", "entity-mention-index.json");
-}
-
-async function readEntityIndexState(
-  storage: StorageManager,
-  abortSignal?: AbortSignal,
-): Promise<EntityMentionIndex | null> {
-  const raw = await readEntityIndexStateText(entityIndexStatePath(storage), abortSignal);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<EntityMentionIndex>;
-    if (parsed.version !== ENTITY_INDEX_VERSION || !Array.isArray(parsed.entities)) return null;
-    return parsed as EntityMentionIndex;
-  } catch {
-    return null;
-  }
-}
-async function readCurrentPersistedEntityIndex(
-  storage: StorageManager,
-  config: PluginConfig,
-  recallNamespaces?: string[],
-  namespaceStorage?: (namespace: string) => Promise<StorageManager>,
-  abortSignal?: AbortSignal,
-): Promise<EntityMentionIndex | null> {
-  if (
-    resolveNamespaceCapabilities(config).namespaces &&
-    namespaceStorage &&
-    recallNamespaces &&
-    recallNamespaces.length > 0
-  ) {
-    return null;
-  }
-  const index = await readEntityIndexState(storage, abortSignal);
-  checkEntityRecallAbort(abortSignal);
-  if (!entityMentionPersistedIndexReadable(storage.dir) || !index || index.entityStatusVersion !== storage.getMemoryStatusVersion()) {
-    return null;
-  }
-  return index;
-}
-type CarriedMemorySnippets = Map<string, { memorySnippets: string[]; memorySnippetOrigins?: (string | undefined)[] }>;
+type CarriedMemorySnippets = Map<string, CarriedMemorySnippet>;
 
 function carriedMemorySnippets(index: EntityMentionIndex): CarriedMemorySnippets {
   return new Map(index.entities.map((entry) => [entry.canonicalId, {
     memorySnippets: entry.memorySnippets.slice(),
     memorySnippetOrigins: entry.memorySnippetOrigins?.slice(),
+    memorySnippetConfidences: entry.memorySnippetConfidences?.slice(),
   }]));
 }
 
@@ -330,13 +311,6 @@ function nativeEntityIndexRevision(chunks: NativeKnowledgeChunk[]): string {
   return createHash("sha256").update(JSON.stringify(projection)).digest("hex");
 }
 
-async function writeEntityIndexState(
-  storage: StorageManager,
-  index: EntityMentionIndex,
-  persistGeneration: number,
-): Promise<void> {
-  await writePersistedEntityMentionIndex(storage.dir, persistGeneration, JSON.stringify(index, null, 2) + "\n");
-}
 
 function nativePseudoCanonicalId(chunk: NativeKnowledgeChunk): string {
   return `native:${createHash("sha256").update(chunk.sourcePath).digest("hex").slice(0, 12)}`;
@@ -401,6 +375,49 @@ function hasFreshNativeExplicitMention(
   return resolveLanguageIndependentExplicitCandidates(freshNativeIndex, query).length > 0;
 }
 
+async function linkMemorySnippets(
+  entities: ReadonlyMap<string, EntityMentionIndexEntry>,
+  memories: readonly MemoryFile[],
+  abortSignal?: AbortSignal,
+): Promise<void> {
+  let scanned = 0;
+  for (const memory of memories) {
+    scanned += 1;
+    await yieldEntityRecallScanEvery(scanned, abortSignal);
+    const entry = entities.get(memory.frontmatter.entityRef ?? "");
+    if (!entry) continue;
+    const snippet = await readMemorySnippet(memory);
+    const confidence = calibratedConfidence(memory.frontmatter);
+    const confidences = (entry.memorySnippetConfidences ??= []);
+    const duplicate = entry.memorySnippets.indexOf(snippet);
+    if (duplicate !== -1) {
+      confidences[duplicate] = Math.max(confidences[duplicate]!, confidence);
+      continue;
+    }
+    entry.memorySnippets.push(snippet);
+    entry.memorySnippetOrigins = [...(entry.memorySnippetOrigins ?? []), memory.frontmatter.origin];
+    confidences.push(confidence);
+  }
+}
+
+/**
+ * The candidates with their memory evidence read again. A drifted index is served
+ * while it rebuilds, and the confidence gate must not judge a claim on old outcomes.
+ */
+async function withCurrentMemorySnippets(
+  candidates: EntityCandidate[],
+  storages: StorageManager[],
+  abortSignal?: AbortSignal,
+): Promise<EntityCandidate[]> {
+  const current = candidates.map((candidate) => ({
+    ...candidate,
+    entry: { ...candidate.entry, memorySnippets: [], memorySnippetOrigins: undefined, memorySnippetConfidences: undefined },
+  }));
+  const memories = await Promise.all(storages.map((storage) => storage.readAllMemories({ abortSignal })));
+  await linkMemorySnippets(new Map(current.map(({ entry }) => [entry.canonicalId, entry])), memories.flat(), abortSignal);
+  return current;
+}
+
 async function buildEntityMentionIndex(
   storage: StorageManager,
   config: PluginConfig,
@@ -422,7 +439,11 @@ async function buildEntityMentionIndex(
     storages.length === 1 && path.resolve(storages[0]!.dir) === path.resolve(storage.dir);
   const persistGeneration = entityMentionCacheGeneration(storage.dir);
   const entityStatusVersionBefore = shouldPersistIndex ? storage.getMemoryStatusVersion() : undefined;
-  const [previousIndex, entityFileSets, memorySets, nativeChunks] = await Promise.all([
+  // Identity at build start, persisted with the index. A write that lands
+  // mid-build leaves this stale at write time, so the file simply falls back
+  // to a rebuild on next read — never a wrong serve.
+  const mentionIdentityBefore = shouldPersistIndex ? entityMentionIdentity(storages) : undefined;
+  const [previous, entityFileSets, memorySets, nativeChunks] = await Promise.all([
     shouldPersistIndex ? readEntityIndexState(storage, abortSignal) : Promise.resolve(null),
     Promise.all(storages.map((scopedStorage) => scopedStorage.readAllEntityFiles({ abortSignal }))),
     carrySnippets
@@ -488,21 +509,11 @@ async function buildEntityMentionIndex(
     });
   }
 
-  scanned = 0;
   const pendingSnippetReconcile = carrySnippets
     ? applyCarriedMemorySnippets(entities.values(), carrySnippets)
     : false;
   if (!carrySnippets) {
-    for (const memory of memories) {
-      scanned += 1;
-      await yieldEntityRecallScanEvery(scanned, abortSignal);
-      const entry = typeof memory.frontmatter.entityRef === "string" ? entities.get(memory.frontmatter.entityRef) : undefined;
-      if (!entry) continue;
-      const snippet = await readMemorySnippet(memory);
-      if (entry.memorySnippets.includes(snippet)) continue;
-      entry.memorySnippets.push(snippet);
-      entry.memorySnippetOrigins = [...(entry.memorySnippetOrigins ?? []), memory.frontmatter.origin];
-    }
+    await linkMemorySnippets(entities, memories, abortSignal);
   }
   // (alias map, native-chunk merge, sort, two full serializations). Yield between
   // them so a section deadline can fire between passes instead of only after all
@@ -531,23 +542,32 @@ async function buildEntityMentionIndex(
   await yieldEntityRecallScan(abortSignal);
   const sortedEntities = [...entities.values()].sort((left, right) => left.name.localeCompare(right.name));
   await yieldEntityRecallScan(abortSignal);
-  const previousEntities = previousIndex ? JSON.stringify(previousIndex.entities) : "";
-  await yieldEntityRecallScan(abortSignal);
-  const nextEntities = JSON.stringify(sortedEntities);
+  const nextDigest = entitiesDigest(sortedEntities);
   const entityStatusVersionAfter = shouldPersistIndex ? storage.getMemoryStatusVersion() : undefined;
   const canPersistIndex = shouldPersistIndex && entityStatusVersionBefore === entityStatusVersionAfter && persistGeneration === entityMentionCacheGeneration(storage.dir);
   const index: EntityMentionIndex = {
     version: ENTITY_INDEX_VERSION,
     updatedAt:
-      previousIndex && previousEntities === nextEntities
-        ? previousIndex.updatedAt
+      previous && previous.digest === nextDigest
+        ? previous.index.updatedAt
         : new Date().toISOString(),
     entityStatusVersion: canPersistIndex ? entityStatusVersionAfter : undefined,
     entities: sortedEntities,
   };
   if (canPersistIndex) {
     checkEntityRecallAbort(abortSignal);
-    await writeEntityIndexState(storage, index, persistGeneration);
+    await writeEntityIndexState(
+      storage,
+      index,
+      nextDigest,
+      persistGeneration,
+      // A carried-snippet build (the entity-drift path) copies snippets from
+      // the previous index, so its content can lag the memory corpus the
+      // stamped identity claims. Only a full memory rescan may stamp a
+      // cold-servable identity; a carried build's sidecar must stay absent.
+      carrySnippets ? undefined : mentionIdentityBefore,
+      entityMentionScopeKey(recallNamespaces, storages, nativeEntityIndexRevision(nativeChunks)),
+    );
   }
   if (pendingSnippetReconcile) index.pendingSnippetReconcile = true;
   return index;
@@ -720,8 +740,9 @@ function resolveRecentTurnCandidates(
 }
 
 async function readMemorySnippet(memory: MemoryFile): Promise<string> {
-  const content = memory.content.replace(/\s+/g, " ").trim();
-  return compactLine(content, 180);
+  // compactLine normalizes (bounded pre-slice, COS-825); a pre-normalized
+  // full-content pass here is redundant work on every entity-linked memory.
+  return compactLine(memory.content, 180);
 }
 
 async function buildHintSnippets(
@@ -741,7 +762,7 @@ async function buildHintSnippets(
       if (!requestedSectionKeys.has(normalizeEntityText(section.key).replace(/\s+/g, "_"))) continue;
       for (const [index, fact] of section.facts.entries()) {
         snippets.push({
-          text: fact,
+          text: compactLine(keyBeforeValueSnippet(section.title || section.key, fact), 180),
           score: mode === "direct" ? 8 : 9,
           kind: "section",
           origin: section.factOrigins?.[index],
@@ -751,7 +772,7 @@ async function buildHintSnippets(
   } else {
     for (const [index, fact] of entry.timelineFacts.entries()) {
       snippets.push({
-        text: fact,
+        text: compactLine(entityAttributedFactSnippet(entry, fact), 180),
         score: mode === "direct" ? 6 : 7,
         kind: "fact",
         origin: entry.timelineFactOrigins?.[index],
@@ -759,7 +780,8 @@ async function buildHintSnippets(
     }
     for (const section of entry.structuredSections) {
       for (const [index, fact] of section.facts.entries()) {
-        const normalizedFact = normalizeEntityText(fact);
+        const keyedFact = keyBeforeValueSnippet(section.title || section.key, fact);
+        const normalizedFact = normalizeEntityText(keyedFact);
         const hasNonAliasQueryOverlap = queryTokens.some((token) =>
           !aliasTokens.has(token) && normalizedFact.includes(token)
         );
@@ -767,7 +789,7 @@ async function buildHintSnippets(
           continue;
         }
         snippets.push({
-          text: fact,
+          text: compactLine(keyedFact, 180),
           score: mode === "direct" ? 6 : 7,
           kind: "fact",
           origin: section.factOrigins?.[index],
@@ -777,7 +799,11 @@ async function buildHintSnippets(
     if (entry.timelineFacts.length === 0 && entry.structuredSections.length === 0) {
       for (const fact of entry.facts) {
         if (!fact.trim()) continue;
-        snippets.push({ text: fact, score: mode === "direct" ? 6 : 7, kind: "fact" });
+        snippets.push({
+          text: compactLine(entityAttributedFactSnippet(entry, fact), 180),
+          score: mode === "direct" ? 6 : 7,
+          kind: "fact",
+        });
       }
     }
   }
@@ -887,7 +913,7 @@ function formatEntityHintSection(
             const text = sanitizeEntityFact(entry.text);
             return text
               ? scoreHintSnippet({
-                text: compactLine(text, 180),
+                text: compactLine(entityAttributedFactSnippet(candidate.entry, text), 180),
                 score: 7,
                 kind: "activity" as const,
                 origin: entry.origin,
@@ -973,34 +999,10 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       options.recentTurns > 0 && options.transcriptEntries.length > 0,
     );
   const earlyMode = prefixedMode ?? (structuralFollowUp ? "follow_up" : null);
-  const persistedIndex = earlyMode
-    ? null
-    : await readCurrentPersistedEntityIndex(
-      options.storage,
-      options.config,
-      options.recallNamespaces,
-      options.namespaceStorage,
-      options.abortSignal,
-    );
-  checkEntityRecallAbort(options.abortSignal);
-  let nativeChunks: NativeKnowledgeChunk[] | undefined;
-  if (
-    !earlyMode &&
-    persistedIndex &&
-    resolveLanguageIndependentExplicitCandidates(persistedIndex, options.query).length === 0
-  ) {
-    nativeChunks = await readNativeChunks(options.config, options.recallNamespaces, options.abortSignal);
-    if (!hasFreshNativeExplicitMention(persistedIndex, nativeChunks, options.query)) {
-      return entityRecallSectionAbsent(options.abortSignal);
-    }
-  }
   const namespaceScoped =
     resolveNamespaceCapabilities(options.config).namespaces &&
     options.namespaceStorage !== undefined &&
     (options.recallNamespaces?.length ?? 0) > 0;
-  if (namespaceScoped) {
-    nativeChunks = await readNativeChunks(options.config, options.recallNamespaces, options.abortSignal);
-  }
   const resolvedStorages = namespaceScoped
     ? await resolveEntityIndexStorages(
       options.storage,
@@ -1009,14 +1011,55 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       options.namespaceStorage,
     )
     : undefined;
-  if (!nativeChunks) {
-    nativeChunks = await readNativeChunks(options.config, options.recallNamespaces, options.abortSignal);
-  }
   const indexStorages = resolvedStorages ?? [options.storage];
+  // The scope key embeds the native-chunk revision. Every path that reached
+  // the index read the chunks anyway (absence check, scoped read, or the
+  // fallback below), so collecting them here adds no work; the read is a
+  // no-op when native knowledge is disabled.
+  const nativeChunks = await readNativeChunks(options.config, options.recallNamespaces, options.abortSignal);
+  checkEntityRecallAbort(options.abortSignal);
+  const scopeKey = entityMentionScopeKey(options.recallNamespaces, indexStorages, nativeEntityIndexRevision(nativeChunks));
+  // A warm slot for this exact scope already holds an index at least as
+  // fresh as the persisted file; run the fast no-candidate absence check on
+  // it instead of rereading the index JSON on every recall (issue #3529).
+  const warmIndex = earlyMode
+    ? undefined
+    : peekWarmEntityMentionIndex<EntityMentionIndex>(scopeKey, () => entityMentionIdentity(indexStorages));
+  if (warmIndex) {
+    noteWarmPersistedMentionIndex(options.storage.dir, () => summarizeEntityIndex(warmIndex), warmIndex);
+  }
+  const persistedIndex = earlyMode || warmIndex
+    ? null
+    : await readCurrentPersistedEntityIndex(
+      options.storage,
+      options.config,
+      options.recallNamespaces,
+      options.namespaceStorage,
+      scopeKey,
+      options.abortSignal,
+    );
+  checkEntityRecallAbort(options.abortSignal);
+  const absenceIndex = warmIndex ?? persistedIndex?.index;
+  if (
+    !earlyMode &&
+    absenceIndex &&
+    resolveLanguageIndependentExplicitCandidates(absenceIndex, options.query).length === 0
+  ) {
+    if (!hasFreshNativeExplicitMention(absenceIndex, nativeChunks, options.query)) {
+      return entityRecallSectionAbsent(options.abortSignal);
+    }
+  }
   const index = await resolveEntityMentionIndex({
-    scopeKey: entityMentionScopeKey(options.recallNamespaces, indexStorages, nativeEntityIndexRevision(nativeChunks)),
+    scopeKey,
     currentIdentity: () => entityMentionIdentity(indexStorages),
     abortSignal: options.abortSignal,
+    // A cold slot (fresh process) may serve the persisted index outright when
+    // its recorded identity still matches live — the file was already parsed
+    // above for the absence check, so no corpus rescan is needed.
+    loadServablePersisted: () =>
+      persistedIndex?.mentionIdentity
+        ? { index: persistedIndex.index, identity: persistedIndex.mentionIdentity }
+        : null,
     buildFull: (signal) => buildEntityMentionIndex(
       options.storage,
       options.config,
@@ -1074,9 +1117,19 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
   const candidateLimit = queryCandidates.length === 0 && mode === "follow_up"
     ? 1
     : options.maxHints;
-  const rankedCandidates = candidates.slice(0, candidateLimit);
+  const gateClaims = resolveCapabilities(options.config).recallConfidenceGate;
+  const topCandidates = candidates.slice(0, candidateLimit);
+  // Compared with `index`, because a rebuild may have finished since this recall was given the old one.
+  const drifted = gateClaims && peekWarmEntityMentionIndex<EntityMentionIndex>(scopeKey, () => entityMentionIdentity(indexStorages)) !== index;
+  const rankedCandidates = drifted
+    ? await withCurrentMemorySnippets(topCandidates, indexStorages, options.abortSignal)
+    : topCandidates;
   const enriched = await Promise.all(
-    rankedCandidates.map(async (candidate) => {
+    rankedCandidates.map(async (ranked) => {
+      const { entry, abstained } = gateClaims
+        ? withReliableClaims(ranked.entry)
+        : { entry: ranked.entry, abstained: false };
+      const candidate = { ...ranked, entry };
       const requestedSectionKeys = new Set(
         resolveRequestedEntitySectionKeys(
           options.query,
@@ -1095,7 +1148,7 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       return {
         candidate,
         snippets,
-        uncertainty: summarizeUncertainty(snippets),
+        uncertainty: abstained ? ENTITY_ABSTENTION : summarizeUncertainty(snippets),
       };
     }),
   );

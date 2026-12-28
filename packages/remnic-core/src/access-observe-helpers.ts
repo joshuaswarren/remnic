@@ -1,4 +1,5 @@
 import { isPreemptedExtraction } from "./abort-error.js";
+import { log } from "./logger.js";
 
 type PendingObservePreparation = {
   cancelled: boolean;
@@ -52,7 +53,6 @@ export function pendingObserveScopeHint(options: {
 type PendingObserveExtraction = {
   promise: Promise<void>;
   running: Promise<void>;
-  controllers: Set<AbortController>;
 };
 
 export class PendingObserveExtractionTracker {
@@ -130,7 +130,13 @@ export class PendingObserveExtractionTracker {
     return `${sessionKey}\u0000${principal ?? ""}\u0000${namespace ?? ""}`;
   }
 
-  track(key: string, extraction: Promise<void>, controller: AbortController): void {
+  track(key: string, extraction: Promise<void>): void {
+    // Each tracked extraction logs its own failure exactly once; a force-flush
+    // preemption is the EXPECTED outcome (the queue logs it at debug, #3797).
+    void extraction.catch((err) => {
+      if (err instanceof Error && isPreemptedExtraction(err)) return;
+      log.error(`access-observe background extraction failed: ${err}`);
+    });
     const previous = this.entries.get(key);
     const promise = previous
       ? Promise.allSettled([previous.promise, extraction]).then((results) => {
@@ -142,67 +148,14 @@ export class PendingObserveExtractionTracker {
           if (rejected) throw rejected.reason;
         })
       : extraction;
-    const controllers = previous?.controllers ?? new Set<AbortController>();
-    controllers.add(controller);
-    const entry = { promise, running: previous?.running ?? extraction, controllers };
+    const entry = { promise, running: previous?.running ?? extraction };
     this.entries.set(key, entry);
-    // Any settle (success OR rejection — preemption is just one rejection
-    // kind) ends the pending entry; leaving a settled failure tracked wedged
-    // the key and kept every controller ever registered for it alive.
-    void promise
-      .then(() => {
-        if (this.entries.get(key) === entry) this.entries.delete(key);
-      })
-      .catch(() => {
-        if (this.entries.get(key) === entry) this.entries.delete(key);
-      });
-  }
-
-  cancelPreparations(sessionKey: string, scopeHint?: string): void {
-    for (const reservation of this.preparations.get(sessionKey) ?? []) {
-      if (
-        scopeHint !== undefined &&
-        reservation.scopeHint !== undefined &&
-        reservation.scopeHint !== scopeHint
-      ) {
-        continue;
-      }
-      reservation.cancelled = true;
-    }
-  }
-
-  cancel(
-    sessionKey: string,
-    principal?: string,
-    namespace?: string,
-    scopeHint?: string,
-    reason?: Error,
-  ): void {
-    for (const reservation of this.preparations.get(sessionKey) ?? []) {
-      if (!preparationMatchesScope(reservation, principal, namespace, scopeHint)) continue;
-      reservation.cancelled = true;
-    }
-
-    this.abortTracked(sessionKey, principal, namespace, reason);
-  }
-
-  private abortTracked(
-    sessionKey: string,
-    principal: string | undefined,
-    namespace: string | undefined,
-    reason?: Error,
-  ): void {
-    for (const [key, entry] of this.entries) {
-      const [entrySessionKey, entryPrincipal, entryNamespace] = key.split("\u0000");
-      if (
-        entrySessionKey !== sessionKey ||
-        (principal !== undefined && entryPrincipal !== (principal ?? "")) ||
-        (namespace !== undefined && entryNamespace !== (namespace ?? ""))
-      ) continue;
-      // Snapshot: an abort listener may track() synchronously; iterating the
-      // shared live set would abort that new admission or never terminate.
-      for (const controller of [...entry.controllers]) controller.abort(reason);
-    }
+    // Any settle (success OR rejection) ends the pending entry; leaving a settled
+    // failure tracked wedged the key. Failures were already logged per extraction.
+    const cleanup = (): void => {
+      if (this.entries.get(key) === entry) this.entries.delete(key);
+    };
+    void promise.then(cleanup, cleanup);
   }
 
   async wait(
@@ -215,45 +168,82 @@ export class PendingObserveExtractionTracker {
     preemptAfterAdmission?: () => void,
   ): Promise<void> {
     const key = this.key(sessionKey, principal, namespace);
-    let cancelled = abortSignal?.aborted === true;
-    const abortTracked = (): void => {
-      cancelled = true;
-      this.cancel(sessionKey, principal, namespace, scopeHint);
+    // COS-825: a dead force-flush caller (abort or deadline) stops only its
+    // own WAIT. The tracked extractions were accepted by other observes and
+    // keep running to completion — stopping must never cancel them.
+    let stopped = abortSignal?.aborted === true;
+    const { promise: stoppedPromise, resolve: stopWaiting } = Promise.withResolvers<void>();
+    const stop = (): void => {
+      if (stopped) return;
+      stopped = true;
+      stopWaiting();
     };
-    registerCancellation?.(abortTracked);
-    abortSignal?.addEventListener("abort", abortTracked, { once: true });
+    let abortHandler: (() => void) | undefined;
+    if (abortSignal) {
+      abortHandler = () => stop();
+      abortSignal.addEventListener("abort", abortHandler, { once: true });
+    }
+    registerCancellation?.(stop);
+    // The outcome is TAGGED at the reaction site: a rejection must reach the
+    // caller even when the tracker's own settle handler deletes the entry
+    // first (a bare `Promise.race` loses that race to the deletion).
+    type SettleOutcome =
+      | { kind: "stopped" }
+      | { kind: "settled" }
+      | { kind: "rejected"; error: unknown };
+    const raceSettle = async (work: Promise<void>): Promise<SettleOutcome> => {
+      try {
+        await Promise.race([work, stoppedPromise]);
+      } catch (error) {
+        return { kind: "rejected", error };
+      }
+      return stopped ? { kind: "stopped" } : { kind: "settled" };
+    };
     try {
-      await this.waitForPreparations(sessionKey, principal, namespace, scopeHint);
-      if (cancelled || abortSignal?.aborted) return;
+      await Promise.race([
+        this.waitForPreparations(sessionKey, principal, namespace, scopeHint),
+        stoppedPromise,
+      ]);
+      if (stopped) return;
       if (preemptAfterAdmission) {
         preemptAfterAdmission();
         const running = this.entries.get(key)?.running;
         if (!running) return;
-        try {
-          await running;
-        } catch (error) {
+        const outcome = await raceSettle(running);
+        if (outcome.kind === "stopped") return;
+        if (outcome.kind === "rejected") {
           if (this.entries.get(key)?.running === running) this.entries.delete(key);
-          if (!(error instanceof Error && isPreemptedExtraction(error))) throw error;
+          if (!(outcome.error instanceof Error && isPreemptedExtraction(outcome.error))) {
+            throw outcome.error;
+          }
         }
         return;
       }
       while (true) {
         const entry = this.entries.get(key);
         if (!entry) return;
-        try {
-          await entry.promise;
-        } catch (error) {
-          if (this.entries.get(key) !== entry) continue;
-          this.entries.delete(key);
-          if (error instanceof Error && isPreemptedExtraction(error)) return;
-          throw error;
+        const outcome = await raceSettle(entry.promise);
+        if (outcome.kind === "stopped") return;
+        if (outcome.kind === "rejected") {
+          if (!(outcome.error instanceof Error && isPreemptedExtraction(outcome.error))) {
+            // A replaced entry means a newer generation owns the wait; a
+            // REMOVED entry means this generation settled — its failure is
+            // ours to surface.
+            if (this.entries.get(key) === undefined) {
+              this.entries.delete(key);
+              throw outcome.error;
+            }
+            continue;
+          }
+          if (this.entries.get(key) === entry) this.entries.delete(key);
+          return;
         }
         if (this.entries.get(key) !== entry) continue;
         this.entries.delete(key);
         return;
       }
     } finally {
-      abortSignal?.removeEventListener("abort", abortTracked);
+      if (abortHandler && abortSignal) abortSignal.removeEventListener("abort", abortHandler);
     }
   }
 }

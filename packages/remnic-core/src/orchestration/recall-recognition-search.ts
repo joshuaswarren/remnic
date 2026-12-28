@@ -93,8 +93,10 @@ export async function fetchQmdMemoryResultsWithRecognitionSwap(
   const recognize = async (recognitionPrompt: string): Promise<string | null | undefined> => {
     const reply = await deps.fastLlmForRerank.chatCompletion(
       [{ role: "user", content: recognitionPrompt }],
-      { operation: "recognition-tier", priority: "recall-critical" },
+      { operation: "recognition-tier", priority: "recall-critical", signal: options.abortSignal },
     );
+    // The local client answers an abort with null, which would read as a failing recognizer and start a vector search.
+    throwIfRecallAborted(options.abortSignal);
     return reply?.content;
   };
 
@@ -107,6 +109,7 @@ export async function fetchQmdMemoryResultsWithRecognitionSwap(
         ...(await hitsFromIds(namespace, storage, index, run.ids)),
       );
     } catch (err) {
+      throwIfRecallAborted(options.abortSignal);
       log.warn(
         `recognition tier degraded to vector search: recognizer failed${
           err instanceof Error ? ` (${err.message})` : ""

@@ -34,7 +34,7 @@ async function makeCoordinator(memoryDir: string): Promise<RecallSearchPipelineC
     temporalSupersessionEnabled: true,
     temporalSupersessionIncludeInRecall: false,
   });
-  assert.equal(config.recallStateViews, false, "parseConfig default must be false");
+  assert.equal(config.recallStateViews, true, "parseConfig default must be true");
   const deps = {
     config,
     storage: {} as StorageManager,

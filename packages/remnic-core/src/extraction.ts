@@ -1,8 +1,10 @@
 import OpenAI from "openai";
 import { isAbortError } from "./abort-error.js";
+import { isAbortedAsrTurn } from "./buffer-turn-helpers.js";
 import { log } from "./logger.js";
 import { delinearize } from "./delinearize.js";
 import { LocalLlmClient } from "./local-llm.js";
+import { extractionModelFor } from "./local-llm-extraction-lane.js";
 import { shouldRunProactivePass } from "./proactive-contention.js";
 import { FallbackLlmClient, fallbackLlmRuntimeContextFromConfig, gatewayTaskChainOptions } from "./fallback-llm.js";
 import { revalidateDependentsViaLlm, type RevalidationFastChatCompletion } from "./orchestration/dependency-revalidation.js";
@@ -38,8 +40,8 @@ import {
 import { applyGroundingWithConnector, headerConnector, renderExtractionConversation, resolveSourceConnector, type ExtractionGroundingContext } from "./source-agent-qualifier.js";
 import { isMemoryCategory } from "./write-envelope.js";
 export { classifyExtractionThrownError, classifyFallbackParseFailure, formatExtractionParseFailureLog } from "./extraction-error-classification.js";
-import { LocalLlmRejectedError, classifyExtractionThrownError, classifyFallbackParseFailure, classifyLocalLlmRejected, formatExtractionParseFailureLog, directInputTooLargeResult, formatDirectInputTooLargeLog, isRequestTooLargeError, localRejectionStatus, type LocalFailureDiag } from "./extraction-error-classification.js";
-import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, looksLikeExtractionResultPayload } from "./extraction-reply-diagnostic.js";
+import { LocalLlmRejectedError, classifyExtractionThrownError, classifyFallbackParseFailure, classifyLocalLlmRejected, downgradePermanentOnTransientAttempt, formatExtractionParseFailureLog, directInputTooLargeResult, formatDirectInputTooLargeLog, isParameterConfigRejection, isRequestTooLargeError, localRejectionStatus, type LocalFailureDiag } from "./extraction-error-classification.js";
+import { buildUnusableReplyDiagnostic, formatUnusableReplyDiagnostic, scanReplyCandidates } from "./extraction-reply-diagnostic.js";
 import { AMBIENT_CAPTURE_PROMPT_SECTION_COMPACT, clampAmbientCaptureConfidence } from "./ambient-provenance.js";
 import {
   CONSOLIDATION_RESPONSE_SCHEMA,
@@ -56,6 +58,7 @@ import {
 import { containsExtractionPlaceholder, extractionAttributes, extractionCueAnchors, extractionText, isPlainRecord } from "./extraction-normalization.js";
 import { applyExtractionSpanMaterialization, bindLocalExtractionPrompt, buildSpanMaterializeTurns, stripUntrustedFactSpans, truncateLocalExtractionConversation, type SpanMaterializeTurn } from "./extraction-span-materialize.js";
 import { extractionProviderJsonSchema, extractionProviderResponseFormat } from "./extraction-span-wire.js";
+import { memoizeExistingEntities, type ExistingEntitiesSource } from "./extraction-entities-source.js";
 import { resolveLocalLlmCapabilities, resolveMemoryLifecycleCapabilities, resolvePipelineProcessingCapabilities, resolveRecallAuxiliaryCapabilities } from "./capabilities.js";
 type ExtractionQuestion = ExtractionResult["questions"][number];
 type ExtractedFactResult = ExtractionResult["facts"][number];
@@ -183,6 +186,9 @@ export class ExtractionEngine {
             config.gatewayAgentId ? ` (agent: ${config.gatewayAgentId})` : " (defaults)"),
       );
     } else if (config.taskModelChain) {
+      // taskModelChain resolves through gateway providers, so it only applies
+      // under modelSource: "gateway". Warn rather than silently ignore it so a
+      // misconfigured plugin-mode setup is visible. Issue #1365 / PR #1370.
       log.warn(
         `taskModelChain is set but modelSource is "${config.modelSource}"; the chain is ignored. ` +
           `Set modelSource: "gateway" to use it for extraction/consolidation/summarization.`,
@@ -202,6 +208,11 @@ export class ExtractionEngine {
     return !this.useGatewayModelSource && this.client !== null;
   }
 
+  /**
+   * Span-mode materialization (issue #2333 Phase B): sibling module, called
+   * after parse and before sanitize/grounding so downstream sees one content
+   * form. Offsets index the exact prompt turn texts and die at materialization.
+   */
   private applySpanMaterialization(
     result: ExtractionResult,
     spanTurns: readonly SpanMaterializeTurn[],
@@ -213,8 +224,13 @@ export class ExtractionEngine {
     );
   }
 
+  /**
+   * Build FallbackLlmOptions with the configured gateway agent ID injected.
+   */
   private withGatewayAgent(options: import("./fallback-llm.js").FallbackLlmOptions): import("./fallback-llm.js").FallbackLlmOptions {
     if (!this.useGatewayModelSource) return options;
+    // Shared resolution (taskModelChain > gatewayAgentId) so every background
+    // task routes identically (gotcha #22). Issue #1365.
     return { ...options, ...gatewayTaskChainOptions(this.config) };
   }
 
@@ -242,6 +258,7 @@ export class ExtractionEngine {
           log.warn(`extraction fact sanitized; violations=${sanitized.violations.join(", ")}`);
         }
         let content = sanitized.text;
+        // De-linearize: resolve coreferences + anchor temporal expressions
         if (resolvePipelineProcessingCapabilities(this.config).delinearize) {
           content = delinearize(content, result.entities, ts);
         }
@@ -794,6 +811,9 @@ export class ExtractionEngine {
       this.config.provenance?.enabled
         ? '- Source quotes: For each fact, include a "quote" field with the EXACT verbatim words from the conversation that support the fact (a contiguous span from a single turn, not a paraphrase). Cap at ~300 chars.'
         : "",
+      // #1578: emit the same event-time guidance as the primary extraction
+      // paths so proactive-recovered facts also carry an optional eventTime.
+      // Returns "" when the bi-temporal gate is off.
       eventTimePromptInstruction(this.config),
       headerConnector(sourceConnector) !== undefined && resolveMemoryLifecycleCapabilities(this.config).extractionScopeClassification
         ? `Tool, command, or CLI-flag instructions tied to the ${sourceConnector} agent are "project" scope; when you recover one, begin the fact with a leading "In ${sourceConnector}, " clause naming that agent (e.g. "In ${sourceConnector}, use the search tool with a repository path.").`
@@ -1022,17 +1042,27 @@ export class ExtractionEngine {
       });
       return detailed.result;
     }
+    if (operation === "consolidation" && !this.client) {
+      log.warn(`gateway consolidation failed: ${detailed.failureReason}`);
+    }
     return null;
   }
 
+  /**
+   * The one funnel every successful extraction path returns through — local
+   * LLM, direct client, and gateway fallback alike. The ambient clamp lives
+   * here so a new path cannot bypass it (issue #2294).
+   */
   private finalizeExtractionResult(
     result: ExtractionResult,
     turns: ReadonlyArray<{
+      role?: BufferTurn["role"];
       content: string;
       sessionKey?: string;
       logicalSessionKey?: string;
       timestamp: string;
       turnFingerprint?: string;
+      capturedFrom?: BufferTurn["capturedFrom"];
     }>,
     sourceConnector?: string,
     ambientCapture = false,
@@ -1044,12 +1074,21 @@ export class ExtractionEngine {
 
   async extract(
     turns: BufferTurn[],
-    existingEntities?: string[],
+    existingEntities?: ExistingEntitiesSource,
     signal?: AbortSignal,
   ): Promise<ExtractionResult> {
     const lifecycleCaps = resolveMemoryLifecycleCapabilities(this.config);
+    // Resolved only when a gateway/direct prompt needs it; the local path
+    // (every call on local-first deployments) never reads the list.
+    const resolveEntities = memoizeExistingEntities(existingEntities);
 
-    const substantiveTurns = turns.filter((t) => t.content.trim().length > 0);
+    // Guard: skip if buffer is empty or all turns are whitespace-only
+    // Aborted speech-to-text turns (Workbooks #272): a partial hypothesis or an
+    // interrupted utterance is real text but not committed speech, so it never
+    // reaches the model — and an all-aborted buffer skips extraction entirely.
+    const substantiveTurns = turns.filter(
+      (t) => t.content.trim().length > 0 && !isAbortedAsrTurn(t),
+    );
     if (substantiveTurns.length === 0) {
       log.debug("extraction skipped — no substantive turns in buffer");
       return { facts: [], profileUpdates: [], entities: [], questions: [] };
@@ -1063,10 +1102,18 @@ export class ExtractionEngine {
           : turn.content,
       }))
       .filter((turn) => turn.content.trim().length > 0);
+    // One derivation over the turns the model sees (boundedTurns) — the same
+    // set the qualifier, grounding source, and telemetry filter use. Carried
+    // to persistence via result.sourceConnector (#2183).
     const resolvedConnector = resolveSourceConnector(boundedTurns);
+    // Ambient-capture provenance (issue #2294): true when any contributing turn
+    // came from an always-on recorder, so the prompt warns about media audio
+    // and the finalize chokepoint clamps high-impact personal facts.
     const ambientCapture = boundedTurns.some(
       (turn) => turn.ambientCapture === true && turn.extractionContextOnly !== true,
     );
+    // The header and qualifier strip/restore are gated on the scope-classification
+    // capability; persistence records resolvedConnector regardless (trusted metadata).
     const sourceConnector = lifecycleCaps.extractionScopeClassification
       ? resolvedConnector
       : undefined;
@@ -1112,6 +1159,7 @@ export class ExtractionEngine {
       };
     }
 
+    // Use the last turn's timestamp for temporal anchoring (more accurate than wall-clock)
     const lastTurnTs = boundedTurns.length > 0 ? new Date(boundedTurns[boundedTurns.length - 1].timestamp) : undefined;
     const messageTimestamp = lastTurnTs && !isNaN(lastTurnTs.getTime()) ? lastTurnTs : undefined;
     const groundingContext: ExtractionGroundingContext = {
@@ -1126,6 +1174,8 @@ export class ExtractionEngine {
     };
 
     const traceId = crypto.randomUUID();
+    // Only emit llm_start for the direct path when a client or local LLM is configured.
+    // Fallback-only deployments skip this to avoid fake spans in Opik.
     const emittedDirectStart = !!(this.shouldUseDirectClient || this.shouldUseLocalLlm);
     if (emittedDirectStart) {
       this.emit({ kind: "llm_start", traceId, model: this.config.model, operation: "extraction", input: conversation });
@@ -1133,32 +1183,38 @@ export class ExtractionEngine {
     let closedDirectTrace = false;
     const startTime = Date.now();
 
+    // --- profiling instrumentation ---
     const extractionTraceId = this.profiler.startTrace("extraction", undefined, {
       model: this.config.model,
       localLlm: resolveLocalLlmCapabilities(this.config).localLlm,
     });
     this.profiler.startSpan("total", extractionTraceId);
-    let primaryExtractorAttempted = false;
+    // True when a primary extractor ran before the gateway fallback: a gateway
+    // "no models" isn't auth_config then (codex review), and a transient
+    // primary attempt makes a terminal-looking refusal inconclusive (#3757).
+    let primaryExtractorAttempted = false, primaryTransientAttemptSeen = false;
     // Direct client refused the request as too large (#3531): report that if the gateway fails too.
     let directInputTooLarge = false;
 
     try {
+    // Try local LLM first if enabled
     if (this.shouldUseLocalLlm) {
       this.profiler.startSpan("local-llm", extractionTraceId);
       primaryExtractorAttempted = true;
+      const localDiag: LocalFailureDiag = {};
       try {
-        const localResult = await this.extractWithLocalLlm(conversation, existingEntities, signal, ambientCapture);
+        const localResult = await this.extractWithLocalLlm(conversation, signal, ambientCapture, localDiag);
         throwIfExtractionAborted(signal);
         if (localResult) {
           const durationMs = Date.now() - startTime;
           this.profiler.endSpan("local-llm", extractionTraceId);
-          this.emit({ kind: "llm_end", traceId, model: this.config.localLlmModel, operation: "extraction", durationMs });
+          this.emit({ kind: "llm_end", traceId, model: extractionModelFor(this.config), operation: "extraction", durationMs });
           log.debug(`extraction: used local LLM — ${localResult.facts.length} facts, ${localResult.entities.length} entities`);
           const localSpanTurns = bindLocalExtractionPrompt(
             conversation,
             boundedTurns,
             this.modelRegistry.calculateContextSizes(
-              this.config.localLlmModel,
+              extractionModelFor(this.config),
               this.config.localLlmMaxContext,
             ).maxInputChars,
             renderedConversation,
@@ -1168,6 +1224,7 @@ export class ExtractionEngine {
           const finalResult = await this.applyProactiveQuestionPass(conversation, grounded, groundingContext, signal);
           return this.finalizeExtractionResult(finalResult, boundedTurns, resolvedConnector, ambientCapture);
         }
+        // Local failed, fall back if allowed
         if (!this.config.localLlmFallback) {
           log.warn("extraction: local LLM failed and fallback disabled");
           return {
@@ -1179,6 +1236,7 @@ export class ExtractionEngine {
             extractionFailureClass: "provider_retryable",
           };
         }
+        primaryTransientAttemptSeen ||= localDiag.sawTransientAttempt === true;
         log.info("extraction: local LLM unavailable, falling back to gateway default AI");
       } catch (err) {
         if (signal?.aborted) throw err;
@@ -1193,17 +1251,20 @@ export class ExtractionEngine {
             extractionFailureClass: err instanceof LocalLlmRejectedError ? classifyLocalLlmRejected(err) : classifyExtractionThrownError(err),
           };
         }
+        primaryTransientAttemptSeen ||= localDiag.sawTransientAttempt === true || (err instanceof LocalLlmRejectedError ? classifyLocalLlmRejected(err) : classifyExtractionThrownError(err)) === "provider_retryable";
         log.info("extraction: local LLM error, falling back to gateway default AI:", err);
       } finally {
+        // End local-llm span if it wasn't ended on the success path
         try { this.profiler.endSpan("local-llm", extractionTraceId); } catch { /* span may already be closed */ }
       }
     }
 
+    // Try direct OpenAI-compatible client (Scryr, OpenRouter, etc.)
     if (this.shouldUseDirectClient) {
       this.profiler.startSpan("direct-client", extractionTraceId);
       primaryExtractorAttempted = true;
       try {
-        const directResult = await this.extractWithDirectClient(conversation, existingEntities, signal, ambientCapture);
+        const directResult = await this.extractWithDirectClient(conversation, resolveEntities, signal, ambientCapture);
         if (directResult) {
           const durationMs = Date.now() - startTime;
           this.profiler.endSpan("direct-client", extractionTraceId);
@@ -1214,6 +1275,7 @@ export class ExtractionEngine {
           const finalResult = await this.applyProactiveQuestionPass(conversation, grounded, groundingContext, signal);
           return this.finalizeExtractionResult(finalResult, boundedTurns, resolvedConnector, ambientCapture);
         }
+        // Emit llm_error for Opik before fallback; a subscriber error must not break it.
         try {
           this.emit({
             kind: "llm_error", traceId, model: this.config.model, operation: "extraction",
@@ -1233,12 +1295,14 @@ export class ExtractionEngine {
         closedDirectTrace = true;
         directInputTooLarge = err instanceof Object && isRequestTooLargeError(err);
         if (directInputTooLarge) log.warn(formatDirectInputTooLargeLog(conversation.length));
+        primaryTransientAttemptSeen ||= classifyExtractionThrownError(err) === "provider_retryable";
         log.info("extraction: direct client failed, falling back to gateway AI:", err);
       } finally {
         try { this.profiler.endSpan("direct-client", extractionTraceId); } catch { /* span may already be closed */ }
       }
     }
 
+    // Close any orphaned direct-path llm_start (e.g., local LLM failed, no direct client)
     if (emittedDirectStart && !closedDirectTrace) {
       try {
         this.emit({
@@ -1248,6 +1312,7 @@ export class ExtractionEngine {
       } catch { /* trace emit must not block fallback */ }
     }
 
+    // Gateway mode: primary path; plugin mode: final fallback — a fresh llm_start gives the gateway call its own trace.
     const fallbackTraceId = crypto.randomUUID();
     const fallbackStartTime = Date.now();
     if (this.useGatewayModelSource) {
@@ -1266,7 +1331,7 @@ export class ExtractionEngine {
         {
           role: "system" as const,
           content:
-            buildExtractionInstructions(this.config, existingEntities, ambientCapture) +
+            buildExtractionInstructions(this.config, await resolveEntities(), ambientCapture, conversation) +
             `\n\nReturn only valid JSON matching this shape. Placeholder text describes field shape only and is never source evidence:\n${extractionResponseShape(this.config.extraction?.spanMode ?? "off")}`,
         },
         { role: "user" as const, content: conversation },
@@ -1331,9 +1396,12 @@ export class ExtractionEngine {
       const fallbackParseFailureClass: ExtractionFailureClass =
         detailed.result === null
           ? detailed.failureReason === "no_models" && primaryExtractorAttempted
-            ? // Gateway had no models, but a local/direct extractor already failed —
+            ? // The root cause is the primary's failure, not gateway auth/config.
               "provider_retryable"
-            : classifyFallbackParseFailure(detailed.failureReason)
+            : // Status-bearing refusals classify via the thrown-error classifier — no unbounded retry (#3757).
+              detailed.failureReason === "http_error" && detailed.httpStatus !== undefined
+              ? classifyExtractionThrownError({ status: detailed.httpStatus, code: detailed.errorClass, transientAttemptSeen: detailed.sawTransientAttempt === true || primaryTransientAttemptSeen })
+              : classifyFallbackParseFailure(detailed.failureReason)
           : "parse_empty";
       if (directInputTooLarge) return directInputTooLargeResult();
       return {
@@ -1358,13 +1426,14 @@ export class ExtractionEngine {
         entities: [],
         questions: [],
         extractionFailure: "fallback_failed",
-        extractionFailureClass: classifyExtractionThrownError(err),
+        extractionFailureClass: downgradePermanentOnTransientAttempt(classifyExtractionThrownError(err), primaryTransientAttemptSeen),
       };
     } finally {
       try { this.profiler.endSpan("gateway-fallback", extractionTraceId); } catch { /* span may already be closed */ }
     }
 
     } finally {
+      // --- profiling: close the total span and trace ---
       this.profiler.endSpan("total", extractionTraceId);
       this.profiler.endTrace(extractionTraceId); // persists to JSONL file
     }
@@ -1376,17 +1445,18 @@ export class ExtractionEngine {
    */
   private async extractWithLocalLlm(
     conversation: string,
-    existingEntities?: string[],
     signal?: AbortSignal,
     ambientCapture = false,
+    diag?: LocalFailureDiag,
   ): Promise<ExtractionResult | null> {
     const lifecycleCaps = resolveMemoryLifecycleCapabilities(this.config);
     log.debug(
-      `extractWithLocalLlm: starting extraction, localLlmEnabled=${this.shouldUseLocalLlm}, model=${this.config.localLlmModel}`,
+      `extractWithLocalLlm: starting extraction, localLlmEnabled=${this.shouldUseLocalLlm}, model=${extractionModelFor(this.config)}`,
     );
 
+    // Get dynamic context sizes based on model capabilities (with optional user override)
     const contextSizes = this.modelRegistry.calculateContextSizes(
-      this.config.localLlmModel,
+      extractionModelFor(this.config),
       this.config.localLlmMaxContext
     );
     log.debug(`Model context: ${contextSizes.description}`);
@@ -1433,7 +1503,7 @@ Conversation:
 ${truncatedConversation}`;
 
     log.debug(`extractWithLocalLlm: calling localLlm.chatCompletion with prompt length ${localPrompt.length}...`);
-    const failureDiag: LocalFailureDiag = {};
+    const failureDiag: LocalFailureDiag = diag ?? {};
     const response = await this.localLlm.chatCompletion(
       [
         { role: "system", content: "You are a memory extraction system. Output valid JSON only." },
@@ -1456,42 +1526,33 @@ ${truncatedConversation}`;
       const rejected = localRejectionStatus(failureDiag);
       if (rejected !== undefined) {
         log.warn(formatUnusableReplyDiagnostic(buildUnusableReplyDiagnostic("", failureDiag.finishReason, 0, contextSizes.maxOutputTokens)));
-        throw new LocalLlmRejectedError(rejected, failureDiag.finishReason); // the endpoint is up and refuses this input
+        throw new LocalLlmRejectedError(rejected, failureDiag.finishReason, rejected === 400 && isParameterConfigRejection(failureDiag.lastError), failureDiag.sawTransientAttempt); // the endpoint is up and refuses this input
       }
       log.debug("extractWithLocalLlm: chatCompletion returned null or empty content");
       return null;
     }
 
     const content = response.content.trim();
+    // Avoid logging model output content by default (may contain user data).
     log.debug(`extractWithLocalLlm: got response content, length=${content.length}`);
 
-    for (const candidate of extractJsonCandidates(content)) {
-      try {
-        log.debug(`extractWithLocalLlm: attempting JSON parse, candidate length=${candidate.length}`);
-        const parsed = JSON.parse(candidate);
-        if (!looksLikeExtractionResultPayload(parsed)) {
-          continue;
-        }
-
-        const result: ExtractionResult = this.normalizeExtractionResultPayload(parsed);
-
-        log.debug(
-          `extractWithLocalLlm: successfully parsed response, facts=${result.facts.length}, entities=${result.entities.length}, profileUpdates=${result.profileUpdates.length}, questions=${result.questions.length}`,
-        );
-        return result;
-      } catch {
-        // keep trying candidates
-      }
+    // Reply-shape rules live in extraction-reply-diagnostic (engine line
+    // ceiling): canonical candidates win, drifted ones are a fallback behind
+    // partial recovery, and an unusable reply keeps the rejection path alive.
+    const outcome = scanReplyCandidates(content, {
+      normalize: (unwrapped) => this.normalizeExtractionResultPayload(unwrapped),
+      extractPartial: (candidateContent) => this.extractPartialFacts(candidateContent),
+      debug: (message) => log.debug(message),
+    });
+    if (outcome.kind === "unusable") {
+      log.warn(
+        formatUnusableReplyDiagnostic(
+          buildUnusableReplyDiagnostic(content, failureDiag.finishReason, outcome.partialFacts, contextSizes.maxOutputTokens),
+        ),
+      );
+      throw new LocalLlmRejectedError(undefined, failureDiag.finishReason); // the endpoint answered and nothing in the answer is usable
     }
-
-    log.debug("extractWithLocalLlm: JSON parse failed, attempting partial extraction...");
-    const partial = this.extractPartialFacts(content);
-    if (partial.facts.length > 0 || partial.entities.length > 0) {
-      log.debug(`extractWithLocalLlm: extracted ${partial.facts.length} partial facts from truncated JSON`);
-      return partial;
-    }
-    log.warn(formatUnusableReplyDiagnostic(buildUnusableReplyDiagnostic(content, failureDiag.finishReason, partial.facts.length, contextSizes.maxOutputTokens)));
-    throw new LocalLlmRejectedError(undefined, failureDiag.finishReason); // the endpoint answered and nothing in the answer is usable
+    return outcome.result;
   }
 
   /**
@@ -1500,7 +1561,7 @@ ${truncatedConversation}`;
    */
   private async extractWithDirectClient(
     conversation: string,
-    existingEntities?: string[],
+    resolveEntities: () => Promise<string[]>,
     signal?: AbortSignal,
     ambientCapture = false,
   ): Promise<ExtractionResult | null> {
@@ -1518,10 +1579,10 @@ ${truncatedConversation}`;
           {
             role: "system",
             content:
-              buildExtractionInstructions(this.config, existingEntities, ambientCapture) +
+              buildExtractionInstructions(this.config, await resolveEntities(), ambientCapture, conversation) +
               `\n\nReturn only valid JSON matching this shape. Placeholder text describes field shape only and is never source evidence:\n${extractionResponseShape(this.config.extraction?.spanMode ?? "off")}`,
           },
-          { role: "user", content: conversation },
+          { role: "user" as const, content: conversation },
         ],
         ...tokenParams,
       },
@@ -1562,6 +1623,7 @@ ${truncatedConversation}`;
     const entities: ExtractionResult["entities"] = [];
 
     try {
+      // Find all complete fact objects (ones with all required fields)
       const factRegex = /\{\s*"category"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([^"]+)"\s*,\s*"confidence"\s*:\s*([0-9.]+)/g;
       let match;
       while ((match = factRegex.exec(jsonStr)) !== null) {
@@ -1575,6 +1637,7 @@ ${truncatedConversation}`;
         });
       }
 
+      // Find all complete entity objects
       const entityRegex = /\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"type"\s*:\s*"([^"]+)"/g;
       while ((match = entityRegex.exec(jsonStr)) !== null) {
         const type = extractionEntityType(match[2]);
@@ -1616,6 +1679,7 @@ ${truncatedConversation}`;
     this.emit({ kind: "llm_start", traceId: cTraceId, model: this.config.model, operation: "consolidation", input: newList });
     const cStartTime = Date.now();
 
+    // Try local LLM first if enabled
     if (this.shouldUseLocalLlm) {
       try {
         const localResult = await this.consolidateWithLocalLlm(newList, existingList, currentProfile);
@@ -1660,10 +1724,10 @@ ${existingList || "(none)"}
 New memories to consolidate:
 ${newList}
 
-Consolidate the new memories against existing ones.`,
+Consolidate the new memories against existing ones. Return only JSON matching this shape:\n${CONSOLIDATION_RESPONSE_SCHEMA}`,
         },
       ],
-      { temperature: 0.3, maxTokens: 4096 },
+      { temperature: 0.3, maxTokens: Math.max(4096, this.config.extractionMaxOutputTokens) },
     );
     if (fallbackResult) {
       log.debug(`consolidation: ${fallbackResult.items.length} decisions via fallback`);
@@ -1674,10 +1738,8 @@ Consolidate the new memories against existing ones.`,
       });
     }
 
-    if (!this.client) {
-      log.warn("consolidation skipped — no OpenAI API key and local LLM failed/disabled");
-      return { items: [], profileUpdates: [], entityUpdates: [] };
-    }
+    // Fall back to OpenAI API
+    if (!this.client) return { items: [], profileUpdates: [], entityUpdates: [] };
 
     try {
       const instructionText = `${buildConsolidationSystemPrompt(this.config)}
@@ -1701,7 +1763,7 @@ ${CONSOLIDATION_RESPONSE_SCHEMA}`;
           { role: "user", content: "Consolidate the new memories against existing ones." },
         ],
         ...(this.config.reasoningEffort !== "none" ? { reasoning_effort: this.config.reasoningEffort } : {}),
-        ...buildChatCompletionTokenLimit(this.config.model, 4096, {
+        ...buildChatCompletionTokenLimit(this.config.model, Math.max(4096, this.config.extractionMaxOutputTokens), {
           assumeOpenAI: this.directClientUsesOpenAiTokenSemantics(),
         }),
       });
@@ -1751,11 +1813,15 @@ ${CONSOLIDATION_RESPONSE_SCHEMA}`;
     }
   }
 
+  /**
+   * Consolidate memories using local LLM.
+   */
   private async consolidateWithLocalLlm(
     newList: string,
     existingList: string,
     currentProfile: string,
   ): Promise<ConsolidationResult | null> {
+    // Get dynamic context sizes
     const contextSizes = this.modelRegistry.calculateContextSizes(
       this.config.localLlmModel,
       this.config.localLlmMaxContext
@@ -1876,6 +1942,7 @@ ${CONSOLIDATION_RESPONSE_SCHEMA}`;
       return profileFallback;
     }
 
+    // Fall back to OpenAI API
     if (!this.client) {
       log.warn("profile consolidation skipped — no OpenAI API key and local LLM failed/disabled");
       return null;
@@ -1944,10 +2011,14 @@ ${PROFILE_CONSOLIDATION_RESPONSE_SCHEMA}`;
     }
   }
 
+  /**
+   * Consolidate profile using local LLM.
+   */
   private async consolidateProfileWithLocalLlm(
     fullProfileContent: string,
     targetLines: number = 50,
   ): Promise<{ consolidatedProfile: string; removedCount: number; summary: string } | null> {
+    // Get dynamic context sizes
     const contextSizes = this.modelRegistry.calculateContextSizes(
       this.config.localLlmModel,
       this.config.localLlmMaxContext
@@ -2150,6 +2221,9 @@ Respond with valid JSON matching this schema:
     }
   }
 
+  /**
+   * Consolidate identity using local LLM.
+   */
   private async consolidateIdentityWithLocalLlm(
     fullIdentityContent: string,
   ): Promise<{ learnedPatterns: string[]; summary: string } | null> {
@@ -2528,6 +2602,7 @@ Respond with valid JSON matching this schema:
 
     const instructionText = await loadDaySummaryPrompt();
 
+    // Append extension footer when extensions are active (#382)
     let extensionsFooter = "";
     try {
       extensionsFooter = await buildExtensionsFooterForSummary(this.config);
@@ -2599,6 +2674,7 @@ Return valid JSON only.` },
       }
     }
 
+    // Direct Responses API fallback (AGENTS.md-compliant: never Chat Completions)
     if (this.shouldUseDirectClient) {
       try {
         const response = await (this.client as any).responses.create({
@@ -2626,6 +2702,9 @@ Return valid JSON only.` },
   }
 
 
+  /**
+   * Summarize a batch of old memories into a compact summary (Phase 4A).
+   */
   async summarizeMemories(
     memories: Array<{ id: string; content: string; category: string; created: string }>,
   ): Promise<MemorySummaryResult | null> {

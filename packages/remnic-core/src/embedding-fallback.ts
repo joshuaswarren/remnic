@@ -12,6 +12,7 @@ import {
   type HostEmbeddingProvider,
   normalizeHostEmbeddingVector,
 } from "./host-embedding-provider.js";
+import { prepareEmbeddingCosine } from "./embedding-cosine.js";
 import {
   EmbeddingIndexFileStore,
   EmbeddingIndexStorageError,
@@ -21,6 +22,7 @@ import {
   type EmbeddingProviderType,
   EmbeddingIndexStoreIo,
 } from "./embedding-index-storage.js";
+import { HnswIndex } from "./hnsw-index.js";
 export {
   EmbeddingIndexCapacityError,
   EmbeddingIndexStorageError,
@@ -175,6 +177,16 @@ export type EmbedMode = "lookup" | "index";
 export class EmbeddingFallback {
   private readonly store: EmbeddingIndexFileStore;
   private loaded: EmbeddingIndexFile | null = null;
+  /**
+   * ANN graphs keyed by loaded-index object identity (issue #3867). The
+   * generation-fence load path materializes a fresh `EmbeddingIndexFile` on
+   * every rebuild, so WeakMap invalidation is automatic — a rebuilt index
+   * simply has no entry.
+   */
+  private readonly annIndexByLoadedIndex = new WeakMap<EmbeddingIndexFile, HnswIndex>();
+  private readonly annIndexDimsByLoadedIndex = new WeakMap<EmbeddingIndexFile, ReadonlySet<number>>();
+  // Updates replace vector arrays; weak keys leave evicted generations collectible.
+  private readonly indexNorms = new WeakMap<readonly number[], number>();
   /** True when the cached index came from a published generation. */
   private loadedFromDisk = false;
   private identityProbe: { stamp: string; identity: EmbeddingIndexIdentity | null } | null = null;
@@ -199,6 +211,30 @@ export class EmbeddingFallback {
 
   async isAvailable(): Promise<boolean> {
     return (await this.resolveProvider()) !== null;
+  }
+
+  /**
+   * Why the configured provider cannot use the index on disk, or null when it
+   * can. Vectors from different models are not comparable, so such an index
+   * gives no results and takes no new entries until it is removed or the
+   * configured model matches it again.
+   */
+  async indexMismatch(): Promise<string | null> {
+    const provider = await this.resolveProvider();
+    if (!provider) return null;
+    const existing = await this.incompatibleIndex(provider);
+    if (!existing || canReplaceIndexIdentity(existing, provider)) return null;
+    return `the index was built with ${existing.provider}/${existing.model}, the configured model is ${provider.type}/${provider.model}`;
+  }
+
+  /**
+   * The index on disk when no configured provider matches it, else null. Needs
+   * no network call, so callers ask before they embed anything.
+   */
+  private async incompatibleIndex(provider: ProviderConfig): Promise<EmbeddingIndexIdentity | null> {
+    const existing = await this.readIndexIdentityFromDisk();
+    if (!existing || sameIndexIdentity(existing, provider)) return null;
+    return (await this.resolveFallbackProviderForIndexIdentity(existing)) ? null : existing;
   }
 
   /**
@@ -287,13 +323,28 @@ export class EmbeddingFallback {
     const provider = await this.resolveProvider();
     if (!provider) return [];
 
-    let queryResult = await this.embedForSearch(query, provider, options);
-    if (!queryResult) return [];
-    let active = queryResult;
-
+    // Recall fails OPEN on index read failures (corrupt/oversized/mixed
+    // generations, unreadable shard dirs): return [] without caching so a
+    // later mutation still revalidates and fails closed (issue #3146).
     try {
+      const incompatible = await this.incompatibleIndex(provider);
+      if (incompatible) {
+        log.debug(
+          `embedding fallback search skipped: query provider ${provider.type}/${provider.model} does not match existing ${incompatible.provider}/${incompatible.model} index`,
+        );
+        return [];
+      }
+
+      const queryResult = await this.embedForSearch(query, provider, options);
+      if (!queryResult) return [];
+      // Effective query embedding: swapped to the disk index's provider
+      // below when the on-disk generation has a different identity. `let` so
+      // the swap reassigns; TS narrowing bound for control flow.
+      let active = queryResult;
       const diskIdentity = await this.readIndexIdentityFromDisk();
       if (diskIdentity && !sameIndexIdentity(diskIdentity, queryResult.provider)) {
+        // The provider swap needs a NETWORK embed: run it OUTSIDE the
+        // generation lock, then re-verify the identity under the lock below.
         const diskProvider = await this.resolveFallbackProviderForIndexIdentity(diskIdentity);
         if (diskProvider) {
           const diskQueryResult = await this.embedForSearch(query, diskProvider, options);
@@ -313,11 +364,17 @@ export class EmbeddingFallback {
         }
       }
 
+      // Cold load only (cache miss): the complete shard enumeration + read
+      // happens under the generation mutation lock so a concurrent swap can
+      // never leave a cached SUBSET of the generation (codex
+      // PRRT_kwDORJXyws6mZ72p). Warm cached searches stay lock-free.
       let index: EmbeddingIndexFile;
       try {
         index = await this.loadIndexUnderGenerationLock(active.provider);
       } catch (err) {
         if (err instanceof EmbeddingGenerationLockUnavailableError) {
+          // Existing read diagnostic, recorded once per failed load; recall
+          // itself fails open.
           await this.store.recordIndexStatusForLoad(
             `generation mutation lock unavailable: ${err instanceof Error ? err.message : String(err)}`,
           );
@@ -333,13 +390,30 @@ export class EmbeddingFallback {
         .map((p) => normalizePathPrefix(p))
         .filter((p): p is string => typeof p === "string");
 
+      // Opt-in ANN path (issue #3867): the in-memory HNSW supplies candidates
+      // that are rescored with the same exact cosine + filters, keeping the
+      // output contract identical. Null → fall back to the exact scan.
+      const { embeddingAnnIndexEnabled } = this.config;
+      if (embeddingAnnIndexEnabled) {
+        const annScored = this.searchAnnIndex(
+          index,
+          ids,
+          active.vector,
+          limit,
+          includePrefix,
+          excludePrefixes,
+        );
+        if (annScored !== null) return annScored;
+      }
+
+      const scoreVector = prepareEmbeddingCosine(active.vector, this.indexNorms);
       const scored = ids
         .map((id) => {
           const entry = index.entries[id];
           return {
             id,
             path: entry.path,
-            score: cosineSimilarity(active.vector, entry.vector),
+            score: scoreVector(entry.vector),
           };
         })
         .filter((r) => {
@@ -368,9 +442,95 @@ export class EmbeddingFallback {
     }
   }
 
+  /**
+   * ANN candidate scan behind `embeddingAnnIndexEnabled` (issue #3867).
+   *
+   * The HNSW graph is cached per loaded-index object via WeakMap, built
+   * lazily on the first ANN-enabled query. Candidates come back oversampled
+   * (ef = max(64, limit*8)), are restored to `entries` key order so score
+   * ties resolve exactly like the exact scan, then rescored with the same
+   * cosine scores and prefix filters. Returns null when the post-filter
+   * candidate set is smaller than `limit` — an ANN miss may have dropped a
+   * true top-k hit, so the caller falls back to the exact scan for that
+   * query.
+   */
+  private searchAnnIndex(
+    index: EmbeddingIndexFile,
+    ids: readonly string[],
+    queryVector: number[],
+    limit: number,
+    includePrefix: string | undefined,
+    excludePrefixes: readonly string[],
+  ): Array<{ id: string; path: string; score: number }> | null {
+    const needed = Math.max(1, limit);
+    // Zero-norm query: every cosine is 0, so the contract is "first `limit`
+    // ids in index order" — only the exact scan can honor it.
+    if (!hasVectorNorm(queryVector)) return null;
+    // The ANN graph L2-normalizes each vector over its FULL length, while
+    // the exact scan scores cosine over the shared prefix — the metrics
+    // agree only when every compared vector shares the query's dimension.
+    // Mixed or mismatched dims fall back to the exact scan.
+    let dims = this.annIndexDimsByLoadedIndex.get(index);
+    if (dims === undefined) {
+      const collected = new Set<number>();
+      for (const entry of Object.values(index.entries)) {
+        collected.add(entry.vector.length);
+      }
+      dims = collected;
+      this.annIndexDimsByLoadedIndex.set(index, dims);
+    }
+    if (dims.size !== 1 || !dims.has(queryVector.length)) return null;
+    let ann = this.annIndexByLoadedIndex.get(index);
+    if (ann === undefined) {
+      ann = HnswIndex.build(index.entries);
+      this.annIndexByLoadedIndex.set(index, ann);
+    }
+    const ef = Math.max(64, needed * 8);
+    const candidates = ann.search(queryVector, Math.min(ids.length, ef), ef);
+    // Restore index order so score ties resolve exactly like the exact scan.
+    candidates.sort((a, b) => a.order - b.order);
+    const scoreVector = prepareEmbeddingCosine(queryVector, this.indexNorms);
+    const scored: Array<{ id: string; path: string; score: number }> = [];
+    for (const c of candidates) {
+      const entry = index.entries[c.id];
+      if (entry === undefined) continue;
+      const score = scoreVector(entry.vector);
+      if (!Number.isFinite(score)) continue;
+      const normalized = normalizeEntryPath(entry.path);
+      if (includePrefix !== undefined && !normalized.startsWith(includePrefix)) continue;
+      let excluded = false;
+      for (const excl of excludePrefixes) {
+        if (normalized.startsWith(excl)) {
+          excluded = true;
+          break;
+        }
+      }
+      if (excluded) continue;
+      scored.push({ id: c.id, path: entry.path, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    if (scored.length < needed) return null;
+    return scored.slice(0, needed);
+  }
+
   async indexFile(memoryId: string, content: string, filePath: string): Promise<void> {
     const provider = await this.resolveProvider();
     if (!provider) return;
+    // An unreadable index is left to the mutation below, which records the
+    // failure and fails closed.
+    const incompatible = await this.incompatibleIndex(provider).catch(() => null);
+    if (incompatible && !canReplaceIndexIdentity(incompatible, provider)) {
+      log.debug(
+        `embedding fallback index update skipped: ${provider.type}/${provider.model} would replace existing ${incompatible.provider}/${incompatible.model} index`,
+      );
+      return;
+    }
+    // Indexing is not on the write-critical path: a newly persisted memory
+    // has already been written to disk by the time we reach this call. Use
+    // the long "index" timeout so slow local embedding backends can still
+    // add the entry to the index. Previously this used the short lookup
+    // budget and silently dropped updates, leaving later dedup lookups
+    // blind to the memory. Related: PR #399 P2.
     const result = await this.embedWithEffectiveProvider(content, provider, {
       mode: "index",
     });
@@ -440,6 +600,10 @@ export class EmbeddingFallback {
           throw err;
         }
       }
+      // A no-op removal (id absent from every candidate index) performs no
+      // save: it must NOT clear a recorded persistence failure, or the
+      // operator console would report an unresolved failure as fixed
+      // without any demonstration that storage is writable (round 6).
       if (saved) await this.store.recordIndexWriteOutcome(null, memoryId);
     });
   }
@@ -451,12 +615,22 @@ export class EmbeddingFallback {
         withEmbeddingGenerationLock(this.generationStateDir, async (section) => {
           this.lockSection = section;
           try {
+            // A peer process may have persisted while this process did not
+            // hold the generation lock: drop any cached index so the
+            // mutation loads the real disk state (codex P1).
             this.loaded = null;
             this.loadedFromDisk = false;
+            // Recover an interrupted replacement BEFORE the mutation's identity
+            // probes and existence checks: a deletion no-op must not skip
+            // persistence while the published generation sits in the rename-gap
+            // backup, and insertions must load the restored vectors rather than
+            // a fresh empty index (issue #3148, codex round 3).
             let recovered = false;
             try {
               recovered = await this.store.recoverIfInterrupted(this.generationFence());
             } catch (err) {
+              // Record the recovery failure durably BEFORE rejecting the
+              // mutation: the write-outcome try below is never reached.
               await this.store.recordIndexWriteOutcome(err).catch(() => undefined);
               throw err;
             }
@@ -469,6 +643,10 @@ export class EmbeddingFallback {
             this.lockSection = null;
           }
         }).catch(async (err) => {
+          // A lock ACQUISITION failure never reaches the mutation closure's
+          // own write-outcome recording. Route it through the existing
+          // durable diagnostic exactly once (codex PRRT_kwDORJXyws6mZ8qS);
+          // in-lock failures were already recorded by the closure.
           if (err instanceof EmbeddingGenerationLockUnavailableError) {
             await this.store.recordIndexWriteOutcome(err, memoryId).catch(() => undefined);
           }
@@ -582,6 +760,8 @@ export class EmbeddingFallback {
         if (options.throwOnTimeout) {
           throw err;
         }
+        // Fail-open: recall-path callers get an empty result rather than an
+        // unhandled rejection that would abort recall entirely.
         log.debug("embedding fallback search: backend unavailable on lookup, returning [] (throwOnTimeout=false)");
         return null;
       }
@@ -603,6 +783,12 @@ export class EmbeddingFallback {
     provider: ProviderConfig,
     options: { mode?: EmbedMode } = {},
   ): Promise<EmbeddingResult | null> {
+    // Bound the fetch so a hung embedding endpoint cannot stall callers.
+    // The lookup path uses a short budget (see DEFAULT_EMBEDDING_LOOKUP_TIMEOUT_MS
+    // docblock) so semantic dedup fails open fast. The index path uses a
+    // much longer budget because slow local backends (CPU embedding models)
+    // otherwise drop index updates and blind later dedup lookups. See
+    // DEFAULT_EMBEDDING_INDEX_TIMEOUT_MS docblock and PR #399 P2 review.
     const mode: EmbedMode = options.mode ?? "lookup";
     const timeoutMs =
       mode === "index"
@@ -636,6 +822,15 @@ export class EmbeddingFallback {
       });
       if (!res.ok) {
         log.debug(`embedding fallback request failed: ${provider.type} ${res.status}`);
+        // Round 11 fix (Finding Ur_J): on the LOOKUP path, a non-2xx response
+        // means the embedding backend is effectively unavailable. Throw the
+        // tagged error so search() (when called with throwOnTimeout) propagates
+        // to decideSemanticDedup's backend_unavailable branch, activating the
+        // per-batch short-circuit. Without this, repeated 429/5xx responses
+        // would silently return [] for every fact in the batch.
+        //
+        // On the INDEX path a non-2xx is non-fatal (the memory is already
+        // persisted; index update can be skipped) — return null there.
         if (mode === "lookup") {
           throw new EmbeddingTimeoutError(
             `embedding backend returned ${res.status} (${provider.type})`,
@@ -651,6 +846,9 @@ export class EmbeddingFallback {
         .filter((n: number) => Number.isFinite(n));
       return normalized.length > 0 ? { provider, vector: normalized } : null;
     } catch (err) {
+      // Round 11 (Finding Ur_J): the !res.ok branch above throws
+      // EmbeddingTimeoutError directly. Re-throw it here so the catch does
+      // not swallow our own intentional signal back into a null return.
       if (isLookupBackendUnavailableError(err)) {
         throw err;
       }
@@ -664,13 +862,36 @@ export class EmbeddingFallback {
         log.warn(
           `embedding fallback fetch timed out after ${timeoutMs}ms (${provider.type}, mode=${mode})`,
         );
+        // Round 9 fix (Finding UZqB): on the LOOKUP path a timeout means the
+        // embedding backend is effectively unavailable — re-throw so that
+        // search() propagates the error to semanticDedupLookup, which lets it
+        // reach decideSemanticDedup's catch block and return
+        // reason="backend_unavailable". Without this, search() would silently
+        // return [] and the per-batch batchBackendUnavailable flag would never
+        // flip, causing subsequent facts in the same batch to each pay a full
+        // timeout roundtrip (N × timeout instead of 1 × timeout).
+        //
+        // On the INDEX path a timeout is not fatal (the memory is already
+        // persisted; index update can be skipped) — return null there so
+        // indexFile() stays non-blocking.
         if (mode === "lookup") {
           throw new EmbeddingTimeoutError(
             `embedding backend timed out after ${timeoutMs}ms (${provider.type})`,
           );
         }
       } else {
+        // Round 12 fix (PR #399 thread PRRT_kwDORJXyws56U6Gi): non-timeout
+        // transport failures (ECONNREFUSED, DNS errors, TLS failures) are just
+        // as fatal as timeouts on the LOOKUP path — the embedding backend is
+        // effectively unreachable. Throw EmbeddingTimeoutError so that
+        // search() (when called with throwOnTimeout:true) propagates the error
+        // to decideSemanticDedup's backend_unavailable branch, activating the
+        // per-batch short-circuit. Without this, each fact in the batch would
+        // pay a full ECONNREFUSED roundtrip and return null → [] → no_candidates,
+        // preventing batchBackendUnavailable from ever being set.
         //
+        // On the INDEX path a transport failure is non-fatal — the memory is
+        // already persisted; index update can be safely skipped.
         if (mode === "lookup") {
           log.warn(
             `embedding fallback transport error on lookup path (${provider.type}): ${err}`,
@@ -743,7 +964,12 @@ export class EmbeddingFallback {
   private async loadIndexUnderGenerationLock(provider: ProviderConfig): Promise<EmbeddingIndexFile> {
     if (this.loaded && this.loadedFromDisk) return this.loaded;
     return await withEmbeddingGenerationLock(this.generationStateDir, async () => {
+      // Another in-process consumer may have warmed the cache while this
+      // call waited on the lock.
       if (this.loaded && this.loadedFromDisk) return this.loaded;
+      // Re-check the on-disk identity UNDER the lock: a peer swap during the
+      // caller's embed means the cold load must fail open, never serve a
+      // mixed generation (codex PRRT_kwDORJXyws6mZ72p).
       const diskIdentity = await this.store.identityFromDisk();
       if (diskIdentity && !sameIndexIdentity(diskIdentity, provider)) {
         throw new EmbeddingIndexStorageError(
@@ -764,6 +990,10 @@ export class EmbeddingFallback {
 
     const layout = await this.store.detectLayout();
     if (layout === "sharded") {
+      // Published generation: shards are the ONLY authoritative state. A
+      // legacy embeddings.json left over by a crash between the atomic
+      // publish and its recovery rename is never merged (single-generation
+      // rule, issue #3146).
       diskIdentity = await this.store.readShardGenerationInto(merged);
     } else if (layout === "legacy") {
       const read = await this.store.readLegacy();
@@ -776,6 +1006,9 @@ export class EmbeddingFallback {
           `refusing to continue from an unreadable embedding index at ${this.store.legacyPath}: ${read.reason}`,
         );
       } else if (read.outcome === "foreign") {
+        // Valid JSON but not an index we recognize (wrong version/shape).
+        // Overwriting it would destroy unknown data, so mutation fails
+        // closed; the file stays in place for recovery.
         await this.store.recordIndexStatusForLoad("unrecognized index format");
         throw new EmbeddingIndexStorageError(
           `refusing to continue from a malformed embedding index at ${this.store.legacyPath} (unrecognized format); file preserved in place`,
@@ -842,6 +1075,10 @@ export class EmbeddingFallback {
     }
     this.loaded = index;
     this.loadedFromDisk = true;
+    // Mutations above edit index.entries in place; any ANN graph cached for
+    // this object is now stale, so the next search rebuilds it.
+    this.annIndexByLoadedIndex.delete(index);
+    this.annIndexDimsByLoadedIndex.delete(index);
     this.identityProbe = {
       stamp: await this.store.identityStamp(),
       identity: { provider: index.provider, model: index.model },
@@ -918,20 +1155,10 @@ function providerFromIndexIdentity(identity: EmbeddingIndexIdentity): ProviderCo
   };
 }
 
-function cosineSimilarity(a: number[], b: number[]): number {
-  const n = Math.min(a.length, b.length);
-  if (n === 0) return 0;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < n; i++) {
-    const av = a[i] ?? 0;
-    const bv = b[i] ?? 0;
-    dot += av * bv;
-    normA += av * av;
-    normB += bv * bv;
+/** Any nonzero component — distinguishes a usable query vector from a zero norm. */
+function hasVectorNorm(v: readonly number[]): boolean {
+  for (const x of v) {
+    if (x !== 0) return true;
   }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  if (denom === 0) return 0;
-  return dot / denom;
+  return false;
 }

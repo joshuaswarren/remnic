@@ -21,7 +21,7 @@ Three discrete steps. None is automated end-to-end today; each writes to a diffe
 3. **Install this package and load it through Codex's plugin system** so the hooks, skills, and `.codex-plugin` manifest are actually active:
 
     ```bash
-    npm install -g @remnic/plugin-codex
+    npm install -g @remnic/plugin-codex@alpha
     ```
 
     Consult Codex's plugin docs for the exact load mechanism your install supports (symlink into `~/.codex/plugins/`, marketplace install, etc.). Until this step runs, the session hooks and skills aren't active and you won't get auto-recall / auto-observe.
@@ -95,19 +95,39 @@ hooks route every recall / observe / compaction call there:
 
 ```bash
 # Point this Codex install at the central daemon on `macstudio` over Tailscale.
-export REMNIC_DAEMON_URL="http://macstudio.tail-XXXX.ts.net:4318"
+# Plain http:// to a non-loopback host is refused by the cleartext gate below —
+# use https:// (daemon TLS or a reverse proxy / tailscale serve).
+export REMNIC_DAEMON_URL="https://macstudio.tail-XXXX.ts.net:4318"
 ```
 
 - `REMNIC_DAEMON_URL` (primary) / `ENGRAM_DAEMON_URL` (legacy alias) — full base
-  URL, e.g. `http://host:4318` or `https://remnic.internal:443`. An explicit
+  URL, e.g. `http://127.0.0.1:4318` or `https://remnic.internal:443`. An explicit
   `http:` / `https:` scheme is required; an HTTPS URL selects the TLS transport
   so daemons behind a reverse proxy work without extra config.
 - `REMNIC_HOST` / `REMNIC_PORT` (and `ENGRAM_*` aliases) — still honored as a
-  backward-compat fallback when no full URL is set. Existing installs and CI
-  that set only the host/port pair keep working unchanged.
+  backward-compat fallback when no full URL is set. They compose an
+  `http://host:port` base URL, so the cleartext gate below applies to them too:
+  a loopback host/port pair keeps working unchanged, while a pair pointing
+  off-machine is gated exactly like an explicit remote `http://` URL. The pair
+  cannot express TLS, so remote installs should set `REMNIC_DAEMON_URL` with
+  `https://` instead.
 - `REMNIC_NAMESPACE` / `ENGRAM_NAMESPACE` — optional. When set, attaches a
   namespace to the compaction flush (parity with `@remnic/plugin-pi`'s
   `config.namespace`). Unset → the daemon resolves the default namespace.
+
+**Cleartext-http gate (hooks only):** unlike the AGY/Devin plugins, this
+plugin ships no MCP proxy — the MCP URL in `~/.codex/config.toml` goes
+straight to Codex, and Remnic does not gate it: a non-loopback MCP host must
+use `https://`, and `REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` does not change the
+MCP URL. The hooks gate themselves: a non-loopback `http://` daemon URL —
+explicit `REMNIC_DAEMON_URL` or composed from `REMNIC_HOST`/`REMNIC_PORT` —
+disables the daemon (recall/observe/flush no-op with an explanatory stderr
+line; the host session still gets `continue: true`) unless
+`REMNIC_MCP_ALLOW_CLEARTEXT_HTTP=1` is set, in which case they warn on stderr
+and proceed. Migration for existing remote-http hook installs, including
+legacy host/port installs pointing off-machine: switch to `https://` or a
+loopback address, or export the opt-in in the host session's environment on a
+trusted network.
 
 The bearer token is resolved in this order:
 

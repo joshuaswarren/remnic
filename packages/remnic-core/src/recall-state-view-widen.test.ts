@@ -51,7 +51,6 @@ test("non-change query is identical (same array reference)", () => {
 
 test("recallStateViews false is identity (same array reference)", () => {
   const input = [CURRENT];
-  assert.equal(widenRecallStateViews(input, CHANGE, {}, [HISTORICAL]), input);
   assert.equal(widenRecallStateViews(input, CHANGE, { recallStateViews: false }, [HISTORICAL]), input);
   assert.equal(applyRecallStateViews(input, CHANGE, { recallStateViews: false }), input);
   assert.equal(input[0]?.stateLabel, undefined);

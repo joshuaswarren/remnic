@@ -1,4 +1,54 @@
 #!/usr/bin/env node
+/**
+ * Release-discipline gate (issue #3032).
+ *
+ * Every merge to `main` publishes to the `alpha` dist-tag; `beta` and `latest`
+ * are promotions of an already-published version (see docs/releases.md). This
+ * gate enforces the mechanical half of that model on a pull request's effective
+ * diff:
+ *
+ *   (a) Changeset stability — a diff that touches a PUBLISHED package must add
+ *       or modify a changeset carrying an exact `Stability: alpha|beta|stable`
+ *       line. Doc-only and CI-only diffs are exempt by path: package
+ *       attribution reuses `inferTouchedPackages` from changeset-stub.mjs, so
+ *       files that map to no published package (docs/, .github/, scripts/,
+ *       tests/, per-package README/AGENTS/CONTRIBUTING/CHANGELOG) require
+ *       nothing. A malformed `Stability:` line is always a violation.
+ *
+ *   (b) Flag registration — a default-off gate NEWLY added to `parseConfig`
+ *       must have an entry in scripts/flag-graduation.json at head.
+ *
+ *   (c) Stability/flag coupling — `Stability: alpha|beta` work must be
+ *       default-off behind a registered flag (the diff adds a new default-off
+ *       gate, or a changeset names an already-registered flag).
+ *       `Stability: stable` must not add a default-off gate.
+ *
+ *   (d) Graduation symmetry — a default FLIP (the gate stops being default-off
+ *       while the key survives in config.ts) whose registry entry still exists
+ *       is a violation, and deleting a registry entry whose flag is STILL
+ *       default-off is a violation. A registry entry whose flag no longer
+ *       appears in config.ts at all is a violation too (the registry never
+ *       outlives the code).
+ *
+ * The freeze line: this gate NEVER evaluates `graduationCriterion` prose.
+ * Whether a criterion is met is a human judgment made at promotion time. The
+ * machinery checks structure only, and stops here.
+ *
+ * Detection scope is honest about its limits: gate discovery is a static scan
+ * of the `parseConfig` body for the default-off BOOLEAN signatures listed in
+ * DEFAULT_OFF_PATTERNS. A default-off enum (a string-valued knob defaulting to
+ * an inert value) is not detected and must be registered by hand.
+ *
+ * Conventions match scripts/lifecycle-matrix/check-coverage.mjs: Node builtins
+ * only, effective-diff aware, git errors fail the gate loudly rather than
+ * passing vacuously.
+ *
+ * Usage:
+ *   node scripts/check-release-discipline.mjs [--repo-root <path>]
+ *                                            [--base <ref>] [--head <ref>]
+ *
+ * Exit codes: 0 = clean, 1 = violations, 2 = the gate could not run.
+ */
 
 import { execFileSync } from "node:child_process";
 import path from "node:path";
@@ -9,24 +59,49 @@ import { inferTouchedPackages } from "./changeset-stub.mjs";
 
 export const CONFIG_PATH = "packages/remnic-core/src/config.ts";
 export const REGISTRY_PATH = "scripts/flag-graduation.json";
+
+/**
+ * Sibling config-parser modules delegated from parseConfig (issue #1990
+ * pattern, e.g. config-search-backend.ts, config-extraction-demand.ts).
+ * Flag-liveness checks treat them as part of the config surface so a flag
+ * that MOVES into a delegated parser does not read as deleted code.
+ */
+const SIBLING_CONFIG_SOURCE_DIR = "packages/remnic-core/src";
+const SIBLING_CONFIG_SOURCE_RE = /(?:^|\/)(?:config-[^/]*|[A-Za-z0-9-]-config)\.ts$/;
 export const STABILITY_LEVELS = Object.freeze(["alpha", "beta", "stable"]);
 
+/** Registry entry fields. Every one is required; none may be empty. */
 const REGISTRY_FIELDS = Object.freeze(["flag", "addedIn", "issue", "graduationCriterion"]);
 
+/** A config key is a plain JS identifier; anything else is a registry error. */
 const FLAG_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
+/**
+ * Default-off gate signatures inside the `parseConfig` body. Each pattern
+ * captures the assigned config key. Quantifiers stay bounded to a single line
+ * and never nest (see scripts/check-regex-safety.mjs).
+ */
 const DEFAULT_OFF_PATTERNS = Object.freeze([
+  // foo: coerceBool(cfg.foo) === true,
   /^\s*([A-Za-z_$][A-Za-z0-9_$]*):\s*coerceBool(?:eanLike)?\([^\n]*\)\s*===\s*true\s*,?\s*$/,
+  // foo: coerceBooleanLike(cfg.foo) ?? false,
   /^\s*([A-Za-z_$][A-Za-z0-9_$]*):\s*coerceBool(?:eanLike)?\([^\n]*\)\s*\?\?\s*false\s*,?\s*$/,
+  // foo: cfg.foo === true,
   /^\s*([A-Za-z_$][A-Za-z0-9_$]*):\s*cfg\.[A-Za-z0-9_$]+\s*===\s*true\s*,?\s*$/,
 ]);
 
 const PARSE_CONFIG_OPENER = "export function parseConfig(";
 
+/** A changeset file the gate reads. `.changeset/README.md` is not one. */
 export function isChangesetFile(filePath) {
   return /^\.changeset\/[^/]+\.md$/.test(filePath) && filePath !== ".changeset/README.md";
 }
 
+/**
+ * Default-off boolean gates declared in the `parseConfig` body, sorted.
+ * Throws when `parseConfig` cannot be located: a silent empty result would let
+ * every flag rule pass vacuously.
+ */
 export function extractDefaultOffGates(source) {
   if (typeof source !== "string") {
     throw new TypeError("extractDefaultOffGates: source must be a string");
@@ -47,29 +122,81 @@ export function extractDefaultOffGates(source) {
     throw new Error(`Could not locate the end of \`parseConfig\` in ${CONFIG_PATH}`);
   }
 
+  return sortUnique(scanDefaultOffPatternLines(lines.slice(start, end)));
+}
+
+/**
+ * Default-off gates across a whole config-surface: parseConfig's body plus
+ * every delegated sibling config parser (whole file — a delegated parser's
+ * returned object keys ARE top-level config keys). Sorting/dedup shared with
+ * {@link extractDefaultOffGates}.
+ */
+export function extractDefaultOffGatesFromSurface(surface) {
+  const gates = new Set(extractDefaultOffGates(surface.primary));
+  // Delegated sibling parsers are small, reviewed files whose wrapped
+  // `key:`/coerce pairs must count as gates (codex round 4). The parseConfig
+  // body keeps the original single-line scan: its long history of wrapped
+  // constructs predates the registry and is tracked separately.
+  for (const source of surface.delegated) {
+    for (const gate of scanDefaultOffPatternLines(joinWrappedKeyLines(source.split("\n")))) {
+      gates.add(gate);
+    }
+  }
+  return sortUnique([...gates]);
+}
+
+function joinWrappedKeyLines(lines) {
+  const joined = [];
+  for (const line of lines) {
+    if (joined.length > 0 && /:\s*$/.test(joined[joined.length - 1]) && /^\s*(?:coerceBool|coerceNumber|coerceBooleanLike|cfg\.)/.test(line)) {
+      joined[joined.length - 1] = `${joined[joined.length - 1]} ${line.trim()}`;
+      continue;
+    }
+    joined.push(line);
+  }
+  return joined;
+}
+
+function scanDefaultOffPatternLines(lines) {
   const found = new Set();
-  for (let index = start; index < end; index += 1) {
+  for (const line of lines) {
     for (const pattern of DEFAULT_OFF_PATTERNS) {
-      const match = lines[index].match(pattern);
+      const match = line.match(pattern);
       if (match) {
         found.add(match[1]);
         break;
       }
     }
   }
-  return [...found].sort(compareStrings);
+  return [...found];
 }
 
+function sortUnique(values) {
+  return [...new Set(values)].sort(compareStrings);
+}
+
+/** Total comparator: -1 / 0 / 1, and 0 for equal values. */
 export function compareStrings(left, right) {
   if (left === right) return 0;
   return left < right ? -1 : 1;
 }
 
+/** True when `name` appears in `source` as a standalone identifier. */
 export function mentionsIdentifier(source, name) {
   if (!FLAG_NAME_RE.test(name)) return false;
   return new RegExp(`\\b${name}\\b`).test(source);
 }
 
+/**
+ * `Stability:` declarations in one changeset body.
+ *
+ * Detection is loose (any line whose first token is `Stability:`, case
+ * insensitive) and acceptance is STRICT: the line must be exactly
+ * `Stability: <level>` with a level from STABILITY_LEVELS. The raw line is
+ * validated as written — never trimmed, case-folded, or otherwise normalized
+ * first, so `Stability:  Beta ` is reported as invalid instead of silently
+ * reinterpreted (AGENTS.md checklist 45).
+ */
 export function parseStabilityDeclarations(text) {
   if (typeof text !== "string") {
     throw new TypeError("parseStabilityDeclarations: text must be a string");
@@ -89,6 +216,12 @@ export function parseStabilityDeclarations(text) {
   return { levels, invalid };
 }
 
+/**
+ * Package names declared in a changeset's frontmatter block (the first
+ * `---` ... `---` pair). Entries look like `"@remnic/core": patch`; quoted
+ * and unquoted names both parse. A file with no frontmatter block returns
+ * an empty list — the shape itself is for the changeset tool to validate.
+ */
 export function parseChangesetPackages(text) {
   const lines = text.split("\n");
   const first = lines[0] && lines[0].endsWith("\r") ? lines[0].slice(0, -1) : lines[0];
@@ -103,6 +236,13 @@ export function parseChangesetPackages(text) {
   return names;
 }
 
+/**
+ * Parse + validate the flag registry. Keys are enumerated with
+ * `Object.getOwnPropertyNames` and read with `Object.hasOwn` so a
+ * non-enumerable or inherited field cannot slip past validation (checklist 46).
+ * Throws on any structural error: a malformed registry must fail the gate, not
+ * shrink it.
+ */
 export function parseRegistry(raw, source = REGISTRY_PATH) {
   const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -142,6 +282,8 @@ export function parseRegistry(raw, source = REGISTRY_PATH) {
     if (typeof entry.graduationCriterion !== "string" || entry.graduationCriterion.length === 0) {
       throw new Error(`${source}: ${flag} "graduationCriterion" must be a non-empty string`);
     }
+    // Reject non-finite and non-integer issue numbers explicitly rather than
+    // letting NaN fall through a comparison (checklist 45).
     if (typeof entry.issue !== "number" || !Number.isInteger(entry.issue) || entry.issue <= 0) {
       throw new Error(`${source}: ${flag} "issue" must be a positive integer, got ${JSON.stringify(entry.issue)}`);
     }
@@ -188,6 +330,7 @@ export function evaluateReleaseDiscipline(input) {
   const violations = [];
   const touched = inferTouchedPackages(changedFiles, packages).published;
 
+  // (a) changeset stability
   const levels = new Set();
   const workspaceNames = new Set(packages.map((pkg) => pkg.name));
   for (const changeset of changesets) {
@@ -219,6 +362,7 @@ export function evaluateReleaseDiscipline(input) {
     );
   }
 
+  // (b) new default-off gates must be registered
   const headGateSet = new Set(headGates);
   const baseGateSet = new Set(baseGates);
   const newGates = headGates.filter((flag) => !baseGateSet.has(flag));
@@ -231,6 +375,7 @@ export function evaluateReleaseDiscipline(input) {
     }
   }
 
+  // (c) stability/flag coupling
   const experimental = levels.has("alpha") || levels.has("beta");
   if (experimental && newGates.length === 0) {
     const named = [...headRegistry.keys()].filter((flag) =>
@@ -244,7 +389,16 @@ export function evaluateReleaseDiscipline(input) {
       );
     }
   }
-  if (levels.has("stable") && newGates.length > 0) {
+  if (
+    levels.has("stable") &&
+    !levels.has("alpha") &&
+    !levels.has("beta") &&
+    newGates.length > 0
+  ) {
+    // A long-lived branch's diff can carry UNRELATED stable changesets merged
+    // from main alongside an alpha declaration for the new gate; that mixed
+    // case is fine (the branch ships experimental). Fire only when the diff
+    // declares stable ALONE while adding default-off gates.
     violations.push(
       `A changeset declares \`Stability: stable\`, but this diff adds default-off gate(s) ` +
         `${newGates.join(", ")}. Stable work ships default-on; ship it as alpha instead, or graduate ` +
@@ -252,6 +406,7 @@ export function evaluateReleaseDiscipline(input) {
     );
   }
 
+  // (d) graduation symmetry
   for (const flag of baseGates) {
     if (headGateSet.has(flag)) continue;
     const stillConfigured = mentionsIdentifier(headConfigSource, flag);
@@ -285,6 +440,9 @@ export function evaluateReleaseDiscipline(input) {
   return violations;
 }
 
+// ---------------------------------------------------------------------------
+// git collection
+// ---------------------------------------------------------------------------
 
 function makeGit(repoRoot) {
   return (args) =>
@@ -296,6 +454,7 @@ function makeGit(repoRoot) {
     });
 }
 
+/** `git show <ref>:<path>`, or null when the path does not exist at that ref. */
 export function showAtRef(git, ref, filePath) {
   try {
     return git(["show", `${ref}:${filePath}`]);
@@ -308,6 +467,11 @@ function normalizePath(filePath) {
   return filePath.split(path.sep).join("/").replace(/^\.\//, "");
 }
 
+/**
+ * Files added/copied/modified/renamed/type-changed between two refs. Deletions
+ * are excluded: a deleted path cannot be read at head, and package attribution
+ * for a removed file would only ever over-require a changeset.
+ */
 export function changedFilesBetween(git, baseRef, headRef) {
   const output = git([
     "diff",
@@ -321,6 +485,11 @@ export function changedFilesBetween(git, baseRef, headRef) {
   return [...new Set(output.split("\0").filter(Boolean).map(normalizePath))].sort(compareStrings);
 }
 
+/**
+ * Workspace packages as they exist AT `ref` (not on disk): a PR that adds a
+ * package must still get its files attributed, and the CI checkout is the base
+ * tree. Mirrors `discoverPackages` in changeset-stub.mjs over git objects.
+ */
 export function discoverPackagesAtRef(git, ref) {
   const listing = git(["ls-tree", "-r", "--name-only", "-z", ref, "--", "packages"]);
   const files = listing.split("\0").filter(Boolean);
@@ -350,22 +519,61 @@ export function discoverPackagesAtRef(git, ref) {
   return packages;
 }
 
+/**
+ * The full config surface at a ref, for flag-LIVENESS checks (identifier
+ * search): config.ts plus every delegated sibling config parser present in
+ * that tree. `null` only when config.ts itself is missing (checked by the
+ * caller, which keeps its existing error).
+ */
+export function collectConfigSources(git, ref) {
+  const surface = collectGateSources(git, ref);
+  if (surface === null) return null;
+  return [surface.primary, ...surface.delegated].join("\n");
+}
+
+/**
+ * The config surface split for gate DETECTION: parseConfig's body only sees
+ * config.ts; delegated siblings are scanned whole (their returned keys are
+ * top-level config keys). `null` only when config.ts itself is missing.
+ */
+export function collectGateSources(git, ref) {
+  const primary = showAtRef(git, ref, CONFIG_PATH);
+  if (primary === null) return null;
+  let delegated = [];
+  try {
+    const listing = git(["ls-tree", "-r", "--name-only", ref, SIBLING_CONFIG_SOURCE_DIR]);
+    delegated = listing
+      .split("\n")
+      .filter((filePath) => filePath !== CONFIG_PATH && SIBLING_CONFIG_SOURCE_RE.test(filePath))
+      .map((filePath) => showAtRef(git, ref, filePath))
+      .filter((source) => source !== null);
+  } catch {
+    delegated = [];
+  }
+  return { primary, delegated };
+}
+
+/** Collect every input `evaluateReleaseDiscipline` needs from git. */
 export function collectFromGit({ repoRoot, baseRef, headRef, git = makeGit(repoRoot) }) {
   const changedFiles = changedFilesBetween(git, baseRef, headRef);
 
-  const headConfigSource = showAtRef(git, headRef, CONFIG_PATH);
+  const headConfigSource = collectConfigSources(git, headRef);
   if (headConfigSource === null) {
     throw new Error(`${CONFIG_PATH} not found at ${headRef}`);
   }
-  const baseConfigSource = showAtRef(git, baseRef, CONFIG_PATH);
+  const baseConfigSource = collectConfigSources(git, baseRef);
   if (baseConfigSource === null) {
     throw new Error(`${CONFIG_PATH} not found at ${baseRef}`);
   }
+  const headGateSources = collectGateSources(git, headRef);
+  const baseGateSources = collectGateSources(git, baseRef);
 
   const headRegistryRaw = showAtRef(git, headRef, REGISTRY_PATH);
   if (headRegistryRaw === null) {
     throw new Error(`${REGISTRY_PATH} not found at ${headRef}`);
   }
+  // A missing registry at base is expected exactly once: the diff that
+  // introduces it. Treat it as empty rather than failing the gate.
   const baseRegistryRaw = showAtRef(git, baseRef, REGISTRY_PATH);
 
   const changesets = [];
@@ -377,6 +585,10 @@ export function collectFromGit({ repoRoot, baseRef, headRef, git = makeGit(repoR
   }
 
   const packages = discoverPackagesAtRef(git, headRef);
+  // The root package is not a `packages/*` workspace member, but its name is a
+  // legitimate changeset target for workspace/tooling-only changes
+  // (.changeset/2774-this-run-ci-defects.md). `dir: "."` never matches a
+  // normalized file path, so package attribution is unchanged.
   const rootManifest = showAtRef(git, headRef, "package.json");
   if (rootManifest !== null) {
     try {
@@ -393,8 +605,8 @@ export function collectFromGit({ repoRoot, baseRef, headRef, git = makeGit(repoR
     changedFiles,
     packages,
     changesets,
-    baseGates: extractDefaultOffGates(baseConfigSource),
-    headGates: extractDefaultOffGates(headConfigSource),
+    baseGates: extractDefaultOffGatesFromSurface(baseGateSources),
+    headGates: extractDefaultOffGatesFromSurface(headGateSources),
     baseRegistry: baseRegistryRaw === null ? new Map() : parseRegistry(baseRegistryRaw),
     headRegistry: parseRegistry(headRegistryRaw),
     headConfigSource,

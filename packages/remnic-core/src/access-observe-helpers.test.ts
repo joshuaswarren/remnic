@@ -2,23 +2,23 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 /**
- * PendingObserveExtractionTracker settle hygiene — issue: `track`'s settle
- * callback only removed the pending entry when the extraction SUCCEEDED or
- * was rejected with a preemption error. Any other rejection (a real
- * extraction failure) left the entry — and its ever-growing `controllers`
- * Set — in the map forever: the next observe for the key chained onto a
- * dead promise and every later `cancel` walked stale controllers.
+ * PendingObserveExtractionTracker settle hygiene + COS-825 wait contract.
  *
- * The fix deletes the entry on ANY settle (fulfillment or rejection) while
- * it is still the current entry. `wait`'s own overlap semantics are
- * unchanged: a flush that overlaps a failing extraction still surfaces the
- * error; only waits that arrive AFTER the extraction settled stop seeing
- * stale failures.
+ * Settle hygiene: `track`'s settle callback removes the pending entry on ANY
+ * settle (fulfillment or rejection) while it is still the current entry, so
+ * a settled failure never wedges the key and overlapping stalled tracks stay
+ * bounded.
+ *
+ * COS-825 wait contract: `wait` observes its caller's abort signal and the
+ * registered cancellation ONLY to stop waiting. A dead force-flush caller
+ * must never cancel the tracked extractions — they were accepted by other
+ * observes and keep running.
  */
 import test from "node:test";
 
 import { preemptedExtractionError } from "./abort-error.js";
 import { PendingObserveExtractionTracker } from "./access-observe-helpers.js";
+import { initLogger, type LoggerBackend } from "./logger.js";
 
 function settle(): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -26,10 +26,20 @@ function settle(): Promise<void> {
   return promise;
 }
 
+function rejectable() {
+  const { promise, reject } = Promise.withResolvers<void>();
+  return { promise, reject };
+}
+
+function stalled(): Promise<void> {
+  const { promise } = Promise.withResolvers<void>();
+  return promise;
+}
+
 test("a settled non-preempted rejection clears the pending entry", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  tracker.track(key, Promise.reject(new Error("extraction failed")), new AbortController());
+  tracker.track(key, Promise.reject(new Error("extraction failed")));
   await settle();
 
   // The entry is gone: the next wait finds nothing pending and returns
@@ -40,7 +50,7 @@ test("a settled non-preempted rejection clears the pending entry", async () => {
 test("a settled success clears the pending entry for the next observe", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  tracker.track(key, Promise.resolve(), new AbortController());
+  tracker.track(key, Promise.resolve());
   await settle();
   await tracker.wait("session-a", "alice", "default");
 });
@@ -48,8 +58,8 @@ test("a settled success clears the pending entry for the next observe", async ()
 test("a chained non-preempted rejection clears the chained entry", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  tracker.track(key, Promise.resolve(), new AbortController());
-  tracker.track(key, Promise.reject(new Error("second failed")), new AbortController());
+  tracker.track(key, Promise.resolve());
+  tracker.track(key, Promise.reject(new Error("second failed")));
   await settle();
   await tracker.wait("session-a", "alice", "default");
 });
@@ -57,7 +67,7 @@ test("a chained non-preempted rejection clears the chained entry", async () => {
 test("a preempted rejection still clears the pending entry", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  tracker.track(key, Promise.reject(preemptedExtractionError()), new AbortController());
+  tracker.track(key, Promise.reject(preemptedExtractionError()));
   await settle();
   await tracker.wait("session-a", "alice", "default");
 });
@@ -65,8 +75,8 @@ test("a preempted rejection still clears the pending entry", async () => {
 test("a wait overlapping a failing extraction still surfaces the error", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  const { promise: extraction, reject } = Promise.withResolvers<void>();
-  tracker.track(key, extraction, new AbortController());
+  const { promise: extraction, reject } = rejectable();
+  tracker.track(key, extraction);
   const waiter = assert.rejects(() => tracker.wait("session-a", "alice", "default"), /extraction failed/);
   await Promise.resolve();
   reject(new Error("extraction failed"));
@@ -74,30 +84,14 @@ test("a wait overlapping a failing extraction still surfaces the error", async (
 });
 
 /**
- * Controller retention — issue: `track` copied every prior controller of the
- * key into a fresh Set per tracked extraction, and never-settling promise
- * chains keep every generation reachable, so overlapping stalled tracks grew
- * quadratically (HeapRepro: ~543MB at 6000 tracks; measured 212.8MB at 4000
- * pre-fix vs 4.2MB with the shared per-key set). The fix reuses one Set per
- * key; `abortTracked` iterates a snapshot so a reentrant `track` fired from
- * an abort listener keeps prior semantics (not aborted by the in-flight
- * pass, iteration terminates).
+ * Heap retention across overlapping stalled tracks (COS-825 follow-up of the
+ * controller-set fix): the tracker keeps ONE merged promise per key, and any
+ * settle deletes the entry, so retained heap stays flat. The child process
+ * with --expose-gc keeps CI free of gc hooks in the main tree.
  */
-function stalled(): Promise<void> {
-  const { promise } = Promise.withResolvers<void>();
-  return promise;
-}
-
-function rejectingAfter(controller: AbortController): Promise<void> {
-  const { promise, reject } = Promise.withResolvers<void>();
-  controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
-  return promise;
-}
-
 // Runs the retention loop in one short-lived child process with --expose-gc,
 // so CI exercises it without exposing gc to the whole test tree. The
-// assertion keeps a wide margin (4.2MB measured post-fix vs 212.8MB pre-fix
-// at the same track count), not a fixed runner heap limit.
+// assertion keeps a wide margin, not a fixed runner heap limit.
 function drain(stream: NodeJS.ReadableStream): Promise<string> {
   return new Promise((resolve) => {
     const chunks: string[] = [];
@@ -122,7 +116,7 @@ gc();
 const before = process.memoryUsage().heapUsed;
 const tracker = new PendingObserveExtractionTracker();
 const key = tracker.key("session-a", "alice", "default");
-for (let i = 0; i < 4000; i++) tracker.track(key, new Promise(() => {}), new AbortController());
+for (let i = 0; i < 4000; i++) tracker.track(key, new Promise(() => {}));
 gc();
 console.log(JSON.stringify(process.memoryUsage().heapUsed - before));`,
       trackerSource,
@@ -144,65 +138,55 @@ test("retained heap stays bounded across overlapping stalled tracks", { timeout:
   const retained = await retainedHeapInChild();
   assert.ok(
     retained < 32 * 1024 * 1024,
-    `retained ${(retained / 1048576).toFixed(1)}MB for 4000 tracks; quadratic controller-set copies keep dead generations alive`,
+    `retained ${(retained / 1048576).toFixed(1)}MB for 4000 tracks; per-key entries must not grow quadratically`,
   );
 });
 
-test("cancel still aborts every distinct controller across overlapping tracks", () => {
+test("wait stops without cancelling tracked extractions when its abort signal fires", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  const controllers = Array.from({ length: 50 }, () => new AbortController());
-  for (const controller of controllers) {
-    tracker.track(key, stalled(), controller);
-  }
-  tracker.cancel("session-a", "alice", "default");
-  for (const controller of controllers) {
-    assert.ok(controller.signal.aborted, "every tracked controller must be aborted");
-  }
+  const { promise: extraction, resolve } = Promise.withResolvers<void>();
+  tracker.track(key, extraction);
+  const abortController = new AbortController();
+  const waiter = tracker.wait("session-a", "alice", "default", abortController.signal);
+  await Promise.resolve();
+  abortController.abort();
+  // Returns promptly — it does NOT wait behind the still-running extraction,
+  // and it does not cancel or settle it (COS-825).
+  await waiter;
+  resolve();
+  await extraction;
+  await settle();
+  // The extraction settled cleanly and the entry cleared: no cancellation
+  // leaked into the accepted work.
+  await tracker.wait("session-a", "alice", "default");
 });
 
-test("a controller admitted by a reentrant track during cancel is not aborted by that pass", () => {
+test("wait stops via the registered cancellation without cancelling tracked extractions", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  const first = new AbortController();
-  const reentrant = new AbortController();
-  first.signal.addEventListener(
-    "abort",
-    () => {
-      tracker.track(key, stalled(), reentrant);
-    },
-    { once: true },
-  );
-  tracker.track(key, stalled(), first);
-  tracker.cancel("session-a", "alice", "default");
-  assert.ok(first.signal.aborted);
-  assert.equal(reentrant.signal.aborted, false, "prior behavior: the in-flight abort pass must not abort later admissions");
-});
-
-test("each key aborts and cleans up in isolation", { timeout: 2000 }, async () => {
-  const tracker = new PendingObserveExtractionTracker();
-  const keyA = tracker.key("session-a", "alice", "default");
-  const keyB = tracker.key("session-b", "bob", "default");
-  const controllerA = new AbortController();
-  const controllerB = new AbortController();
-  tracker.track(keyA, rejectingAfter(controllerA), controllerA);
-  tracker.track(keyB, stalled(), controllerB);
-  tracker.cancel("session-a", "alice", "default");
-  assert.ok(controllerA.signal.aborted);
-  assert.equal(controllerB.signal.aborted, false);
+  const { promise: extraction, resolve } = Promise.withResolvers<void>();
+  tracker.track(key, extraction);
+  // The flush deadline path registers a stop and calls it; nothing else.
+  const { promise: stopRegistered, resolve: resolveStop } = Promise.withResolvers<() => void>();
+  const waiter = tracker.wait("session-a", "alice", "default", undefined, (stop) => resolveStop(stop));
+  const stop = await stopRegistered;
+  stop();
+  await waiter;
+  resolve();
+  await extraction;
   await settle();
   await tracker.wait("session-a", "alice", "default");
 });
 
-test("an aborted chain entry settles once every generation settles and cleans up", { timeout: 2000 }, async () => {
+test("an entry settles once every generation settles and cleans up", { timeout: 2000 }, async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  const first = new AbortController();
-  tracker.track(key, rejectingAfter(first), first);
-  const second = new AbortController();
+  const { promise: first, reject } = rejectable();
+  tracker.track(key, first);
   const { promise: secondExtraction, resolve } = Promise.withResolvers<void>();
-  tracker.track(key, secondExtraction, second);
-  first.abort(preemptedExtractionError());
+  tracker.track(key, secondExtraction);
+  reject(preemptedExtractionError());
   resolve();
   await settle();
   await tracker.wait("session-a", "alice", "default");
@@ -211,18 +195,35 @@ test("an aborted chain entry settles once every generation settles and cleans up
 test("wait surfaces a chained non-preempted rejection", async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  tracker.track(key, Promise.resolve(), new AbortController());
-  tracker.track(key, Promise.reject(new Error("extraction failed")), new AbortController());
+  tracker.track(key, Promise.resolve());
+  tracker.track(key, Promise.reject(new Error("extraction failed")));
   await assert.rejects(tracker.wait("session-a", "alice", "default"), /extraction failed/);
 });
 
 test("a wait overlapping a preempted rejection returns without throwing", { timeout: 2000 }, async () => {
   const tracker = new PendingObserveExtractionTracker();
   const key = tracker.key("session-a", "alice", "default");
-  const controller = new AbortController();
-  tracker.track(key, rejectingAfter(controller), controller);
+  const { promise: extraction, reject } = rejectable();
+  tracker.track(key, extraction);
   const waiter = tracker.wait("session-a", "alice", "default");
   await Promise.resolve();
-  controller.abort(preemptedExtractionError());
+  reject(preemptedExtractionError());
   await waiter;
+});
+
+test("two failed extractions tracked on one key each log exactly once", async () => {
+  const errors: string[] = [];
+  const backend: LoggerBackend = { info: () => {}, warn: () => {}, error: (m) => { errors.push(m); }, debug: () => {} };
+  initLogger(backend, true);
+  const tracker = new PendingObserveExtractionTracker();
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  tracker.track("k", first.promise);
+  tracker.track("k", second.promise);
+  first.reject(new Error("first extraction failed X"));
+  second.reject(new Error("second extraction failed Y"));
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const failures = errors.filter((m) => m.includes("background extraction failed"));
+  assert.deepEqual(failures.map((m) => (m.includes(" X") ? "X" : "Y")).sort(), ["X", "Y"], JSON.stringify(failures));
 });

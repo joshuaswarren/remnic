@@ -195,10 +195,48 @@ function collectSkillFiles(dir: string): string[] {
   return out;
 }
 
-const ALL_SKILL_FILES = [
-  ...collectSkillFiles(CODEX_SKILLS_DIR),
-  ...collectSkillFiles(CLAUDE_CODE_SKILLS_DIR),
+// Codex and its packaged core mirror enable the two write-capable skills
+// for model invocation (#2292). The other clients keep those skills opt-in.
+const skillClients = [
+  { dir: CODEX_SKILLS_DIR, explicitWrites: false },
+  { dir: CORE_PACKAGED_SKILLS_DIR, explicitWrites: false },
+  { dir: CLAUDE_CODE_SKILLS_DIR, explicitWrites: true },
+  { dir: resolve(CORE_PACKAGE_DIR, "../plugin-agy/skills"), explicitWrites: true },
+  { dir: resolve(CORE_PACKAGE_DIR, "../plugin-devin/skills"), explicitWrites: true },
 ];
+
+const ALL_SKILL_FILES = skillClients.flatMap(({ dir }) => collectSkillFiles(dir));
+
+for (const { dir, explicitWrites } of skillClients) {
+  const client = basename(dirname(dir));
+  test(`${client}: skill description sizes and unique trigger phrases`, (t) => {
+    const owners = new Map<string, string>();
+    const duplicates: string[] = [];
+    let total = 0;
+    for (const file of collectSkillFiles(dir)) {
+      const { frontmatter } = parseSkillFile(file);
+      const { name, description } = frontmatter;
+      const size = [...description].length;
+      total += size;
+      t.diagnostic(`${client}/${name}: ${size} description characters`);
+      if (name === "remnic-memory-workflow" || name === "remnic-remember") {
+        assert.equal(frontmatter["disable-model-invocation"], String(explicitWrites), name);
+      }
+
+      // Only quoted examples in the description are routing hints, not the skill body.
+      for (const [, phrase] of description.matchAll(/"([^"]+)"/g)) {
+        const trigger = phrase.trim().toLowerCase().replace(/\s+/g, " ");
+        const owner = owners.get(trigger);
+        if (owner && owner !== name) duplicates.push(`"${trigger}": ${owner} and ${name}`);
+        owners.set(trigger, name);
+      }
+    }
+    t.diagnostic(`${client}: ${total} total description characters`);
+    assert.deepEqual(duplicates, [], `${client}: ${duplicates.join("; ")}`);
+    assert.equal(owners.get("save this for later"), "remnic-remember");
+    assert.equal(owners.get("what do you remember about"), "remnic-recall");
+  });
+}
 
 test("every authored SKILL.md has valid frontmatter", () => {
   assert.ok(ALL_SKILL_FILES.length >= 12, "expected at least 12 SKILL.md files across both plugins");

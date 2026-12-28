@@ -113,3 +113,58 @@ test("hot cache: TTL expires an entry so external edits self-heal (#1902 Codex P
     clearMemoryCache();
   }
 });
+
+// COS-825: per-file stat snapshot so a version-mismatched entry can be
+// validated by metadata instead of a full corpus re-read.
+import { getHotCacheEntry, hotCacheReadStats, promoteHotCacheVersion } from "./memory-cache.js";
+
+const STATS = new Map([["a.md", { mtimeMs: 100, size: 5 }]]);
+
+test("hot cache: stat snapshot round-trips and promotes a patched entry", () => {
+  const dir = "/tmp/remnic-hot-unit-stats";
+  clearMemoryCache();
+  setCachedMemories(dir, [mem("a.md", "first")], 5, "", 0, STATS);
+  const entry = getHotCacheEntry(dir, "");
+  assert.ok(entry, "entry is visible for validation");
+  assert.deepEqual(entry.stats.get("a.md"), { mtimeMs: 100, size: 5 });
+
+  assert.equal(promoteHotCacheVersion(dir, 6, "", { memories: new Map(entry.memories) }), null, "only the checked entry");
+  const promoted = promoteHotCacheVersion(dir, 6, "", entry);
+  assert.ok(promoted, "a patched entry promotes to the current version");
+  assert.deepEqual(promoted.map((m) => m.path), ["a.md"]);
+  assert.ok(getCachedMemories(dir, 6), "after promotion the current version hits");
+  assert.equal(getCachedMemories(dir, 5), null, "the old version no longer hits");
+  clearMemoryCache();
+});
+
+test("hot cache: validation entry is keyId-scoped and absent without stats", () => {
+  const dir = "/tmp/remnic-hot-unit-stats-key";
+  clearMemoryCache();
+  setCachedMemories(dir, [mem("a.md")], 5, "keyA", 0, STATS);
+  assert.equal(getHotCacheEntry(dir, "keyB"), null, "a different key identity never validates");
+  setCachedMemories(dir, [mem("a.md")], 5, "", 0);
+  assert.equal(getHotCacheEntry(dir, ""), null, "an entry stored without stats cannot validate");
+  clearMemoryCache();
+});
+
+test("hot cache: updateCacheOnWrite unvouches only the written path's stamp (never a false pass)", () => {
+  const dir = "/tmp/remnic-hot-unit-stats-patch";
+  clearMemoryCache();
+  const stats = new Map([
+    ["a.md", { mtimeMs: 100, size: 5 }],
+    ["b.md", { mtimeMs: 200, size: 7 }],
+  ]);
+  setCachedMemories(dir, [mem("a.md"), mem("b.md")], 5, "", 0, stats);
+  updateCacheOnWrite(dir, mem("a.md", "rewritten"), "");
+  const entry = getHotCacheEntry(dir, "");
+  assert.ok(entry, "untouched stamps survive so a later scan can reuse unchanged records");
+  assert.equal(entry.stats.has("a.md"), false, "the written path can no longer be vouched by metadata");
+  assert.deepEqual(entry.stats.get("b.md"), { mtimeMs: 200, size: 7 }, "untouched stamps survive");
+  clearMemoryCache();
+});
+
+test("hot cache: read counters track validated hits vs full scans", () => {
+  clearMemoryCache();
+  assert.equal(hotCacheReadStats.validatedHits, 0);
+  assert.equal(hotCacheReadStats.fullScans, 0);
+});

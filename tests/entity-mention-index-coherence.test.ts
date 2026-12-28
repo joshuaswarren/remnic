@@ -320,6 +320,27 @@ test("a newer mention-index revision evicts the previous one for the same store"
   }
 });
 
+test("the scope key binds the stable key fingerprint, not the process-local key id", async () => {
+  const storage = {
+    dir: "/tmp/some-dir",
+    hotCacheKeyId: () => "secure-store:key:1",
+    secureStoreKeyFingerprint: () => "secure-store:sha256:aaa",
+  };
+  // Same process-local id, different key bytes: across a restart both register
+  // as `secure-store:key:1`, so only the fingerprint keeps them distinct.
+  const rotated = { ...storage, secureStoreKeyFingerprint: () => "secure-store:sha256:bbb" };
+  assert.notEqual(
+    entityMentionScopeKey(undefined, [storage], "rev"),
+    entityMentionScopeKey(undefined, [rotated], "rev"),
+  );
+  // A store without the fingerprint hook keeps the legacy key-id binding.
+  const legacy = { dir: "/tmp/some-dir", hotCacheKeyId: () => "secure-store:key:1" };
+  assert.notEqual(
+    entityMentionScopeKey(undefined, [legacy], "rev"),
+    entityMentionScopeKey(undefined, [storage], "rev"),
+  );
+});
+
 test("a cache clear does not keep a stale persisted mention index", async () => {
   const { memoryDir, workspaceDir, config, storage } = await buildHarness("engram-entity-epoch-persist-clear");
   try {

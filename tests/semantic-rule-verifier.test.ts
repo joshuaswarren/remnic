@@ -6,6 +6,8 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runSemanticRuleVerifyCliCommand } from "@remnic/core/cli";
+import { clearMemoryCache } from "@remnic/core/memory-cache";
+import { rebuildMemoryProjection } from "@remnic/core/maintenance/rebuild-memory-projection";
 import { parseConfig } from "@remnic/core/config";
 import { Orchestrator } from "@remnic/core/orchestrator";
 import {
@@ -632,4 +634,189 @@ test("recall injects verified semantic rules only when the verifier flag and rec
     "agent:main"
   );
   assert.equal(disabledContext.includes("## Verified Rules"), false);
+});
+
+test("cold rule cache builds from the projection index without readAllMemories (#15477)", async (t) => {
+  const { memoryDir, storage } = await createSemanticRuleHarness();
+  try {
+    const { ruleMemoryId, sourceMemoryId } = await seedPromotedRule(memoryDir, storage);
+    // Project the corpus so memory_current has the rule + its source episode.
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+
+    // Cold cache: nothing in memory for this dir.
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+
+    const spy = t.mock.method(StorageManager.prototype, "readAllMemories", async () => {
+      throw new Error("readAllMemories must not run on the projection-indexed cold-cache path");
+    });
+
+    const results = await searchVerifiedSemanticRules({
+      memoryDir,
+      query: "What rule says to wait for Cursor before merging?",
+      maxResults: 3,
+    });
+
+    assert.equal(spy.mock.callCount(), 0, "no full-corpus scan");
+    assert.equal(results.length, 1);
+    assert.equal(results[0]?.rule.frontmatter.id, ruleMemoryId);
+    assert.equal(results[0]?.sourceMemoryId, sourceMemoryId);
+    assert.equal(results[0]?.verificationStatus, "verified");
+  } finally {
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a warm rule view is patched on write instead of rescanned (#15477)", async (t) => {
+  const { memoryDir, storage } = await createSemanticRuleHarness();
+  try {
+    const { sourceMemoryId } = await seedPromotedRule(memoryDir, storage);
+    const query = "What rule says to wait for Cursor before merging?";
+    assert.equal((await searchVerifiedSemanticRules({ memoryDir, query, maxResults: 3 })).length, 1);
+
+    // Warm the derived rule view, then write another rule through the store:
+    // the single-file write path patches + re-keys that view instead of
+    // dropping it, so the next recall does not scan the corpus again.
+    const spy = t.mock.method(StorageManager.prototype, "readAllMemories");
+    await storage.writeMemory("rule", "IF the deploy fails THEN roll back before retrying.", {
+      source: "semantic-rule-promotion",
+      sourceMemoryId,
+      confidence: 0.9,
+    });
+    const callsBeforeSearch = spy.mock.callCount();
+    const results = await searchVerifiedSemanticRules({ memoryDir, query, maxResults: 5 });
+    assert.equal(
+      spy.mock.callCount(),
+      callsBeforeSearch,
+      "searchVerifiedSemanticRules must serve the patched rule view without readAllMemories",
+    );
+    assert.ok(
+      results.some((result) => result.rule.content.includes("roll back before retrying")),
+      "the newly written rule is in the patched view",
+    );
+  } finally {
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a cold rule view reads each file once, in parallel, and recalls that miss together share one build", async (t) => {
+  const { memoryDir, storage } = await createSemanticRuleHarness();
+  try {
+    const { ruleMemoryId, sourceMemoryId } = await seedPromotedRule(memoryDir, storage);
+    for (const step of ["roll back", "page the owner", "check the logs", "pause the queue"]) {
+      await storage.writeMemory("rule", `IF the Cursor deploy fails THEN ${step} before retrying.`, {
+        source: "semantic-rule-promotion",
+        sourceMemoryId,
+        confidence: 0.9,
+      });
+    }
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+
+    const read = StorageManager.prototype.readMemoryByPath;
+    const readsByPath = new Map<string, number>();
+    let active = 0;
+    let mostActive = 0;
+    t.mock.method(
+      StorageManager.prototype,
+      "readMemoryByPath",
+      async function (this: StorageManager, filePath: string) {
+        const resolved = path.resolve(filePath);
+        readsByPath.set(resolved, (readsByPath.get(resolved) ?? 0) + 1);
+        active += 1;
+        mostActive = Math.max(mostActive, active);
+        try {
+          await sleep(5);
+          return await read.call(this, filePath);
+        } finally {
+          active -= 1;
+        }
+      },
+    );
+
+    const query = "What rule says to wait for Cursor before merging?";
+    const recalls = await Promise.all(
+      [1, 2, 3].map(() => searchVerifiedSemanticRules({ memoryDir, query, maxResults: 10 })),
+    );
+
+    assert.equal(readsByPath.size, 6, "five rules and their one source memory");
+    assert.deepEqual([...new Set(readsByPath.values())], [1], "no file is read twice");
+    assert.ok(mostActive > 1, "rule files must not be read one after another");
+    for (const results of recalls) {
+      assert.equal(results.length, 5);
+      assert.equal(results[0]?.rule.frontmatter.id, ruleMemoryId);
+    }
+  } finally {
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a failed rule view build is not reused by the next recall", async (t) => {
+  const { memoryDir, storage } = await createSemanticRuleHarness();
+  try {
+    await seedPromotedRule(memoryDir, storage);
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+    const query = "What rule says to wait for Cursor before merging?";
+    // No projection exists, so the build falls back to a full read, which fails once.
+    const spy = t.mock.method(StorageManager.prototype, "readAllMemories", async () => {
+      throw new Error("EIO simulated");
+    });
+    await assert.rejects(searchVerifiedSemanticRules({ memoryDir, query, maxResults: 3 }), /EIO simulated/);
+    spy.mock.restore();
+    assert.equal((await searchVerifiedSemanticRules({ memoryDir, query, maxResults: 3 })).length, 1);
+  } finally {
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a rule view built while memories are being written is still cached", async (t) => {
+  const { memoryDir, storage } = await createSemanticRuleHarness();
+  try {
+    const { sourceMemoryId } = await seedPromotedRule(memoryDir, storage);
+    await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+
+    const read = StorageManager.prototype.readMemoryByPath;
+    let reads = 0;
+    let duringBuild: (() => Promise<void>) | null = async () => {
+      await storage.writeMemory("fact", "The Oslo office handles billing exports.", { source: "test" });
+      await storage.writeMemory("rule", "IF the Cursor deploy fails THEN roll back before retrying.", {
+        source: "semantic-rule-promotion",
+        sourceMemoryId,
+        confidence: 0.9,
+      });
+    };
+    t.mock.method(StorageManager.prototype, "readMemoryByPath", async function (this: StorageManager, filePath: string) {
+      reads += 1;
+      const memory = await read.call(this, filePath);
+      const write = duringBuild;
+      duringBuild = null;
+      await write?.();
+      return memory;
+    });
+
+    const query = "What rule says to wait for Cursor before merging?";
+    await searchVerifiedSemanticRules({ memoryDir, query, maxResults: 5 });
+    assert.equal(duringBuild, null, "the writes landed while the view was being built");
+    const readsForBuild = reads;
+    const results = await searchVerifiedSemanticRules({ memoryDir, query, maxResults: 5 });
+
+    assert.equal(reads, readsForBuild, "the next recall must use the view that was just built");
+    assert.equal(results.length, 2, "and that view includes the rule written during the build");
+  } finally {
+    clearMemoryCache();
+    StorageManager.clearAllStaticCaches();
+    await rm(memoryDir, { recursive: true, force: true });
+  }
 });

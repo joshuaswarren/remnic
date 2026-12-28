@@ -1,4 +1,11 @@
 import type Database from "better-sqlite3";
+import {
+  FTS_BM25_TWO_PASS_SEED_HITS,
+  FTS_NON_WORD,
+  buildSecondPassFtsQuery,
+  extractRareNonQueryTermsFromHitBodies,
+  mergeTwoPassRankedResults,
+} from "./fts-bm25-two-pass.js";
 import { log } from "../logger.js";
 import {
   type LcmMessagePartInput,
@@ -54,6 +61,54 @@ export const estimateTokens = estimateTokenCount;
 
 const PUBLIC_LCM_SEARCH_LIMIT = 100;
 
+// ORDER BY the FTS5 rank column sorts every archive-wide match before the
+// session filter. Score only in-session hits instead, using the same global
+// BM25 statistics and rowid order for ties. Keep one MATCH cursor so SQLite
+// doesn't restart the FTS query for each message in the session.
+const SESSION_FTS_TOP_HITS = `
+  FROM lcm_messages_fts f
+  CROSS JOIN lcm_messages m ON m.id = f.rowid
+  WHERE lcm_messages_fts MATCH ?
+    AND m.session_id = ?
+  ORDER BY rank, f.rowid
+  LIMIT ?
+`;
+
+/**
+ * The restart-resume walk visits every archived chat, one id at a time. It runs on the main thread at LCM init,
+ * so each step has to be short: one seek finds the following id, one seek finds where its depth-0 summaries end,
+ * and one bounded range read counts the turns past that end. All three use covering indexes. A single statement
+ * over all chats read the whole message index instead: 187 s on a 25 GB archive with 10M messages, during which
+ * the server answered nothing. Result sets are pinned against the original statement in lcm-scan-cost.test.ts.
+ */
+export const FIRST_SESSION_SQL = "SELECT MIN(session_id) AS session_id FROM lcm_messages";
+export const FOLLOWING_SESSION_SQL = "SELECT MIN(session_id) AS session_id FROM lcm_messages WHERE session_id > ?";
+/** Bound in order: session id, session id, limit. Counts at most `limit` turns. */
+export const UNSUMMARIZED_TAIL_SQL = `
+  SELECT COUNT(*) AS n FROM (
+    SELECT 1 FROM lcm_messages
+    WHERE session_id = ?
+      AND turn_index > COALESCE((SELECT MAX(msg_end) FROM lcm_summary_nodes WHERE session_id = ? AND depth = 0), -1)
+    LIMIT ?
+  )
+`;
+
+/**
+ * Archive insert statements are prepared once per LcmArchive and reused for
+ * every append. Before this change each appendMessage compiled the message
+ * and FTS inserts again, so a 10k-message ingest ran 20k SQL compiles inside
+ * its transaction. Prepare counts are pinned in lcm-append-prepared.test.ts.
+ */
+export const INSERT_MESSAGE_SQL = `
+  INSERT INTO lcm_messages (session_id, turn_index, role, content, token_count, created_at, metadata)
+  VALUES (?, ?, ?, ?, ?, ?, ?)
+`;
+export const INSERT_MESSAGE_FTS_SQL = "INSERT INTO lcm_messages_fts (rowid, content) VALUES (?, ?)";
+export const INSERT_MESSAGE_PART_SQL = `
+  INSERT INTO lcm_message_parts (message_id, ordinal, kind, payload, tool_name, file_path, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?)
+`;
+
 function normalizeSearchLimit(limit: number, fallback = 10, max = PUBLIC_LCM_SEARCH_LIMIT): number {
   if (typeof limit !== "number" || !Number.isFinite(limit)) return fallback;
   const normalized = Math.floor(limit);
@@ -65,9 +120,53 @@ function escapeSqlLike(value: string): string {
   return value.replace(/[\\%_]/g, (match) => `\\${match}`);
 }
 
+const STRUCTURED_SEARCH_CACHE_LIMIT = 32;
+
 export class LcmArchive {
+  private stmtInsertMessage?: Database.Statement<unknown[]>;
+  private stmtInsertMessageFts?: Database.Statement<unknown[]>;
+  private stmtInsertMessagePart?: Database.Statement<unknown[]>;
+  private readonly stmtCache = new Map<string, Database.Statement<unknown[]>>();
+  private readonly structuredSearchCache = new Map<string, Database.Statement<unknown[]>>();
+
   constructor(private readonly db: Database.Database) {}
 
+  /**
+   * Compile a statement once per archive, keyed by its SQL text, the same way
+   * the insert path reuses its three statements. Every read below used to
+   * prepare on every call: a search compiled its snippet/content statement
+   * again per pass plus the seed-body lookup, and the session bookkeeping
+   * queries re-compiled on every engine turn.
+   */
+  private prepared(sql: string): Database.Statement<unknown[]> {
+    let stmt = this.stmtCache.get(sql);
+    if (stmt === undefined) {
+      stmt = this.db.prepare(sql);
+      this.stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  }
+
+  /** Dynamic SQL shapes have their own LRU so churn cannot evict fixed queries. */
+  private preparedStructuredSearch(sql: string): Database.Statement<unknown[]> {
+    const cache = this.structuredSearchCache;
+    const cached = cache.get(sql);
+    if (cached !== undefined) {
+      cache.delete(sql);
+      cache.set(sql, cached);
+      return cached;
+    }
+
+    const stmt = this.db.prepare(sql);
+    if (cache.size >= STRUCTURED_SEARCH_CACHE_LIMIT) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+    cache.set(sql, stmt);
+    return stmt;
+  }
+
+  /** Append a message to the archive. Returns the row id. */
   appendMessage(
     sessionId: string,
     turnIndex: number,
@@ -80,24 +179,25 @@ export class LcmArchive {
     const now = new Date().toISOString();
     const metaJson = metadata ? JSON.stringify(metadata) : null;
 
-    const stmt = this.db.prepare(`
-      INSERT INTO lcm_messages (session_id, turn_index, role, content, token_count, created_at, metadata)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    const result = stmt.run(sessionId, turnIndex, role, content, tokenCount, now, metaJson);
-    const rowId = Number(result.lastInsertRowid);
+    // One commit covers the message, its FTS row and its parts; inside
+    // appendMessages' transaction this is a savepoint, not an extra commit.
+    return this.db.transaction(() => {
+      const stmt = (this.stmtInsertMessage ??= this.db.prepare(INSERT_MESSAGE_SQL));
+      const result = stmt.run(sessionId, turnIndex, role, content, tokenCount, now, metaJson);
+      const rowId = Number(result.lastInsertRowid);
 
-    this.db
-      .prepare("INSERT INTO lcm_messages_fts (rowid, content) VALUES (?, ?)")
-      .run(rowId, content);
+      // Keep FTS in sync
+      (this.stmtInsertMessageFts ??= this.db.prepare(INSERT_MESSAGE_FTS_SQL)).run(rowId, content);
 
-    if (parts && parts.length > 0) {
-      this.insertMessageParts(rowId, parts, now);
-    }
+      if (parts && parts.length > 0) {
+        this.insertMessageParts(rowId, parts, now);
+      }
 
-    return rowId;
+      return rowId;
+    })();
   }
 
+  /** Append multiple messages in a single transaction. */
   appendMessages(
     sessionId: string,
     messages: Array<{
@@ -114,6 +214,8 @@ export class LcmArchive {
     if (messages.length === 0) return;
     const captureMessageParts = options.messagePartsEnabled !== false;
 
+    // better-sqlite3 uses a savepoint when the caller already holds a
+    // transaction, so this batch stays atomic without releasing its lock.
     const txn = this.db.transaction(() => {
       for (const msg of messages) {
         const explicitParts =
@@ -146,10 +248,7 @@ export class LcmArchive {
     fallbackCreatedAt: string,
   ): void {
     if (parts.length === 0) return;
-    const stmt = this.db.prepare(`
-      INSERT INTO lcm_message_parts (message_id, ordinal, kind, payload, tool_name, file_path, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
+    const stmt = (this.stmtInsertMessagePart ??= this.db.prepare(INSERT_MESSAGE_PART_SQL));
     for (let index = 0; index < parts.length; index += 1) {
       const part = parts[index]!;
       const rawPart = part as unknown as Record<string, unknown>;
@@ -170,53 +269,54 @@ export class LcmArchive {
 
   /** Get the highest turn_index for a session, or -1 if none. */
   getMaxTurnIndex(sessionId: string): number {
-    const row = this.db
-      .prepare("SELECT MAX(turn_index) as max_turn FROM lcm_messages WHERE session_id = ?")
-      .get(sessionId) as { max_turn: number | null } | undefined;
+    // SAFETY: MAX over one session's rows returns one row whose `max_turn` is NULL when none match.
+    const row = this.prepared(
+      "SELECT MAX(turn_index) as max_turn FROM lcm_messages WHERE session_id = ?",
+    ).get(sessionId) as { max_turn: number | null } | undefined;
     return row?.max_turn ?? -1;
   }
 
   /** Retrieve messages in a turn range (inclusive). */
   getMessages(sessionId: string, fromTurn: number, toTurn: number): LcmMessage[] {
-    return this.db
-      .prepare(
-        "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index >= ? AND turn_index <= ? ORDER BY turn_index",
-      )
-      .all(sessionId, fromTurn, toTurn) as LcmMessage[];
+    // SAFETY: SELECT * over lcm_messages reads back exactly the LcmMessage column set.
+    return this.prepared(
+      "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index >= ? AND turn_index <= ? ORDER BY turn_index",
+    ).all(sessionId, fromTurn, toTurn) as LcmMessage[];
   }
 
   /** Highest turn index covered by a leaf summary (-1 when none exist). */
   private lastLeafSummaryEnd(sessionId: string): number {
-    const row = this.db
-      .prepare(
-        "SELECT MAX(msg_end) as last_end FROM lcm_summary_nodes WHERE session_id = ? AND depth = 0",
-      )
-      .get(sessionId) as { last_end: number | null } | undefined;
+    // SAFETY: the query returns exactly one aggregate column, `last_end`.
+    const row = this.prepared(
+      "SELECT MAX(msg_end) as last_end FROM lcm_summary_nodes WHERE session_id = ? AND depth = 0",
+    ).get(sessionId) as { last_end: number | null } | undefined;
     return row?.last_end ?? -1;
   }
 
+  /** Retrieve unsummarized messages (after last leaf summary), optionally bounded. */
   getUnsummarizedMessages(sessionId: string, limit?: number): LcmMessage[] {
     const lastSummarized = this.lastLeafSummaryEnd(sessionId);
     if (limit !== undefined && limit <= 0) return [];
 
-    const stmt = this.db.prepare(
+    const stmt = this.prepared(
       limit === undefined
-        ? "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index"
-        : "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index LIMIT ?",
+        ? "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index, id"
+        : "SELECT * FROM lcm_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index, id LIMIT ?",
     );
+    // SAFETY: the statement selects the lcm_messages row shape.
     const rows = (
       limit === undefined ? stmt.all(sessionId, lastSummarized) : stmt.all(sessionId, lastSummarized, limit)
     ) as LcmMessage[];
     return rows;
   }
 
+  /** Count archived turns that no leaf summary covers yet. */
   countUnsummarizedMessages(sessionId: string): number {
     const lastSummarized = this.lastLeafSummaryEnd(sessionId);
-    const row = this.db
-      .prepare(
-        "SELECT COUNT(*) as n FROM lcm_messages WHERE session_id = ? AND turn_index > ?",
-      )
-      .get(sessionId, lastSummarized) as { n: number };
+    // SAFETY: the query returns exactly one aggregate column, `n`.
+    const row = this.prepared(
+      "SELECT COUNT(*) as n FROM lcm_messages WHERE session_id = ? AND turn_index > ?",
+    ).get(sessionId, lastSummarized) as { n: number };
     return row.n;
   }
 
@@ -226,88 +326,60 @@ export class LcmArchive {
    * work after a restart.
    */
   listSessionsWithUnsummarizedTurns(minTurns: number): string[] {
-    if (minTurns <= 0) return [];
-    const rows = this.db
-      .prepare(
-        `
-        SELECT m.session_id AS session_id
-        FROM lcm_messages m
-        LEFT JOIN (
-          SELECT session_id, MAX(msg_end) AS last_end
-          FROM lcm_summary_nodes
-          WHERE depth = 0
-          GROUP BY session_id
-        ) leaves ON leaves.session_id = m.session_id
-        WHERE m.turn_index > COALESCE(leaves.last_end, -1)
-        GROUP BY m.session_id
-        HAVING COUNT(*) >= ?
-      `,
-      )
-      .all(minTurns) as Array<{ session_id: string }>;
-    return rows.map((row) => row.session_id);
+    return [...this.walkUnsummarizedSessions(minTurns)].filter((sessionId) => sessionId !== null);
   }
 
+  /**
+   * The same sessions as a walk: one step per archived session, `null` for a session with too few turns.
+   * No statement stays open between steps, so the caller may pause for as long as it likes.
+   */
+  *walkUnsummarizedSessions(minTurns: number): Generator<string | null, void, void> {
+    // SQLite takes only whole numbers as LIMIT. A session has "at least 2.5" turns when it has 3.
+    const needed = Math.ceil(minTurns);
+    if (!Number.isSafeInteger(needed) || needed <= 0) return;
+    const following = this.prepared(FOLLOWING_SESSION_SQL);
+    const tail = this.prepared(UNSUMMARIZED_TAIL_SQL);
+    // SAFETY: both statements return one row with a nullable `session_id` (MIN over no rows is NULL).
+    let row = this.prepared(FIRST_SESSION_SQL).get() as { session_id: string | null };
+    while (row.session_id !== null) {
+      const sessionId = row.session_id;
+      // SAFETY: COUNT(*) always returns one numeric row.
+      const { n } = tail.get(sessionId, sessionId, needed) as { n: number };
+      yield n >= needed ? sessionId : null;
+      // SAFETY: MIN always returns one row, with NULL when no id follows.
+      row = following.get(sessionId) as { session_id: string | null };
+    }
+  }
+
+  /** Full-text search across all messages. */
   search(query: string, limit: number, sessionId?: string, sessionPrefix?: string): LcmSearchResult[] {
     try {
-      const ftsQuery = sanitizeFtsQuery(query);
+      const { match: ftsQuery, contentWords } = analyzeFtsQuery(query);
       if (!ftsQuery) return [];
       const cappedLimit = normalizeSearchLimit(limit);
       if (cappedLimit === 0) return [];
 
-      let sql: string;
-      const params: unknown[] = [ftsQuery];
+      const queryTermsLower = new Set(contentWords);
+      const firstPassLimit = Math.min(
+        PUBLIC_LCM_SEARCH_LIMIT,
+        Math.max(cappedLimit, FTS_BM25_TWO_PASS_SEED_HITS),
+      );
+      const rows = this.queryFtsSnippetRows(ftsQuery, firstPassLimit, sessionId, sessionPrefix);
+      const { rows: merged } = this.applyBm25SecondPass(
+        rows,
+        queryTermsLower,
+        cappedLimit,
+        sessionId,
+        sessionPrefix,
+        (expansionQuery, passLimit) => this.queryFtsSnippetRows(expansionQuery, passLimit, sessionId, sessionPrefix),
+      );
 
-      if (sessionId) {
-        sql = `
-          SELECT m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-            AND m.session_id = ?
-          ORDER BY rank
-          LIMIT ?
-        `;
-        params.push(sessionId, cappedLimit);
-      } else if (sessionPrefix) {
-        sql = `
-          SELECT m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-            AND m.session_id LIKE ? ESCAPE '\\'
-          ORDER BY rank
-          LIMIT ?
-        `;
-        params.push(`${escapeSqlLike(sessionPrefix)}%`, cappedLimit);
-      } else {
-        sql = `
-          SELECT m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-          ORDER BY rank
-          LIMIT ?
-        `;
-        params.push(cappedLimit);
-      }
-
-      const rows = this.db.prepare(sql).all(...params) as Array<{
-        turn_index: number;
-        role: string;
-        snippet: string;
-        session_id: string;
-        rank: number;
-      }>;
-
-      return rows.map((r) => ({
+      return merged.map((r) => ({
         turn_index: r.turn_index,
         role: r.role,
         snippet: r.snippet,
         session_id: r.session_id,
-        score: -r.rank, // FTS5 rank is negative; negate for ascending score
+        score: -r.rank,
       }));
     } catch (err) {
       log.debug(`LCM FTS search error: ${err}`);
@@ -322,29 +394,18 @@ export class LcmArchive {
    */
   searchWithContent(query: string, limit: number, sessionId?: string, excerptChars = 1000, sessionPrefix?: string): LcmSearchWithContentResult[] {
     try {
-      const ftsQuery = sanitizeFtsQuery(query);
+      const { match: ftsQuery, contentWords: queryWords } = analyzeFtsQuery(query);
       if (!ftsQuery) return [];
       const cappedLimit = normalizeSearchLimit(limit);
       if (cappedLimit === 0) return [];
-
-      const queryWords = query
-        .replace(/[^\w\s]/g, " ")
-        .split(/\s+/)
-        .filter((w) => w.length > 1 && !STOPWORDS.has(w.toLowerCase()))
-        .map((w) => w.toLowerCase());
 
       let sql: string;
       const params: unknown[] = [ftsQuery];
 
       if (sessionId) {
         sql = `
-          SELECT m.id, m.turn_index, m.role, m.content, m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-            AND m.session_id = ?
-          ORDER BY rank
-          LIMIT ?
+          SELECT m.id, m.turn_index, m.role, m.content, m.session_id, bm25(lcm_messages_fts) AS rank
+          ${SESSION_FTS_TOP_HITS}
         `;
         params.push(sessionId, cappedLimit);
       } else if (sessionPrefix) {
@@ -370,7 +431,13 @@ export class LcmArchive {
         params.push(cappedLimit);
       }
 
-      const rows = this.db.prepare(sql).all(...params) as Array<{
+      const firstPassLimit = Math.min(
+        PUBLIC_LCM_SEARCH_LIMIT,
+        Math.max(cappedLimit, FTS_BM25_TWO_PASS_SEED_HITS),
+      );
+      params[params.length - 1] = firstPassLimit;
+      // SAFETY: each SELECT branch above projects `id, turn_index, role, content, session_id, rank`.
+      const rows = this.prepared(sql).all(...params) as Array<{
         id: number;
         turn_index: number;
         role: string;
@@ -379,16 +446,32 @@ export class LcmArchive {
         rank: number;
       }>;
 
+      const queryTermsLower = new Set(queryWords);
+      const { rows: merged, expansionTerms } = this.applyBm25SecondPass(
+        rows,
+        queryTermsLower,
+        cappedLimit,
+        sessionId,
+        sessionPrefix,
+        (expansionQuery, passLimit) => {
+          const expansionParams = [expansionQuery, ...params.slice(1, -1), passLimit];
+          // SAFETY: expansion reuses the first-pass SELECT shape on lcm_messages rows.
+          return this.prepared(sql).all(...expansionParams) as typeof rows;
+        },
+      );
+
       const seen = new Set<number>();
       const results: LcmSearchWithContentResult[] = [];
-      for (const r of rows) {
+      for (const r of merged) {
         if (seen.has(r.id)) continue;
         seen.add(r.id);
         results.push({
           id: r.id,
           turn_index: r.turn_index,
           role: r.role,
-          content: extractExcerpt(r.content, queryWords, excerptChars),
+          // Expansion-only hits may contain no original query word; window on
+          // the expansion terms that actually matched the document instead.
+          content: extractExcerpt(r.content, queryWords, excerptChars, expansionTerms),
           session_id: r.session_id,
           score: -r.rank,
         });
@@ -398,6 +481,88 @@ export class LcmArchive {
       log.debug(`LCM FTS searchWithContent error: ${err}`);
       return [];
     }
+  }
+
+  private queryFtsSnippetRows(
+    ftsQuery: string,
+    limit: number,
+    sessionId?: string,
+    sessionPrefix?: string,
+  ): FtsSnippetRow[] {
+    let sql: string;
+    const params: unknown[] = [ftsQuery];
+
+    if (sessionId) {
+      sql = `
+          SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
+                 m.session_id, bm25(lcm_messages_fts) AS rank
+          ${SESSION_FTS_TOP_HITS}
+        `;
+      params.push(sessionId, limit);
+    } else if (sessionPrefix) {
+      sql = `
+          SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
+                 m.session_id, rank
+          FROM lcm_messages_fts f
+          JOIN lcm_messages m ON m.id = f.rowid
+          WHERE lcm_messages_fts MATCH ?
+            AND m.session_id LIKE ? ESCAPE '\\'
+          ORDER BY rank
+          LIMIT ?
+        `;
+      params.push(`${escapeSqlLike(sessionPrefix)}%`, limit);
+    } else {
+      sql = `
+          SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
+                 m.session_id, rank
+          FROM lcm_messages_fts f
+          JOIN lcm_messages m ON m.id = f.rowid
+          WHERE lcm_messages_fts MATCH ?
+          ORDER BY rank
+          LIMIT ?
+        `;
+      params.push(limit);
+    }
+
+    // SAFETY: the statement selects the FTS snippet row shape declared in FtsSnippetRow.
+    return this.prepared(sql).all(...params) as FtsSnippetRow[];
+  }
+
+  private fetchMessageBodiesByIds(ids: readonly number[]): string[] {
+    if (ids.length === 0) return [];
+    const placeholders = ids.map(() => "?").join(", ");
+    // SAFETY: the statement selects only `id` and `content` from lcm_messages.
+    const rows = this.prepared(`SELECT id, content FROM lcm_messages WHERE id IN (${placeholders})`)
+      .all(...ids) as Array<{ id: number; content: string }>;
+    const byId = new Map(rows.map((r) => [r.id, r.content] as const));
+    return ids.map((id) => byId.get(id) ?? "");
+  }
+
+  private applyBm25SecondPass<T extends { id: number; turn_index: number; session_id: string; rank: number; content?: string }>(
+    firstPass: readonly T[],
+    queryTermsLower: ReadonlySet<string>,
+    cappedLimit: number,
+    _sessionId: string | undefined,
+    _sessionPrefix: string | undefined,
+    runExpansionQuery: (expansionQuery: string, limit: number) => T[],
+  ) {
+    if (firstPass.length === 0) return { rows: [], expansionTerms: [] };
+    const seedRows = firstPass.slice(0, FTS_BM25_TWO_PASS_SEED_HITS);
+    const bodies =
+      seedRows[0]?.content !== undefined
+        ? seedRows.map((r) => r.content ?? "")
+        : this.fetchMessageBodiesByIds(seedRows.map((r) => r.id));
+    const expansionTerms = extractRareNonQueryTermsFromHitBodies(
+      bodies,
+      queryTermsLower,
+      STOPWORDS,
+    );
+    const expansionQuery = buildSecondPassFtsQuery(expansionTerms);
+    if (!expansionQuery) {
+      return { rows: mergeTwoPassRankedResults(firstPass, [], cappedLimit), expansionTerms };
+    }
+    const secondPass = runExpansionQuery(expansionQuery, cappedLimit);
+    return { rows: mergeTwoPassRankedResults(firstPass, secondPass, cappedLimit), expansionTerms };
   }
 
   searchStructuredParts(
@@ -427,10 +592,11 @@ export class LcmArchive {
       where.push("m.session_id = ?");
       whereParams.push(sessionId);
     }
-    const exactFileScoreParams = [...fileTerms];
-    const sqlParams = [...exactFileScoreParams, ...whereParams, cappedLimit];
+    const sqlParams = [...fileTerms, ...whereParams, cappedLimit];
+    const order = `rank_score DESC, rank_turn DESC, rank_ordinal ASC, ${sessionId ? "rank_message_id ASC, " : ""}rank_part_id ASC`;
 
-    const rows = this.db.prepare(`
+    // SAFETY: the SELECT aliases every projected column to the LcmStructuredRecallMatch field set.
+    const rows = this.preparedStructuredSearch(`
       SELECT
         p.id AS part_id,
         p.message_id AS message_id,
@@ -442,85 +608,88 @@ export class LcmArchive {
         p.tool_name AS tool_name,
         p.file_path AS file_path,
         p.payload AS payload,
-        CASE
-          WHEN p.file_path IN (${fileTerms.map(() => "?").join(",") || "NULL"}) THEN 3
-          WHEN p.file_path IS NOT NULL THEN 2
-          WHEN p.tool_name IS NOT NULL THEN 1
-          ELSE 0
-        END AS score
-      FROM lcm_message_parts p
-      JOIN lcm_messages m ON m.id = p.message_id
-      WHERE ${where.join(" AND ")}
-      ORDER BY score DESC, m.turn_index DESC, p.ordinal ASC
-      LIMIT ?
+        rank_score AS score
+      FROM (
+        SELECT p.id AS rank_part_id, p.message_id AS rank_message_id,
+          m.turn_index AS rank_turn, p.ordinal AS rank_ordinal,
+          CASE
+            WHEN p.file_path IN (${fileTerms.map(() => "?").join(",") || "NULL"}) THEN 3
+            WHEN p.file_path IS NOT NULL THEN 2
+            WHEN p.tool_name IS NOT NULL THEN 1
+            ELSE 0
+          END AS rank_score
+        FROM lcm_message_parts p
+        JOIN lcm_messages m ON m.id = p.message_id
+        WHERE ${where.join(" AND ")}
+        ORDER BY ${order}
+        LIMIT ?
+      )
+      JOIN lcm_message_parts p ON p.id = rank_part_id
+      JOIN lcm_messages m ON m.id = rank_message_id
+      ORDER BY ${order}
     `).all(...sqlParams) as LcmStructuredRecallMatch[];
 
     return rows;
   }
 
+  /** Get total message count for a session. */
   getMessageCount(sessionId: string): number {
-    const row = this.db
-      .prepare("SELECT COUNT(*) as cnt FROM lcm_messages WHERE session_id = ?")
+    // SAFETY: COUNT(*) always returns exactly one row carrying a numeric `cnt`.
+    const row = this.prepared("SELECT COUNT(*) as cnt FROM lcm_messages WHERE session_id = ?")
       .get(sessionId) as { cnt: number };
     return row.cnt;
   }
 
+  /** Get total message count across all sessions. */
   getTotalMessageCount(): number {
-    const row = this.db
-      .prepare("SELECT COUNT(*) as cnt FROM lcm_messages")
+    // SAFETY: COUNT(*) over the whole table still returns a single numeric `cnt` row.
+    const row = this.prepared("SELECT COUNT(*) as cnt FROM lcm_messages")
       .get() as { cnt: number };
     return row.cnt;
   }
 
+  /** Delete all archived messages for one session. */
   deleteSession(sessionId: string): number {
     const txn = this.db.transaction(() => {
-      this.db
-        .prepare(
-          "DELETE FROM lcm_messages_fts WHERE rowid IN (SELECT id FROM lcm_messages WHERE session_id = ?)",
-        )
-        .run(sessionId);
-      this.db
-        .prepare(
-          "DELETE FROM lcm_message_parts WHERE message_id IN (SELECT id FROM lcm_messages WHERE session_id = ?)",
-        )
-        .run(sessionId);
-      const result = this.db
-        .prepare("DELETE FROM lcm_messages WHERE session_id = ?")
+      this.prepared(
+        "DELETE FROM lcm_messages_fts WHERE rowid IN (SELECT id FROM lcm_messages WHERE session_id = ?)",
+      ).run(sessionId);
+      this.prepared(
+        "DELETE FROM lcm_message_parts WHERE message_id IN (SELECT id FROM lcm_messages WHERE session_id = ?)",
+      ).run(sessionId);
+      const result = this.prepared("DELETE FROM lcm_messages WHERE session_id = ?")
         .run(sessionId);
       return result.changes;
     });
     return txn();
   }
 
+  /** Delete all archived messages. */
   deleteAll(): number {
     const txn = this.db.transaction(() => {
-      this.db.prepare("DELETE FROM lcm_messages_fts").run();
-      this.db.prepare("DELETE FROM lcm_message_parts").run();
-      const result = this.db.prepare("DELETE FROM lcm_messages").run();
+      this.prepared("DELETE FROM lcm_messages_fts").run();
+      this.prepared("DELETE FROM lcm_message_parts").run();
+      const result = this.prepared("DELETE FROM lcm_messages").run();
       return result.changes;
     });
     return txn();
   }
 
+  /** Prune messages older than retentionDays. */
   pruneOldMessages(retentionDays: number): number {
     const cutoff = new Date(Date.now() - retentionDays * 86400_000).toISOString();
 
     const txn = this.db.transaction(() => {
       // Delete from FTS and child tables first. Some handles may not have
       // foreign_keys enabled, so do not rely on ON DELETE CASCADE for parts.
-      this.db
-        .prepare(
-          "DELETE FROM lcm_messages_fts WHERE rowid IN (SELECT id FROM lcm_messages WHERE created_at < ?)",
-        )
-        .run(cutoff);
-      this.db
-        .prepare(
-          "DELETE FROM lcm_message_parts WHERE message_id IN (SELECT id FROM lcm_messages WHERE created_at < ?)",
-        )
-        .run(cutoff);
+      this.prepared(
+        "DELETE FROM lcm_messages_fts WHERE rowid IN (SELECT id FROM lcm_messages WHERE created_at < ?)",
+      ).run(cutoff);
+      this.prepared(
+        "DELETE FROM lcm_message_parts WHERE message_id IN (SELECT id FROM lcm_messages WHERE created_at < ?)",
+      ).run(cutoff);
 
-      const result = this.db
-        .prepare("DELETE FROM lcm_messages WHERE created_at < ?")
+      const result = this.prepared("DELETE FROM lcm_messages WHERE created_at < ?")
         .run(cutoff);
       return result.changes;
     });
@@ -533,30 +702,39 @@ export class LcmArchive {
  * Returns a window of ~excerptChars around the first matching term.
  * If content is shorter than excerptChars, returns the full content.
  */
-function extractExcerpt(content: string, queryWords: string[], excerptChars: number): string {
+function extractExcerpt(content: string, queryWords: string[], excerptChars: number, fallbackWords: string[] = []): string {
   if (content.length <= excerptChars) return content;
 
+  // Find the earliest position of any query word in the content; expansion-only
+  // hits match none of them, so fall back to the terms that produced the hit.
   const contentLower = content.toLowerCase();
   let bestPos = -1;
-  for (const word of queryWords) {
-    const pos = contentLower.indexOf(word);
-    if (pos !== -1 && (bestPos === -1 || pos < bestPos)) {
-      bestPos = pos;
+  for (const words of [queryWords, fallbackWords]) {
+    for (const word of words) {
+      const pos = contentLower.indexOf(word);
+      if (pos !== -1 && (bestPos === -1 || pos < bestPos)) {
+        bestPos = pos;
+      }
     }
+    if (bestPos !== -1) break;
   }
 
+  // If no match found (shouldn't happen for FTS results), return start
   if (bestPos === -1) {
     return content.slice(0, excerptChars) + "...";
   }
 
+  // Center the window around the match
   const halfWindow = Math.floor(excerptChars / 2);
   let start = Math.max(0, bestPos - halfWindow);
   let end = Math.min(content.length, start + excerptChars);
 
+  // Adjust start if we hit the end
   if (end === content.length) {
     start = Math.max(0, end - excerptChars);
   }
 
+  // Extend to sentence boundaries if possible
   if (start > 0) {
     const sentenceStart = content.lastIndexOf(". ", start);
     if (sentenceStart !== -1 && start - sentenceStart < 200) {
@@ -675,20 +853,37 @@ function asNullableString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+type AnalyzedFtsQuery = {
+  match: string;
+  contentWords: string[];
+};
+
 /**
- * Sanitize a query for FTS5 MATCH.
- * Uses OR logic so partial matches rank higher than no matches.
- * Filters stopwords to focus on content words.
+ * One tokenization pass over the raw query: the sanitized FTS5 MATCH
+ * expression and the lowered content-word vocabulary derive from the same
+ * split, so a search call no longer runs the non-word regex once per output.
+ * Uses OR logic so partial matches rank higher than no matches; filters
+ * stopwords to focus on content words, falling back to all words when the
+ * query is nothing but stopwords.
  */
-function sanitizeFtsQuery(raw: string): string {
+function analyzeFtsQuery(raw: string): AnalyzedFtsQuery {
   const words = raw
-    .replace(/[^\w\s]/g, " ")
+    .replace(FTS_NON_WORD, " ")
     .split(/\s+/)
-    .filter((w) => w.length > 1 && !STOPWORDS.has(w.toLowerCase()));
-  if (words.length === 0) {
-    const allWords = raw.replace(/[^\w\s]/g, " ").split(/\s+/).filter((w) => w.length > 1);
-    if (allWords.length === 0) return "";
-    return allWords.map((w) => `"${w}"`).join(" OR ");
-  }
-  return words.map((w) => `"${w}"`).join(" OR ");
+    .filter((w) => w.length > 1);
+  const content = words.filter((w) => !STOPWORDS.has(w.toLowerCase()));
+  const match = (content.length === 0 ? words : content)
+    .map((w) => `"${w}"`)
+    .join(" OR ");
+  return { match, contentWords: content.map((w) => w.toLowerCase()) };
 }
+
+type FtsSnippetRow = {
+  id: number;
+  turn_index: number;
+  role: string;
+  snippet: string;
+  session_id: string;
+  rank: number;
+  content?: string;
+};

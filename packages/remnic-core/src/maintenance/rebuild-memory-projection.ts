@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { StorageManager } from "../storage.js";
 import { log } from "../logger.js";
 import {
@@ -7,13 +7,16 @@ import {
   readMemoryGovernanceRunArtifact,
 } from "./memory-governance.js";
 import { loadPersistedNativeKnowledgeChunks } from "../native-knowledge.js";
+import { projectionBackupRoot, pruneProjectionBackups } from "./backup-retention.js";
 import { toBackupStamp } from "./backup-stamp.js";
+import { yieldToEventLoop } from "../recall-qos.js";
 import type {
   MemoryFile,
   MemoryLifecycleEvent,
   MemoryProjectionCurrentState,
   MemoryStatus,
 } from "../types.js";
+import { toProjectedConfidence } from "./projection-confidence.js";
 import {
   inferMemoryStatus,
   MEMORY_LIFECYCLE_EVENT_SORT_ORDER,
@@ -21,6 +24,8 @@ import {
   toMemoryPathRel,
 } from "../memory-lifecycle-ledger-utils.js";
 import { loadProjectionTimeline } from "./projection-timeline.js";
+import { buildEntityMentionRows } from "./entity-mention-rows.js";
+import { removeProjectionTemp, sweepStaleProjectionTemps } from "./projection-temp-files.js";
 import {
   getMemoryProjectionPath,
   initializeMemoryProjectionDb,
@@ -37,12 +42,16 @@ import {
   readProjectedNativeKnowledgeChunks,
   parseTimelineRows,
 } from "../memory-projection-store.js";
+import { ensureRecallFtsProjection, readRecallFtsProjectionMeta } from "../recall-fts-projection.js";
 import {
   normalizeProjectionPreview,
   normalizeProjectionTags,
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
-import { commitPreparedFileAtomically } from "./atomic-file.js";
+import { settleProjectionJournal } from "./projection-journal.js";
+import { noteProjectionRebuildStart } from "../memory-projection-row-changes.js";
+import { backUpAndPublishProjection } from "./projection-publish.js";
+import { stampProjectionBuild } from "../memory-projection-stamp.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -55,6 +64,11 @@ export interface RebuildMemoryProjectionOptions {
   now?: Date;
   updatedAfter?: string;
   updatedBefore?: string;
+  /**
+   * When true, corpus reads keep the raw file text. Default false: the
+   * projection is built from parsed fields, and skipping the raw copy keeps
+   * the rebuild's peak heap down. Output rows stay the same either way.
+   */
   retainRaw?: boolean;
   /** When aborted, the rebuild stops before it publishes the projection file. */
   signal?: AbortSignal;
@@ -169,9 +183,7 @@ export async function backupExistingProjection(
   }
 
   const backupPath = path.join(
-    memoryDir,
-    "archive",
-    "memory-projection",
+    projectionBackupRoot(memoryDir),
     toBackupStamp(now),
     "state",
     "memory-projection.sqlite",
@@ -182,6 +194,7 @@ export async function backupExistingProjection(
 function inferProjectedStatus(pathRel: string, memory: MemoryFile): MemoryStatus {
   return inferMemoryStatus(memory.frontmatter, pathRel);
 }
+
 
 function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProjectionCurrentState {
   const pathRel = toMemoryPathRel(memoryDir, memory.path);
@@ -198,43 +211,15 @@ function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProject
     supersededAt: memory.frontmatter.supersededAt,
     entityRef: memory.frontmatter.entityRef,
     source: memory.frontmatter.source,
-    confidence: memory.frontmatter.confidence,
-    confidenceTier: memory.frontmatter.confidenceTier,
+    ...toProjectedConfidence(memory),
     memoryKind: memory.frontmatter.memoryKind,
     accessCount: memory.frontmatter.accessCount,
     lastAccessed: memory.frontmatter.lastAccessed,
     tags: normalizeProjectionTags(memory.frontmatter.tags),
+    // Copy the preview off the source string so the full document can be collected.
     preview: Buffer.from(normalizeProjectionPreview(memory.content), "utf8").toString("utf8"),
     privateRecord: isSupportPassportPrivateMemory(memory),
   };
-}
-
-function buildEntityMentionRows(
-  currentRows: MemoryProjectionCurrentState[],
-): ProjectedEntityMentionRow[] {
-  return currentRows.flatMap((row) => {
-    const mentions: ProjectedEntityMentionRow[] = [];
-    if (row.entityRef) {
-      mentions.push({
-        memoryId: row.memoryId,
-        entityRef: row.entityRef,
-        mentionSource: "frontmatter.entityRef",
-        created: row.created,
-        updated: row.updated,
-      });
-    }
-    for (const tag of row.tags ?? []) {
-      if (!tag.includes(":")) continue;
-      mentions.push({
-        memoryId: row.memoryId,
-        entityRef: tag,
-        mentionSource: "tag",
-        created: row.created,
-        updated: row.updated,
-      });
-    }
-    return mentions;
-  });
 }
 
 function buildGovernanceActionRowKey(action: {
@@ -465,6 +450,8 @@ function selectProjectionMemories(
   const skippedDuplicateMemories: SkippedDuplicateMemory[] = [];
   const skippedBlankIdMemories: SkippedBlankIdMemory[] = [];
 
+  // Tier order is authoritative: hot wins over cold, and cold wins over archive.
+  // Paths break ties within a tier so the winner does not depend on readdir order.
   for (const tier of tiers) {
     for (const memory of [...tier].sort((left, right) => left.path.localeCompare(right.path))) {
       const memoryId = memory.frontmatter.id.trim();
@@ -532,6 +519,8 @@ async function loadAuthoritativeProjectionSnapshot(options: {
   skippedBlankIdTimelineEvents: SkippedBlankIdTimelineEvent[];
 }> {
   const storage = assertInjectedStorageRooted("rebuildMemoryProjection", options.memoryDir, options.storage) ?? new StorageManager(options.memoryDir);
+  // Force a fresh disk read — projection verify/rebuild must see the true
+  // on-disk state, not a potentially stale in-process cache.
   storage.invalidateAllMemoriesCacheForDir({ indexedText: false });
   const corpusRead = {
     retainRaw: options.retainRaw === true,
@@ -546,7 +535,19 @@ async function loadAuthoritativeProjectionSnapshot(options: {
   const selected = selectProjectionMemories([hot, cold, archived]);
   const allMemories = selected.allMemories;
   const projectionMemories = selected.memories;
-  const currentRows = projectionMemories.map((memory) => toCurrentStateRow(options.memoryDir, memory));
+  // Chunk + yield so the row map never holds the event loop for the whole
+  // corpus in one turn (remnic checks 133-135: converge rebuild starved recall).
+  const currentRows: MemoryProjectionCurrentState[] = [];
+  for (let i = 0; i < projectionMemories.length; i += 1000) {
+    if (i > 0) await yieldToEventLoop();
+    for (const memory of projectionMemories.slice(i, i + 1000)) {
+      currentRows.push(toCurrentStateRow(options.memoryDir, memory));
+    }
+  }
+  // Preview is already a detached copy. Drop the document bodies before the
+  // ledger scan so peak heap is the larger of the corpus and the timeline,
+  // not both. These objects bypass the shared caches when retainRaw is off,
+  // so clearing them cannot strip a raw copy another caller is holding.
   if (options.retainRaw !== true) {
     for (const memory of allMemories) memory.content = "";
   }
@@ -563,6 +564,10 @@ async function loadAuthoritativeProjectionSnapshot(options: {
     signal: options.signal,
   });
   await throwIfProjectionRebuildAborted(options.signal);
+  // The row materializations around this point run in one synchronous stretch
+  // over the whole corpus; yield once so a latency-sensitive request queued
+  // behind it can interleave between the timeline load and the row build.
+  await yieldToEventLoop();
   const scope = normalizeProjectionScope(options);
   const scopedMemories = filterMemoriesForProjectionScope(projectionMemories, scope);
   const scopedMemoryIds = new Set(scopedMemories.map((memory) => memory.frontmatter.id));
@@ -587,7 +592,7 @@ async function loadAuthoritativeProjectionSnapshot(options: {
     preview: normalizeProjectionPreview(row.content),
   })));
   const governance = await loadLatestGovernanceProjection(options.memoryDir);
-  const entityMentionRows = buildEntityMentionRows(currentRows);
+  const entityMentionRows = await buildEntityMentionRows(currentRows);
 
   return {
     allMemories,
@@ -689,7 +694,13 @@ function readProjectedTimelineRows(
 }
 
 
-function writeProjectionDb(
+/** Test-only fault seam: the insert chunk at this index throws mid-write. */
+export const projectionWriteFaultForTests = { chunkIndex: -1 };
+
+/** Test + ops: how many snapshot insert chunks have committed. */
+export const projectionWriteChunkTelemetry = { chunks: 0 };
+
+async function writeProjectionDb(
   dbPath: string,
   nowIso: string,
   currentRows: MemoryProjectionCurrentState[],
@@ -700,7 +711,7 @@ function writeProjectionDb(
   usedLifecycleLedger: boolean,
   sourceLifecycleLedgerEventCount: number,
   complete: boolean,
-): void {
+): Promise<void> {
   const db = openBetterSqlite3(dbPath);
   const memoryDir = path.dirname(path.dirname(dbPath));
   try {
@@ -714,6 +725,8 @@ function writeProjectionDb(
     writeProjectionMetaHighWater(insertMeta, sourceLifecycleLedgerEventCount, timelineRows);
     insertMeta.run("latestGovernanceRunId", governance?.runId ?? "");
 
+    ensureRecallFtsProjection(db);
+    const indexRecall = db.prepare("INSERT INTO recall_fts(rowid, preview_text, tags_json) VALUES (?, ?, ?)");
     const insertCurrent = db.prepare(`
       INSERT INTO memory_current (
         memory_id,
@@ -824,9 +837,26 @@ function writeProjectionDb(
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
 
-    const writeTx = db.transaction(() => {
-      for (const row of currentRows) {
-        insertCurrent.run(
+    // Chunked per-1000 transactions + yield: this staged file only becomes
+    // live at publishProjection, so consistency lives at that one
+    // transaction, not at a giant one here (checks 133-135 stall).
+    const insertChunked = async <T>(rows: readonly T[], insert: (row: T) => void): Promise<void> => {
+      for (let i = 0; i < rows.length; i += 1000) {
+        if (i === projectionWriteFaultForTests.chunkIndex * 1000 && projectionWriteFaultForTests.chunkIndex >= 0) {
+          throw new Error("injected projection write failure (test-only)");
+        }
+        const slice = rows.slice(i, i + 1000);
+        db.transaction(() => {
+          for (const row of slice) insert(row);
+        })();
+        projectionWriteChunkTelemetry.chunks += 1;
+        await yieldToEventLoop();
+      }
+    };
+
+    await insertChunked(currentRows, (row) => {
+        const tags = JSON.stringify(row.tags ?? []);
+        const { lastInsertRowid } = insertCurrent.run(
           row.memoryId,
           row.category,
           row.status,
@@ -843,12 +873,13 @@ function writeProjectionDb(
           row.confidenceTier,
           row.memoryKind ?? null,
           row.accessCount ?? null,
-          row.lastAccessed ?? null, JSON.stringify(row.tags ?? []), row.preview ?? "",
+          row.lastAccessed ?? null, tags, row.preview ?? "",
           row.privateRecord === true ? 1 : 0,
         );
-      }
+        if (!row.privateRecord) indexRecall.run(lastInsertRowid, row.preview ?? "", tags);
+    });
 
-      for (const event of timelineRows) {
+    await insertChunked(timelineRows, (event) => {
         insertTimeline.run(
           event.eventId,
           event.memoryId,
@@ -863,9 +894,9 @@ function writeProjectionDb(
           event.after ? JSON.stringify(event.after) : null,
           event.correlationId ?? null,
         );
-      }
+    });
 
-      for (const row of entityMentionRows) {
+    await insertChunked(entityMentionRows, (row) => {
         insertEntityMention.run(
           row.memoryId,
           row.entityRef,
@@ -873,9 +904,9 @@ function writeProjectionDb(
           row.created,
           row.updated,
         );
-      }
+    });
 
-      for (const row of nativeKnowledgeRows) {
+    await insertChunked(nativeKnowledgeRows, (row) => {
         insertNativeKnowledge.run(
           row.chunkId,
           row.sourceKind,
@@ -893,9 +924,9 @@ function writeProjectionDb(
           row.sourceHash ?? null,
           row.preview,
         );
-      }
+    });
 
-      for (const row of governance?.reviewQueueRows ?? []) {
+    await insertChunked(governance?.reviewQueueRows ?? [], (row) => {
         insertGovernanceReviewQueue.run(
           row.entryId,
           row.runId,
@@ -907,9 +938,9 @@ function writeProjectionDb(
           row.suggestedStatus ?? null,
           JSON.stringify(row.relatedMemoryIds),
         );
-      }
+    });
 
-      for (const row of governance?.appliedActionRows ?? []) {
+    await insertChunked(governance?.appliedActionRows ?? [], (row) => {
         insertGovernanceAppliedAction.run(
           row.rowKey,
           row.runId,
@@ -921,8 +952,9 @@ function writeProjectionDb(
           row.originalPath,
           row.currentPath,
         );
-      }
+    });
 
+    db.transaction(() => {
       if (governance) {
         const createdAt =
           typeof (governance.summary as { createdAt?: unknown } | undefined)?.createdAt === "string"
@@ -952,9 +984,8 @@ function writeProjectionDb(
           governance.report,
         );
       }
-    });
-
-    writeTx();
+      stampProjectionBuild(db);
+    })();
   } finally {
     db.close();
   }
@@ -1001,11 +1032,14 @@ export async function rebuildMemoryProjection(
   const dryRun = options.dryRun !== false;
   const now = options.now ?? new Date();
   const outputPath = getMemoryProjectionPath(options.memoryDir);
+  const start = dryRun ? undefined : noteProjectionRebuildStart(outputPath, now.toISOString());
   const snapshot = await loadAuthoritativeProjectionSnapshot(options);
   await throwIfProjectionRebuildAborted(options.signal);
 
   let backupPath: string | undefined;
   if (!dryRun) {
+    // Before the scoped reads below: they are readonly and cannot roll a hot journal back.
+    await settleProjectionJournal(outputPath);
     let nextCurrentRows = snapshot.currentRows;
     let nextTimelineRows = snapshot.timelineRows;
     let nextEntityMentionRows = snapshot.entityMentionRows;
@@ -1047,43 +1081,46 @@ export async function rebuildMemoryProjection(
         );
       }
       if (projectedNativeKnowledge.projectionExists) {
+        // Native knowledge rows are always loaded from the full persisted sync state,
+        // so scoped memory rebuilds should publish the fresh snapshot instead of
+        // pinning the projection to stale previously projected rows.
         nextNativeKnowledgeRows = snapshot.nativeKnowledgeRows;
       }
       if (projectedGovernance.projectionExists && projectedGovernance.runId) {
+        // Governance rows are also sourced from standalone artifact snapshots, so
+        // scoped memory rebuilds should keep the latest governance artifact data
+        // instead of restoring whatever happened to be in the prior projection.
         nextGovernance = snapshot.governance;
       }
     }
 
-    const tempPath = `${outputPath}.tmp`;
+    // Unique staging path per rebuild: chunked writes yield between
+    // transactions, and two overlapping rebuilds must never share a temp file
+    // or one could publish the other's half-written projection.
+    const tempPath = `${outputPath}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     await mkdir(path.dirname(outputPath), { recursive: true });
     await throwIfProjectionRebuildAborted(options.signal);
-    await rm(tempPath, { force: true });
-    writeProjectionDb(
-      tempPath,
-      now.toISOString(),
-      nextCurrentRows,
-      nextTimelineRows,
-      nextEntityMentionRows,
-      nextNativeKnowledgeRows,
-      nextGovernance,
-      snapshot.usedLifecycleLedger,
-      snapshot.sourceLifecycleLedgerEventCount,
-      !hasScopedProjectionFilter(snapshot.scope),
-    );
+    await sweepStaleProjectionTemps(outputPath);
     try {
-      await throwIfProjectionRebuildAborted(options.signal);
-      backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
-      await throwIfProjectionRebuildAborted(options.signal);
-      backupPath = await commitPreparedFileAtomically(
+      await writeProjectionDb(
         tempPath,
-        outputPath,
-        backupPath,
-        () => throwIfProjectionRebuildAborted(options.signal),
+        now.toISOString(),
+        nextCurrentRows,
+        nextTimelineRows,
+        nextEntityMentionRows,
+        nextNativeKnowledgeRows,
+        nextGovernance,
+        snapshot.usedLifecycleLedger,
+        snapshot.sourceLifecycleLedgerEventCount,
+        !hasScopedProjectionFilter(snapshot.scope),
       );
-    } catch (err) {
-      if (options.signal?.aborted) await rm(tempPath, { force: true });
-      throw err;
+      backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
+      backupPath = await backUpAndPublishProjection(tempPath, outputPath, backupPath, options.signal, start);
+    } finally {
+      // Also after a publish, which copies the staged file and does not move it. The first error is the one to report.
+      await removeProjectionTemp(tempPath).catch(() => undefined);
     }
+    await pruneProjectionBackups(options.memoryDir, backupPath);
   }
 
   return {
@@ -1231,6 +1268,7 @@ export async function verifyMemoryProjection(
     projectionExists,
     ok:
       projectionExists &&
+      (!projectionExists || readRecallFtsProjectionMeta(options.memoryDir)) &&
       missingCurrentMemoryIds.length === 0 &&
       extraCurrentMemoryIds.length === 0 &&
       mismatchedCurrentMemoryIds.length === 0 &&

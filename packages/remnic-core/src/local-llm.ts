@@ -1,4 +1,5 @@
 import { log } from "./logger.js";
+import { isParameterConfigRejection } from "./extraction-error-classification.js";
 import { isUnsupportedJsonSchemaError } from "./fallback-llm-codex-subscription.js";
 import { estimateTokenCount } from "./token-estimate.js";
 import type { PluginConfig } from "./types.js";
@@ -8,8 +9,8 @@ import type { ModelRegistry } from "./model-registry.js";
 import { launchProcessSync } from "./runtime/child-process.js";
 import { mergeEnv, readEnvVar } from "./runtime/env.js";
 import { resolveLocalLlmCapabilities, resolvePipelineProcessingCapabilities } from "./capabilities.js";
-import { ChatTransport } from "./local-llm-transport.js";
-import { LocalLlmRateLimitSession, resolveRateLimitSettings, isTerminalLocalLlmProxyPoolError } from "./local-llm-rate-limit.js";
+import { ChatTransport, routeBudgets, type ChatWireResponse } from "./local-llm-transport.js";
+import { LocalLlmRateLimitSession, resolveRateLimitSettings, isMemoryGuardRefusal, isTerminalLocalLlmProxyPoolError } from "./local-llm-rate-limit.js";
 import {
   extractNonRecoverableBackendReason,
   extractNonRecoverableBackendReasonFromErrorText,
@@ -26,18 +27,17 @@ import {
   localLlmBackendPoolExpiredAtMs,
   getLocalLlmTrippedBackendPoolState,
   markLocalLlmBackendPoolUnavailable,
+  localLlmPoolGateBeforeHealthCheck,
+  runLocalLlmBackendPoolGate,
   type LocalLlmChatCompletionOptions,
   type LocalLlmChatCompletionResult,
 } from "./local-llm-helpers.js";
 import { NativeSchemaGate, type LocalLlmChatRequestBody } from "./local-llm-native-schema.js";
-import {
-  isObjectRecord,
-  orderedLocalServers,
-  type LocalLlmType,
-} from "./local-llm-servers.js";
-
+import { ExtractionLaneRoute } from "./local-llm-extraction-lane.js";
+import { isObjectRecord, orderedLocalServers, type LocalLlmType } from "./local-llm-servers.js";
 export type { LocalLlmType } from "./local-llm-servers.js";
 
+/** Trim trailing slash characters without backtracking regex. */
 function trimTrailingSlashes(s: string): string {
   let end = s.length;
   while (end > 0 && s[end - 1] === "/") end--;
@@ -117,6 +117,18 @@ function isLmStudioNativeModelsResponse(value: unknown): boolean {
   return isLmStudioApiV1ModelsResponse(value) || isLmStudioApiV0ModelsResponse(value);
 }
 
+/**
+ * Backends known to honor `chat_template_kwargs: { enable_thinking: false }`
+ * on OpenAI-compatible `/v1/chat/completions`.  LM Studio, vLLM, and
+ * llama.cpp forward this field to the jinja chat template, where thinking-capable
+ * models (Qwen 3.5, Gemma 4, DeepSeek) suppress reasoning tokens.
+ *
+ * Strict OpenAI-compatible backends (standard OpenAI, Azure OpenAI, some
+ * proxies) reject unknown request fields with 400 — which trips the
+ * `localLlm400*` cooldown path.  `LocalLlmClient` therefore only injects
+ * the kwarg when the detected backend is in this set; unknown / `generic`
+ * / `ollama` / `mlx` fail open (no injection, no 400 risk).  Issue #548.
+ */
 const THINKING_COMPATIBLE_BACKENDS: ReadonlySet<LocalLlmType> = new Set([
   "lmstudio",
   "vllm",
@@ -147,6 +159,8 @@ export interface LocalModelInfo {
 
 export type LocalLlmRequestPriority = "recall-critical" | "background";
 
+// LocalLlmChatCompletionOptions and LocalLlmChatCompletionResult live in
+// local-llm-helpers.ts so this file stays under its size ceiling (#1995).
 interface LocalLlmQueuedRequest {
   messages: Array<{ role: string; content: string }>;
   options: LocalLlmChatCompletionOptions;
@@ -155,11 +169,19 @@ interface LocalLlmQueuedRequest {
   resolve: (value: LocalLlmChatCompletionResult | null) => void;
 }
 
+/**
+ * Local LLM client for OpenAI-compatible endpoints (LM Studio, Ollama, MLX, etc.)
+ *
+ * Based on openclaw-tactician's provider detection patterns for consistency.
+ * Provides privacy-preserving, cost-effective LLM operations with
+ * graceful fallback to cloud providers when local LLM is unavailable.
+ */
 export class LocalLlmClient {
   private config: PluginConfig;
   private isAvailable: boolean | null = null;
   private lastHealthCheck: number = 0;
   private poolExpirySeenMs = new Map<string, number>(); // pool key → lapsed-circuit instant already invalidated
+  private poolCircuitOpenLoggedMs = new Map<string, number>(); // pool key → last "circuit open" info log
   private readonly availabilityProbe = new SingleFlightProbe();
   private detectedType: LocalLlmType | null = null;
   private cachedModelInfo: LocalModelInfo | null = null;
@@ -182,6 +204,8 @@ export class LocalLlmClient {
   /** Orchestrator-owned stop signal: aborts every in-flight and queued
    *  request (and their retry backoffs) the moment teardown begins. */
   private readonly shutdownSignal: AbortSignal | undefined;
+  /** Dedicated extraction lane: a client of its own for the extraction operation. */
+  private readonly extractionLane = new ExtractionLaneRoute((laneConfig) => new LocalLlmClient(laneConfig, this.modelRegistry, this.shutdownSignal));
 
   constructor(config: PluginConfig, modelRegistry?: ModelRegistry, shutdownSignal?: AbortSignal) {
     this.config = config;
@@ -227,11 +251,14 @@ export class LocalLlmClient {
     return headers;
   }
 
-
+  /**
+   * Set the ModelRegistry for caching detected capabilities
+   */
   setModelRegistry(registry: ModelRegistry): void {
     this.modelRegistry = registry;
   }
 
+  /** Get the detected server type (null if not detected). */
   getDetectedType(): LocalLlmType | null {
     return this.detectedType;
   }
@@ -241,16 +268,22 @@ export class LocalLlmClient {
     durationMs: number,
     chatUrl: string,
     operation: string,
+    model?: string,
   ): void {
-    markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation);
-    this.isAvailable = false;
-    this.lastHealthCheck = 0;
+    // Model-only circuits keep the backend-wide health verdict.
+    if (!markLocalLlmBackendPoolUnavailable(reason, durationMs, chatUrl, operation, model)) {
+      this.isAvailable = false;
+      this.lastHealthCheck = 0;
+    }
     log.warn(
       `local LLM backend unavailable for ${durationMs}ms: model=${this.config.localLlmModel} reason=${normalizeBackendTripReason(reason)} op=${operation}`,
     );
   }
 
-
+  /**
+   * Fetch with timeout for health checks. Body lives in the sibling helper so
+   * this file stays under its size ceiling (issue #1995).
+   */
   private async fetchWithTimeout(
     url: string,
     timeoutMs: number = 2000,
@@ -283,31 +316,33 @@ export class LocalLlmClient {
     return { matched: false, unauthorized };
   }
 
+  /**
+   * Check if local LLM is available
+   * Uses 127.0.0.1 instead of localhost to avoid DNS issues (consistent with tactician)
+   */
   async checkAvailability(
     signal?: AbortSignal,
     chatUrl?: string,
     operation?: string,
+    model?: string,
   ): Promise<boolean> {
     if (signal?.aborted) return false;
     const now = Date.now(); // cache health check results for 1 minute
     if (chatUrl) {
-      const poolOperation = operation ?? "unspecified";
-      const poolKey = formatLocalLlmPoolKey(chatUrl, poolOperation);
-      const expiredAtMs = localLlmBackendPoolExpiredAtMs(now, chatUrl, poolOperation);
-      if (expiredAtMs !== null && expiredAtMs > (this.poolExpirySeenMs.get(poolKey) ?? 0)) {
-        this.poolExpirySeenMs.set(poolKey, expiredAtMs);
-        this.isAvailable = null;
-        this.lastHealthCheck = 0;
+      const gate = runLocalLlmBackendPoolGate({
+        now,
+        chatUrl,
+        operation,
+        model,
+        poolExpirySeenMs: this.poolExpirySeenMs,
+        poolCircuitOpenLoggedMs: this.poolCircuitOpenLoggedMs,
+      });
+      const gateBeforeCheck = localLlmPoolGateBeforeHealthCheck(gate);
+      if (gateBeforeCheck.availability !== undefined) {
+        this.isAvailable = gateBeforeCheck.availability;
+        this.lastHealthCheck = gateBeforeCheck.lastHealthCheck ?? 0;
       }
-      const trippedState = getLocalLlmTrippedBackendPoolState(now, chatUrl, poolOperation);
-      if (trippedState) {
-        this.isAvailable = false;
-        this.lastHealthCheck = 0;
-        log.info(
-          `local LLM availability: backend circuit open for ${Math.max(0, trippedState.untilMs - now)}ms (${trippedState.reason}) op=${poolOperation}`,
-        );
-        return false;
-      }
+      if (!gateBeforeCheck.continueHealthCheck) return false;
     }
     if (this.isAvailable !== null && now - this.lastHealthCheck < LocalLlmClient.HEALTH_CHECK_INTERVAL_MS) {
       return this.isAvailable;
@@ -317,11 +352,16 @@ export class LocalLlmClient {
 
   private async probeAvailability(signal?: AbortSignal): Promise<boolean> {
     const now = Date.now();
+    // Probe server-native endpoints from the server root even when users configure
+    // the OpenAI-compatible `/v1` base URL for chat completions.
     const configuredBaseUrl = trimTrailingSlashes(
       this.config.localLlmUrl.replace("localhost", "127.0.0.1"),
     );
     const probeBaseUrl = stripTrailingV1Path(configuredBaseUrl);
     let sawUnauthorizedProbe = false;
+    // A probe that TIMED OUT says the event loop was busy, not that the backend
+    // is down (issue #2210). Tracked separately so a loaded daemon cannot cache
+    // itself into a blackout.
     let sawAbortedProbe = false;
     // Several server shapes share a probe URL (LiteLLM and Ollama both use
     // `/`); fetch each URL once per pass.
@@ -334,6 +374,7 @@ export class LocalLlmClient {
       return result;
     };
 
+    // Try to detect which server type is running
     if (signal?.aborted) return false;
     for (const serverConfig of orderedLocalServers(configuredBaseUrl)) {
       const healthUrl = `${probeBaseUrl}${serverConfig.healthEndpoint}`;
@@ -398,6 +439,7 @@ export class LocalLlmClient {
     }
     if (signal?.aborted) return false;
 
+    // Generic check if specific detection failed
     try {
       const modelsUrl = `${probeBaseUrl}/v1/models`;
       const result = await this.fetchWithTimeout(modelsUrl, 2000, undefined, signal);
@@ -480,6 +522,7 @@ export class LocalLlmClient {
    */
   private getContextFromLmsCli(modelId: string): number | null {
     try {
+      // Prefer the resolved helper: HOME may be absent in launchd environments.
       const homeDir = this.resolveHomeDir();
       const lmsPaths = [
         this.config.localLmsCliPath || "",
@@ -494,6 +537,7 @@ export class LocalLlmClient {
         return null;
       }
 
+      // Run `lms ps --json` for loaded models; explicit PATH so lms finds its deps
       log.debug(`LMS CLI: running: ${lmsPath} ps --json`);
       const existingPath = readEnvVar("PATH") || "";
       const result = launchProcessSync(lmsPath, ["ps", "--json"], {
@@ -521,6 +565,7 @@ export class LocalLlmClient {
         return null;
       }
 
+      // Parse JSON output
       let models: Array<{
         identifier?: string;
         modelKey?: string;
@@ -540,6 +585,7 @@ export class LocalLlmClient {
         return null;
       }
 
+      // Find the model matching our configured model ID
       const model = models.find((m) =>
         m.identifier === modelId ||
         m.modelKey === modelId ||
@@ -551,6 +597,7 @@ export class LocalLlmClient {
         return null;
       }
 
+      // Use contextLength (actual configured) or fall back to maxContextLength (model max)
       const contextWindow = model.contextLength || model.maxContextLength;
 
       if (contextWindow) {
@@ -560,6 +607,7 @@ export class LocalLlmClient {
 
       return null;
     } catch (err) {
+      // LMS CLI not available or failed
       const errorMsg = err instanceof Error ? err.message : String(err);
       log.debug(`LMS CLI: failed - ${errorMsg}`);
       return null;
@@ -632,27 +680,34 @@ export class LocalLlmClient {
   getCachedContextWindow(modelId: string): number | null {
     const now = Date.now();
 
+    // 1. Check ModelRegistry for persisted context window
     if (this.modelRegistry) {
       const caps = this.modelRegistry.getCapabilities(modelId);
       if (caps.source === "lmstudio" && caps.contextWindow) {
         log.debug(`ModelRegistry: using persisted LM Studio context: ${caps.contextWindow}`);
+        // Also update memory cache
         this.cachedLmsContext = caps.contextWindow;
         this.lastLmsCheck = now;
         return caps.contextWindow;
       }
     }
 
+    // 2. Return in-memory cached value if still valid
     if (this.cachedLmsContext && now - this.lastLmsCheck < LocalLlmClient.LMS_CACHE_INTERVAL_MS) {
       log.debug(`LMS CLI: returning in-memory cached context: ${this.cachedLmsContext}`);
       return this.cachedLmsContext;
     }
 
+    // 3. Try LMS CLI (authoritative source)
     const lmsInfo = this.getLmsModelInfo(modelId);
     if (lmsInfo?.contextLength) {
       this.cachedLmsContext = lmsInfo.contextLength;
       this.lastLmsCheck = now;
+      // Calculate appropriate output tokens based on context size
+      // Use 12.5% of context window, capped at 16K (generous but safe)
       const calculatedOutputTokens = Math.min(Math.floor(lmsInfo.contextLength / 8), 16384);
       const outputTokens = Math.max(calculatedOutputTokens, 4096); // Minimum 4K
+      // Persist to ModelRegistry with detected capabilities
       if (this.modelRegistry) {
         this.modelRegistry.setCapabilities(modelId, {
           maxPositionEmbeddings: lmsInfo.maxContextLength || lmsInfo.contextLength,
@@ -666,10 +721,12 @@ export class LocalLlmClient {
       return lmsInfo.contextLength;
     }
 
+    // Legacy: Try LMS CLI context only (fallback)
     const legacyContext = this.getContextFromLmsCli(modelId);
     if (legacyContext) {
       this.cachedLmsContext = legacyContext;
       this.lastLmsCheck = now;
+      // Persist to ModelRegistry with calculated output tokens
       if (this.modelRegistry) {
         const calculatedOutputTokens = Math.min(Math.floor(legacyContext / 8), 16384);
         const outputTokens = Math.max(calculatedOutputTokens, 4096);
@@ -684,6 +741,7 @@ export class LocalLlmClient {
       return legacyContext;
     }
 
+    // 4. Fall back to LM Studio settings.json
     const settingsContext = this.getContextFromLmStudioSettings();
     if (settingsContext) {
       log.info(`LM Studio settings: using default context: ${settingsContext}`);
@@ -695,6 +753,9 @@ export class LocalLlmClient {
     return null;
   }
 
+  /**
+   * Clear the LMS context cache. Call this when the model changes.
+   */
   clearContextCache(): void {
     this.cachedLmsContext = null;
     this.lastLmsCheck = 0;
@@ -816,7 +877,8 @@ export class LocalLlmClient {
       chatUrl = baseUrl.endsWith("/v1")
         ? `${baseUrl}/chat/completions`
         : `${baseUrl}/v1/chat/completions`;
-      const isAvailable = await this.checkAvailability(signal, chatUrl, operation);
+      const requestModel = options.model ?? this.config.localLlmModel;
+      const isAvailable = await this.checkAvailability(signal, chatUrl, operation, requestModel);
       if (!isAvailable) {
         log.debug(
           `local LLM: checkAvailability returned false for ${this.config.localLlmUrl} op=${operation}`,
@@ -825,16 +887,22 @@ export class LocalLlmClient {
       }
 
       const promptChars = messages.reduce((sum, m) => sum + (m.content?.length ?? 0), 0);
-      const requestModel = options.model ?? this.config.localLlmModel;
       const requestBody: LocalLlmChatRequestBody = {
         model: requestModel,
         messages,
         temperature: options.temperature ?? 0.7,
+        // Use max_tokens consistent with cloud models
         max_tokens: options.maxTokens ?? 4096,
         stream: false,
       };
       this.nativeSchemaGate.attach(requestBody, options, requestModel);
 
+      // Suppress thinking for operations that benefit from terse output:
+      // thinking-capable models default to thinking-on; `chat_template_kwargs:
+      // { enable_thinking: false }` skips it. Consolidation keeps thinking on;
+      // fast-tier callers can force suppression. Gate on detected backend
+      // support (issue #548): strict OpenAI backends reject the extension with
+      // 400 — fail open when unidentified.
       const shouldSuppressThinking =
         options.forceDisableThinking === true ||
         ((options.disableThinking ?? this._disableThinking) &&
@@ -846,6 +914,11 @@ export class LocalLlmClient {
       ) {
         requestBody.chat_template_kwargs = { enable_thinking: false };
       } else if (shouldSuppressThinking && this.detectedType === "ollama") {
+        // Ollama's /v1 endpoint silently drops `chat_template_kwargs` and
+        // `enable_thinking` — only `reasoning_effort` maps to think-off (issue
+        // #1996). Without it thinking models burn reasoning tokens per
+        // extraction and retry forever. Empty `localLlmReasoningEffort`
+        // disables injection (pre-#1996).
         const effort = this.config.localLlmReasoningEffort;
         if (effort) {
           requestBody.reasoning_effort = effort;
@@ -856,13 +929,17 @@ export class LocalLlmClient {
       log.debug(
         `local LLM: sending request to ${chatUrl} with model ${this.config.localLlmModel}`,
       );
+      // Avoid logging request bodies by default (can contain sensitive user content).
       log.debug(`local LLM: request body length=${requestBodyJson.length}`);
 
-      const effectiveTimeoutMs =
-        typeof options.timeoutMs === "number"
-          ? Math.min(this.config.localLlmTimeoutMs, options.timeoutMs)
-          : this.config.localLlmTimeoutMs;
+      // Extraction floors its dispatcher inactivity budgets at fifteen minutes
+      // (issue #2148 root cause); the sizing lives with the transport budgets.
+      const { effectiveTimeoutMs, transportBudgetMs } = routeBudgets(operation, this.config.localLlmTimeoutMs, options.timeoutMs);
       const maxAttempts = 1 + Math.max(0, this.config.localLlmRetry5xxCount);
+      // COS-447: rate-limit responses (429/503/408, LiteLLM cooldown) get their
+      // own retry budget with exponential full-jitter backoff, and a process-wide
+      // semaphore caps concurrent HTTP attempts. Waits stay bounded by the
+      // request timeout so a short caller budget is never stretched.
       const rateLimit = new LocalLlmRateLimitSession(
         formatLocalLlmPoolKey(chatUrl, operation),
         resolveRateLimitSettings(this.config),
@@ -870,18 +947,21 @@ export class LocalLlmClient {
         effectiveTimeoutMs,
       );
       let lastRateLimitDelayMs: number | null = null;
-      let response: Response | null = null, responseBody = "";
+      let response: ChatWireResponse | null = null, responseBody = "";
       let lastAbortError: Error | null = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         response = null;
         responseBody = "";
+        // Wait out the shared endpoint backoff, then take a concurrency slot.
         const gate = await rateLimit.beforeAttempt(signal);
         if (gate.kind === "skip") {
           log.warn(gate.reason === "queue"
             ? `local LLM concurrency queue exceeded the ${effectiveTimeoutMs}ms request budget; skipping request (op=${operation})`
             : `local LLM rate-limit backoff active (${gate.remainingMs}ms remaining); skipping request (op=${operation})`);
-          if (options.failureDiag)
+          if (options.failureDiag) {
             options.failureDiag.lastError = Object.assign(new Error("local LLM rate limited"), { status: 429 });
+            options.failureDiag.sawTransientAttempt = true;
+          }
           return null;
         }
         if (gate.kind === "aborted") return null;
@@ -898,12 +978,12 @@ export class LocalLlmClient {
         }
         const attemptTimeout = setTimeout(() => attemptAbort.abort(), effectiveTimeoutMs);
         const routingHeaders = buildLocalLlmRoutingHeaders(operation, options.priority);
-        const postAttempt = (bodyJson: string): Promise<Response> => this.chatTransport.post({
+        const postAttempt = (bodyJson: string): Promise<ChatWireResponse> => this.chatTransport.post({
           url: chatUrl,
           headers: this.buildRequestHeaders(routingHeaders),
           body: bodyJson,
           signal: attemptAbort.signal,
-          budgetMs: this.config.localLlmTimeoutMs,
+          budgetMs: transportBudgetMs,
         });
         try {
           response = await postAttempt(requestBodyJson);
@@ -914,6 +994,7 @@ export class LocalLlmClient {
             isUnsupportedJsonSchemaError(`400 ${responseBody}`)
           ) {
             this.nativeSchemaGate.rememberRejection(requestModel);
+            // Match gateway degradation without extending this attempt's deadline.
             delete requestBody.response_format;
             requestBodyJson = JSON.stringify(requestBody);
             log.debug("local LLM rejected native JSON schema; retrying without it");
@@ -932,8 +1013,12 @@ export class LocalLlmClient {
             log.debug(`local LLM failed to read ${response.status} response body: ${options.redactProviderErrors ? "details redacted" : error.message}`);
           } else {
             response = null;
-            if (!isAbortError(err)) throw err;
+            if (!isAbortError(err)) {
+              if (options.failureDiag) options.failureDiag.sawTransientAttempt = true;
+              throw err;
+            }
             lastAbortError = error;
+            if (options.failureDiag) options.failureDiag.sawTransientAttempt = true;
             if (attempt >= maxAttempts) break;
             const backoffMs = this.config.localLlmRetryBackoffMs * attempt;
             log.warn(
@@ -952,6 +1037,9 @@ export class LocalLlmClient {
           rateLimit.onSuccess();
           break;
         }
+        // A transient attempt stays evidence even when a later attempt fails terminally (#3757).
+        if (options.failureDiag && (response.status === 408 || response.status === 429 || response.status >= 500 || isMemoryGuardRefusal(response.status, responseBody)))
+          options.failureDiag.sawTransientAttempt = true;
         if (response.status >= 500 && attempt < maxAttempts) {
           const nonRecoverableReason = extractNonRecoverableBackendReasonFromErrorText(responseBody);
           if (nonRecoverableReason) {
@@ -973,6 +1061,7 @@ export class LocalLlmClient {
           attempt -= 1; // own retry budget; the loop top waits out the backoff
           continue;
         }
+        // A terminal pool-unavailable 503 must not reach the generic 5xx retry.
         if (isTerminalLocalLlmProxyPoolError(response.status, responseBody)) break;
         if (response.status < 500 || attempt >= maxAttempts) break;
 
@@ -1002,9 +1091,14 @@ export class LocalLlmClient {
         if (lastRateLimitDelayMs !== null)
           log.warn(`local LLM rate-limit retries exhausted: op=${operation} retries=${rateLimit.retryCount} nextBackoffMs=${lastRateLimitDelayMs}`);
         let reason = "";
+        let providerMessage: string | undefined;
+        let providerCode: string | undefined;
         try {
-          const parsed = JSON.parse(responseBody) as { error?: { message?: string } };
-          reason = parsed?.error?.message ? ` — ${parsed.error.message}` : "";
+          // SAFETY: OpenAI-compatible error envelope; optional fields read defensively.
+          const parsed = JSON.parse(responseBody) as { error?: { message?: string; code?: unknown } };
+          providerMessage = parsed?.error?.message;
+          providerCode = parsed?.error?.code === undefined ? undefined : String(parsed.error.code);
+          reason = providerMessage ? ` — ${providerMessage}` : "";
         } catch {
           if (!options.redactProviderErrors) log.debug(`local LLM error body: ${responseBody.slice(0, 500)}`);
         }
@@ -1021,11 +1115,12 @@ export class LocalLlmClient {
             this.config.localLlm400CooldownMs,
             chatUrl,
             operation,
+            requestModel,
           );
           this.consecutive400s = 0;
           return null;
         }
-        if (response.status === 400) {
+        if (response.status === 400 && !isMemoryGuardRefusal(response.status, responseBody)) {
           this.consecutive400s += 1;
           if (this.consecutive400s >= this.config.localLlm400TripThreshold) {
             this.cooldownUntilMs = Date.now() + this.config.localLlm400CooldownMs;
@@ -1038,10 +1133,14 @@ export class LocalLlmClient {
         } else {
           this.consecutive400s = 0;
         }
-        if (options.failureDiag)
-          options.failureDiag.lastError = Object.assign(new Error("local LLM http failure"), {
-            status: response.status,
-          });
+        if (options.failureDiag) {
+          const lastError = Object.assign(new Error("local LLM http failure"), { status: response.status });
+          // Tag a parameter-refusing rejection so classification parks the
+          // window as a config failure; sanitized — no provider text (#3757).
+          if (isParameterConfigRejection({ code: providerCode, message: providerMessage }))
+            Object.assign(lastError, { code: "unsupported_parameter" });
+          options.failureDiag.lastError = lastError;
+        }
         return null;
       }
       this.consecutive400s = 0;
@@ -1072,6 +1171,7 @@ export class LocalLlmClient {
         return null;
       }
 
+      // Estimate tokens if not provided by local LLM
       const usage = data.usage
         ? {
             promptTokens: data.usage.prompt_tokens ?? 0,
@@ -1132,6 +1232,7 @@ export class LocalLlmClient {
       this.config.localLlmUrl.replace("localhost", "127.0.0.1"),
     );
 
+    // Handle URL construction - localLlmUrl may already include /v1
     const modelsUrl = baseUrl.endsWith("/v1")
       ? `${baseUrl}/models`
       : `${baseUrl}/v1/models`;
@@ -1158,8 +1259,10 @@ export class LocalLlmClient {
           id?: string;
           object?: string;
           owned_by?: string;
+          // LM Studio specific fields
           max_context_length?: number;
           max_tokens?: number;
+          // Ollama specific
           name?: string;
           details?: {
             parameter_size?: string;
@@ -1173,14 +1276,17 @@ export class LocalLlmClient {
         return null;
       }
 
+      // Verbose model listings are noisy on every gateway restart. Keep it debug-only.
       const modelIds = data.data.map((m) => m.id).filter(Boolean);
       log.debug(
         `Local LLM: Found ${modelIds.length} model(s). First 10: ${modelIds.slice(0, 10).join(", ")}`,
       );
 
+      // Find the model matching our configured model ID
       const configuredModel = this.config.localLlmModel;
       let model = data.data.find((m) => m.id === configuredModel);
 
+      // If not found by exact match, try partial match (handle suffixes like @4bit)
       if (!model) {
         model = data.data.find((m) =>
           configuredModel.includes(m.id || "") ||
@@ -1188,6 +1294,7 @@ export class LocalLlmClient {
         );
       }
 
+      // If still not found, use the first loaded model and warn
       if (!model) {
         model = data.data[0];
         const availablePreview = data.data
@@ -1201,8 +1308,10 @@ export class LocalLlmClient {
         );
       }
 
+      // Extract context window - try multiple field names
       let contextWindow = model.max_context_length || model.max_tokens;
 
+      // If API doesn't report context window, try LMS CLI (LM Studio specific)
       if (!contextWindow) {
         log.info("Local LLM: API did not report context window, trying LMS CLI...");
         const lmsContext = this.getCachedContextWindow(model.id || "");
@@ -1245,6 +1354,7 @@ export class LocalLlmClient {
       return { available: false, warnings: ["Could not query local LLM for model info"] };
     }
 
+    // If we have expected context and the server reports one, check for mismatch
     if (expectedContextWindow && modelInfo.contextWindow) {
       if (modelInfo.contextWindow < expectedContextWindow) {
         warnings.push(
@@ -1255,6 +1365,7 @@ export class LocalLlmClient {
       }
     }
 
+    // Warn if server doesn't report context window (common with some local LLM setups)
     if (!modelInfo.contextWindow) {
       warnings.push(
         `Local LLM server did not report context window for ${modelInfo.id}. ` +
@@ -1269,6 +1380,9 @@ export class LocalLlmClient {
     };
   }
 
+  /**
+   * Make a chat completion request to local LLM
+   */
   async chatCompletion(
     messages: Array<{ role: string; content: string }>,
     options: LocalLlmChatCompletionOptions = {},
@@ -1277,6 +1391,9 @@ export class LocalLlmClient {
       log.debug("local LLM: disabled, returning null");
       return null;
     }
+    // Before the cooldown check: this client's 400 cooldown is not the lane's.
+    const lane = this.extractionLane.clientFor(this.config, options.operation, this._disableThinking);
+    if (lane) return await lane.chatCompletion(messages, options);
 
     const remainingMs = this.remainingCooldownMs();
     if (remainingMs > 0) {
@@ -1317,6 +1434,9 @@ export class LocalLlmClient {
 
     return await this.runChatCompletionRequest(messages, options);
   }
+  /**
+   * Estimate tokens when local LLM does not return usage stats.
+   */
   private estimateTokens(
     messages: Array<{ role: string; content: string }>,
     response: string
@@ -1331,11 +1451,15 @@ export class LocalLlmClient {
     };
   }
 
+  /**
+   * Try local LLM first, fallback to cloud provider if configured
+   */
   async withFallback<T>(
     localOperation: () => Promise<T | null>,
     fallbackOperation: () => Promise<T>,
     operationName: string
   ): Promise<T> {
+    // Try local LLM first if enabled
     if (resolveLocalLlmCapabilities(this.config).localLlm) {
       const localResult = await localOperation();
       if (localResult !== null) {
@@ -1343,6 +1467,7 @@ export class LocalLlmClient {
         return localResult;
       }
 
+      // Local failed or unavailable
       if (this.config.localLlmFallback) {
         log.info(`${operationName}: local LLM unavailable, falling back to cloud`);
       } else {
@@ -1350,6 +1475,7 @@ export class LocalLlmClient {
       }
     }
 
+    // Use fallback (cloud provider)
     return fallbackOperation();
   }
 }

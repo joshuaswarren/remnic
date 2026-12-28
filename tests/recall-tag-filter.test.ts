@@ -12,6 +12,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
+import type { LastRecallSnapshot } from "../packages/remnic-core/src/recall-state.js";
 import { EngramAccessService } from "../packages/remnic-core/src/access-service.js";
 import {
   applyTagFilter,
@@ -56,7 +57,7 @@ function buildService(memories: FakeMemory[]) {
     resultPaths: memories.map((m) => m.path),
     sourcesUsed: ["qmd"],
     fallbackUsed: false,
-  };
+  } satisfies LastRecallSnapshot;
   const orchestrator = {
     config: {
       memoryDir: "/tmp/engram",
@@ -78,7 +79,14 @@ function buildService(memories: FakeMemory[]) {
       recallDisclosureEscalationThreshold: 0.5,
       qmdMaxResults: 10,
     },
-    recall: async () => "ctx",
+    recall: async (
+      _query?: string,
+      _sessionKey?: string,
+      options?: { onSnapshot?: (value: LastRecallSnapshot) => void },
+    ) => {
+      options?.onSnapshot?.(snapshot);
+      return "ctx";
+    },
     lastRecall: {
       get: () => snapshot,
       getMostRecent: () => snapshot,

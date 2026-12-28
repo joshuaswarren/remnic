@@ -46,6 +46,8 @@ export class McpFrameReader {
 
   next(): McpFrame | null {
     this.waitingBytes = 0;
+    // A blank line carries no message. Skip it and read the next frame, so a
+    // run of blank lines cannot stall the frames that follow in this buffer.
     for (;;) {
       const frame = this.isHeaderFrame() ? this.nextHeader() : this.nextLine();
       if (frame !== "blank") return frame;
@@ -59,7 +61,13 @@ export class McpFrameReader {
   }
 
   private nextHeader(): McpFrame | null {
-    this.buffer = this.release(this.buffer.subarray(this.buffer.findIndex((byte) => byte > 0x20)));
+    // Blank lines before a header block carry no message; drop them so they
+    // cannot end up inside the first header line.
+    // isHeaderFrame() only calls this when a byte > 0x20 exists, so
+    // findIndex cannot return -1 here; keep the empty-buffer release explicit
+    // anyway rather than relying on subarray(-1)'s keep-last-byte semantics.
+    const first = this.buffer.findIndex((byte) => byte > 0x20);
+    this.buffer = this.release(first < 0 ? Buffer.alloc(0) : this.buffer.subarray(first));
     const headerEnd = this.buffer.indexOf("\r\n\r\n");
     if (headerEnd < 0) {
       if (this.buffer.length <= MCP_STDIO_MAX_FRAME_BYTES) return this.wait();
@@ -69,7 +77,12 @@ export class McpFrameReader {
 
     const headers = this.buffer.subarray(0, headerEnd).toString("utf-8").split("\r\n");
     const lengthHeader = headers.find((line) => line.toLowerCase().startsWith(HEADER_PREFIX));
-    const contentLength = lengthHeader ? Number.parseInt(lengthHeader.split(":")[1]?.trim() ?? "0", 10) : NaN;
+    // Content-Length is a decimal whole token: parseInt would read "12abc" as
+    // 12 and "0x10" as 0, and the mis-framed body then desyncs every later
+    // frame in the stream. A malformed or missing length drops the buffer,
+    // exactly like the negative and NaN cases below.
+    const lengthText = lengthHeader ? lengthHeader.split(":").slice(1).join(":").trim() : "";
+    const contentLength = /^\d+$/.test(lengthText) ? Number.parseInt(lengthText, 10) : Number.NaN;
     if (!Number.isFinite(contentLength) || contentLength < 0) {
       this.buffer = Buffer.alloc(0);
       return null;
@@ -107,6 +120,7 @@ export class McpFrameReader {
     return { kind: "body", text, form: "line" };
   }
 
+  /** An empty view would keep the old allocation alive while the connection idles. */
   private release(view: Buffer<ArrayBuffer>): Buffer<ArrayBuffer> {
     return view.length === 0 ? Buffer.alloc(0) : view;
   }

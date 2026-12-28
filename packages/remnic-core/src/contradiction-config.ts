@@ -1,4 +1,10 @@
+import { z } from "zod";
 import { coerceBool, coerceNumber } from "./connectors/coerce.js";
+import {
+  cusumEnabledSchema,
+  cusumTuningSchema,
+  type CusumTuning,
+} from "./contradiction/cusum-gate.js";
 
 /** Configuration for the nightly contradiction-scan cron (issue #520). */
 export interface ContradictionScanConfig {
@@ -27,8 +33,52 @@ export interface ContradictionLocalizationConfig {
   maxCandidates: number;
 }
 
+/**
+ * Alarm-guarded frozen-baseline CUSUM gating for entity-contradiction
+ * supersession (issue #218): each judge verdict that would retire a settled
+ * fact feeds a per-entity accumulator; auto-resolve only proceeds once the
+ * accumulated signal alarms. One-off marginal verdicts decay instead of
+ * eroding settled facts.
+ */
+export interface ContradictionCusumConfig extends CusumTuning {
+  /** Master switch for the supersede gate. Default true. */
+  enabled: boolean;
+}
+
+export function parseContradictionCusumConfig<Input>(raw: Input): ContradictionCusumConfig {
+  // Field definitions stay single-sourced on cusumTuningSchema.shape; the
+  // literal z.object is what the config-contract extractor statically walks.
+  const schema = z
+    .object({
+      enabled: cusumEnabledSchema,
+      baselineAlpha: cusumTuningSchema.shape.baselineAlpha,
+      slack: cusumTuningSchema.shape.slack,
+      alarm: cusumTuningSchema.shape.alarm,
+    })
+    .strict();
+  return schema.parse(raw ?? {});
+}
+
 export function parseContradictionScanConfig(raw: unknown): ContradictionScanConfig {
-  if (!raw || typeof raw !== "object") {
+  if (raw === undefined) {
+    return {
+      enabled: true,
+      similarityFloor: 0.82,
+      topicOverlapFloor: 0.4,
+      maxPairsPerRun: 500,
+      cooldownDays: 14,
+      autoMergeDuplicates: false,
+    };
+  }
+  const parsedObj = z.object({
+    enabled: z.unknown().optional(),
+    similarityFloor: z.unknown().optional(),
+    topicOverlapFloor: z.unknown().optional(),
+    maxPairsPerRun: z.unknown().optional(),
+    cooldownDays: z.unknown().optional(),
+    autoMergeDuplicates: z.unknown().optional(),
+  }).safeParse(raw);
+  if (!parsedObj.success) {
     return {
       enabled: false,
       similarityFloor: 0.82,
@@ -38,13 +88,13 @@ export function parseContradictionScanConfig(raw: unknown): ContradictionScanCon
       autoMergeDuplicates: false,
     };
   }
-  const src = raw as Record<string, unknown>;
+  const src = parsedObj.data;
   const simFloor = coerceNumber(src.similarityFloor) ?? 0.82;
   const topicFloor = coerceNumber(src.topicOverlapFloor) ?? 0.4;
   const maxPairs = coerceNumber(src.maxPairsPerRun) ?? 500;
   const cooldown = coerceNumber(src.cooldownDays) ?? 14;
   return {
-    enabled: coerceBool(src.enabled) === true,
+    enabled: src.enabled === undefined ? true : coerceBool(src.enabled) === true,
     similarityFloor: Math.min(1, Math.max(0, simFloor)),
     topicOverlapFloor: Math.min(1, Math.max(0, topicFloor)),
     maxPairsPerRun: Math.max(1, maxPairs),

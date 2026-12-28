@@ -115,8 +115,9 @@ test("parseConfig sanitizes openclaw workspace adapter settings", () => {
         dailySummaryGlobs: ["summaries/daily/**/*.md", ""],
         automationNoteGlobs: ["automation/**/*.md", " "],
         workspaceDocGlobs: ["docs/**/*.md", " "],
-        excludeGlobs: ["node_modules/**", ""],
+        excludeGlobs: ["**/node_modules/**", ""],
         sharedSafeGlobs: ["shared/**/*.md", " "],
+        refreshAfterMs: 30_000,
       },
     },
   });
@@ -129,16 +130,27 @@ test("parseConfig sanitizes openclaw workspace adapter settings", () => {
     automationNoteGlobs: ["automation/**/*.md"],
     workspaceDocGlobs: ["docs/**/*.md"],
     excludeGlobs: [
-      ".git/**",
-      "node_modules/**",
-      "dist/**",
-      "build/**",
-      "coverage/**",
+      "**/.git/**",
+      "**/node_modules/**",
+      "**/dist/**",
+      "**/build/**",
+      "**/coverage/**",
       "**/*.log",
       "**/.env*",
       "**/*.pem",
       "**/*.key",
     ],
     sharedSafeGlobs: ["shared/**/*.md"],
+    refreshAfterMs: 30_000,
   });
+});
+
+test("parseConfig accepts zero and rejects non-finite or negative workspace refresh ages", () => {
+  for (const refreshAfterMs of [0, Infinity, NaN, -1]) {
+    const cfg = parseConfig({
+      openaiApiKey: "sk-test",
+      nativeKnowledge: { enabled: true, openclawWorkspace: { enabled: true, refreshAfterMs } },
+    });
+    assert.equal(cfg.nativeKnowledge?.openclawWorkspace?.refreshAfterMs, refreshAfterMs === 0 ? 0 : undefined);
+  }
 });
