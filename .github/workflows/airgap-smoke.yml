@@ -1,0 +1,51 @@
+name: Air-gapped Smoke
+
+# Runs the built server with no network and no model key, stores a memory and
+# recalls it. Fails if any process it starts tries to leave the machine, even
+# when the error is swallowed (scripts/airgap-smoke.mjs).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airgap-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  airgap-smoke:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build core and server
+        run: pnpm --filter @remnic/core build && pnpm --filter @remnic/server build
+
+      - name: Allow the smoke its own network namespace
+        run: |
+          command -v strace >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends strace; }
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Air-gapped smoke (fails on any outbound call)
+        run: node scripts/airgap-smoke.mjs
