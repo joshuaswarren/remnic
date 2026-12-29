@@ -503,7 +503,7 @@ function printReport(report: AbbaReport): void {
 }
 
 /** Map get/set/has calls made by `run`. Unlike ms, this repeats exactly on any host. */
-function countMapOps(run: () => unknown): number {
+function countMapOps(run: () => void): number {
   const { get, set, has } = Map.prototype;
   let ops = 0;
   Map.prototype.get = function (key) {
@@ -666,7 +666,9 @@ for (const [corpus, queries, legacyAdj, indexed] of [
   ["hub", hubQueries, hubAdjLegacy, hubIndexedFast],
   ["sparse", sparseQueries, sparseAdjLegacy, sparseIndexedFast],
 ] as const) {
-  const pageRankOps = (run: (traversal: typeof DEFAULT_TRAVERSAL & { seeds: string[] }) => unknown): number => {
+  const pageRankOps = (
+    run: (traversal: typeof DEFAULT_TRAVERSAL & { seeds: string[] }) => SpreadingActivationResult[],
+  ): number => {
     const at = (iterations: number): number =>
       countMapOps(() => queries.forEach((seeds) => run({ ...DEFAULT_TRAVERSAL, iterations, seeds })));
     return at(DEFAULT_TRAVERSAL.iterations) - at(0);
