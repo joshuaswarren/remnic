@@ -39,14 +39,14 @@ jobs:
       - name: Rebuild native modules
         run: pnpm rebuild better-sqlite3
 
+      - name: THROWAWAY red proof (crash)
+        run: |
+          exit 1
+
       - name: Record 50 consecutive fuzzy watercooler recalls
         run: |
           mkdir -p docs/verification
           pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json
-
-      - name: THROWAWAY red proof (short)
-        run: |
-          node -e "const f=require('fs');const p='docs/verification/g19-fuzzy-recall-latency.json';const r=JSON.parse(f.readFileSync(p,'utf8'));r.latencyMs.samples.pop();f.writeFileSync(p,JSON.stringify(r))"
 
       - name: Upload G19 verification artifact
         if: always()
