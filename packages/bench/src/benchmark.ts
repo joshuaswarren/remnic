@@ -123,6 +123,33 @@ export async function orchestrateBenchmarkRuns<T>(
   };
 }
 
+/**
+ * Boolean-like config flag coercion at the bench execution boundary
+ * (house rule: coerce boolean-like strings at config-read boundaries).
+ * Absent and null resolve false; true/"true"/"1"/"yes"/"on" resolve true;
+ * everything else is a named failure rather than a silent misread.
+ */
+function remnicConfigFlagOn(
+  // The record is the user's remnicConfig payload; this function is the
+  // boundary that gives its flag values their contract (mirrors the
+  // remnic-cli twin).
+  // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
+  remnicConfig: Record<string, unknown> | undefined,
+  key: string,
+): boolean {
+  const value = remnicConfig?.[key];
+  if (value === undefined || value === null) return false;
+  if (value === true) return true;
+  if (value === false) return false;
+  if (Object.prototype.toString.call(value) === "[object String]") {
+    const normalized = String(value).trim().toLowerCase();
+    if (["true", "1", "yes", "on"].includes(normalized)) return true;
+    if (["false", "0", "no", "off", ""].includes(normalized)) return false;
+  }
+  throw new Error(
+    `${key} must be a boolean when provided; received ${String(value)}.`,
+  );
+}
 export async function runBenchmark(
   benchmarkId: string,
   options: RunBenchmarkOptions,
@@ -139,6 +166,16 @@ export async function runBenchmark(
   if (!registeredBenchmark.run) {
     throw new Error(
       `Benchmark "${benchmarkId}" is listed but has not been migrated into @remnic/bench yet.`,
+    );
+  }
+
+  // Default-off alpha gates (docs/releases.md): a definition that declares
+  // defaultOffFlag runs only when that config key resolves true. Absent,
+  // false, and boolean-like string forms are verified in the colocated tests.
+  const gateFlag = registeredBenchmark.meta.defaultOffFlag;
+  if (gateFlag && !remnicConfigFlagOn(options.remnicConfig, gateFlag)) {
+    throw new Error(
+      `Benchmark "${benchmarkId}" is gated by ${gateFlag}; set it to true in the remnic config to opt in (default-off).`,
     );
   }
 

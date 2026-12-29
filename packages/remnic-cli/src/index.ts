@@ -47,6 +47,7 @@ import { writeFile as fsWriteFile } from "node:fs/promises";
 import * as childProcess from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
+import { defaultOffFlagGate } from "./bench-flag-gate.js";
 import {
   parseConfig,
   type PluginConfig,
@@ -1219,8 +1220,10 @@ const MISSING_BENCH_RUNTIME_HINT =
 async function resolveAllBenchmarks(): Promise<string[]> {
   const packageBenchmarks = await loadBenchDefinitionsFromPackage();
   if (packageBenchmarks) {
+    const defaultOffGate = defaultOffFlagGate();
     return packageBenchmarks
       .filter((entry) => entry.runnerAvailable)
+      .filter(defaultOffGate)
       .map((entry) => entry.id);
   }
   return [];

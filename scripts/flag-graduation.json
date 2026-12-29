@@ -901,6 +901,12 @@
       "addedIn": "<=9.69.55",
       "issue": 3032,
       "graduationCriterion": "UNDECIDED: candidate for removal. No graduation criterion has been articulated for this flag; it must either get one or be deleted with its code."
+    },
+    {
+      "flag": "internalCoherenceBenchEnabled",
+      "addedIn": "10.0.269",
+      "issue": 377,
+      "graduationCriterion": "Developer/benchmark harness only (mirrors benchmarkBaselineSnapshotsEnabled): the internal-coherence family registers when the flag is on and ships no behavior change by default. Never graduates to default-on in a shipped default; the entry is deleted when the benchmark is removed."
     }
   ]
 }

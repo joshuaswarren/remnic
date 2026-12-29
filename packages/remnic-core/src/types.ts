@@ -1415,6 +1415,8 @@ export interface PluginConfig
   // Evaluation harness foundation
   evalHarnessEnabled: boolean;
   evalShadowModeEnabled: boolean;
+  /** WB #377 internal-coherence/boundary benchmark family; default-off, registered in flag-graduation.json. */
+  internalCoherenceBenchEnabled: boolean;
   benchmarkBaselineSnapshotsEnabled: boolean;
   benchmarkDeltaReporterEnabled: boolean;
   benchmarkStoredBaselineEnabled: boolean;
