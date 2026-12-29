@@ -727,6 +727,84 @@ test("the config-enabled watercooler runs on a plain agent recall (G19)", async 
   assert.equal(parseConfig({ memoryDir: ".", workspaceDir: "." }).watercoolerRecallEnabled, false);
 });
 
+test("the wired watercooler stays inside the caller's recall deadline (G19)", async (t) => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-watercooler-deadline-"));
+  const orchestrator = new Orchestrator(
+    parseConfig({
+      memoryDir,
+      workspaceDir: memoryDir,
+      qmdEnabled: false,
+      embeddingFallbackEnabled: false,
+      recallPlannerEnabled: false,
+      sharedContextEnabled: false,
+      recallBudgetChars: 4000,
+      watercoolerRecallEnabled: true,
+      namespacesEnabled: true,
+      namespacePolicies: [{ name: "default", readPrincipals: ["alice"], writePrincipals: ["alice"] }],
+    })
+  );
+  t.after(async () => {
+    await orchestrator.destroy();
+    await rm(memoryDir, { recursive: true, force: true });
+  });
+  await orchestrator.initialize();
+  await orchestrator.deferredReady;
+  const service = new EngramAccessService(orchestrator);
+  // The recall itself answers instantly; the discovery search hangs, so only
+  // the caller's deadline timer can settle it.
+  service.recall = async (request) => ({
+    query: request.query,
+    namespace: "default",
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk",
+  });
+  const hanging = Promise.withResolvers<Awaited<ReturnType<typeof service.memorySearch>>>();
+  let searches = 0;
+  service.memorySearch = async () => {
+    searches += 1;
+    return hanging.promise;
+  };
+
+  // An expired caller deadline returns the degraded recall as-is: no search, no field.
+  const expired = await recallThroughOperation(
+    service,
+    { query: "webhook delivery retries", sessionKey: "g19-deadline-expired", deadlineMs: 0 },
+    "alice"
+  );
+  assert.equal(Object.hasOwn(expired, "watercooler"), false);
+  assert.equal(searches, 0);
+
+  // A live deadline bounds the discovery search to the remaining budget, not
+  // its own 3,000 ms default: the timer fires one ms before 120 is still short.
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    const pending = recallThroughOperation(
+      service,
+      { query: "webhook delivery retries", sessionKey: "g19-deadline-tight", deadlineMs: 120 },
+      "alice"
+    );
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(searches, 1, "the discovery search started inside the remaining budget");
+    t.mock.timers.tick(119);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(settled, false, "still waiting one ms before the deadline");
+    t.mock.timers.tick(1);
+    const tight = await pending;
+    assert.match(tight.watercooler?.unavailable ?? "", /took longer than 120 ms/);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
 test("recall and memory_outcome carry the holdout and the watercooler through the real service", async (t) => {
   const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-holdout-e2e-"));
   const orchestrator = new Orchestrator(
