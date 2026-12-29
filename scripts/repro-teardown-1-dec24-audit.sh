@@ -47,7 +47,8 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 # Step 0 — environment receipt
 # ---------------------------------------------------------------------------
-receipt "teardown #1 repro start — $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+# The clock goes to stderr: stdout must repeat exactly (scripts/check-teardown-scripts.mjs).
+receipt "teardown #1 repro start — $(date -u '+%Y-%m-%dT%H:%M:%SZ')" >&2
 receipt "git HEAD: $(git rev-parse --short HEAD)"
 receipt "node: $(command -v node >/dev/null 2>&1 && node --version || echo missing)"
 
