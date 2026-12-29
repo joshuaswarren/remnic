@@ -42,7 +42,8 @@ pnpm install --frozen-lockfile
 
 Counts go to stdout and repeat exactly. Timings and the CPU model go to stderr.
 
-The run at selection time gave these counts:
+[Raw reproduction log](./candidate-3-graph-pagerank.receipts.log) — captured from a clean
+tree at `1feaa437d`, run twice with identical stdout. Its counts are the table below.
 
 | Graph | Nodes | `legacy` | `fast` |
 | --- | ---: | ---: | ---: |
