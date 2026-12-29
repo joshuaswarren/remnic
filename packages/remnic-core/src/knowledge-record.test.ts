@@ -64,6 +64,13 @@ test("a folded record needs non-empty claim and evidence values", () => {
   assert.match(issues({ content: `Verified fact: ${CLAIM}\nEvidence for this verified fact:   `, tags: ["know_fact"] }).join(), reserved);
 });
 
+test("a whitespace-only raw claim is refused before folding, for both kinds", () => {
+  assert.match(issues({ content: "   ", knowledge: "know_fact", evidence: "seen" }).join("\n"), /content: knowledge "know_fact" needs a non-empty claim/);
+  assert.match(issues({ content: " \n\t ", knowledge: "know_fail", evidence: "seen" }).join("\n"), /content: knowledge "know_fail" needs a non-empty claim/);
+  const padded = memoryStoreRequestSchema.parse({ content: `  ${CLAIM}  `, knowledge: "know_fact", evidence: "seen" });
+  assert.equal(padded.content, `Verified fact: ${CLAIM}\nEvidence for this verified fact: seen`);
+});
+
 test("a record sent again with its own tag is the same record", () => {
   const record = { content: CLAIM, knowledge: "know_fail" as const, evidence: "bad magic", tags: ["importer"] };
   const first = memoryStoreRequestSchema.parse(record);

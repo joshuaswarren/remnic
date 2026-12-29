@@ -473,6 +473,12 @@ const memoryStoreRequestFields = z.object({
   if (request.evidence && !request.knowledge) {
     refuse("knowledge", 'evidence needs knowledge: "know_fact" or "know_fail"');
   }
+  // `writeContentSchema` allows whitespace-only text. Folding would trim it away
+  // and the boundary's second parse would then reject the empty claim as a bare
+  // reserved tag. Refuse the raw write here, before the transform, for both kinds.
+  if (request.knowledge && request.content.replace(/\s+/g, " ").trim() === "") {
+    refuse("content", `knowledge "${request.knowledge}" needs a non-empty claim`);
+  }
   // Readers trust these tags, so only a complete record of that kind may carry one —
   // either a raw knowledge+evidence write or the folded record the boundary re-parses.
   // The folded exception applies only when `knowledge` is absent: an explicit
