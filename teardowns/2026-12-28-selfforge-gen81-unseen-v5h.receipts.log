@@ -1,5 +1,5 @@
 [receipt] teardown #2 repro start
-[receipt] run from 175a2923f, clean tree, python 3.11.2
+[receipt] run from 7f4ac3a0e, clean tree, python 3.11.2
 [receipt] campaign log | `moe_gen6_ctrl` | 30/42 | 47/60 | 49/50 | 5/5 | 131/157 |
 [receipt] campaign log | `moe_gen7_ctrl` | 30/42 | 48/60 | 50/50 | 4/5 | 132/157 |
 [receipt] campaign log | `moe_gen81_raw` | 36/42 | 45/60 | 49/50 | 5/5 | 135/157 |
