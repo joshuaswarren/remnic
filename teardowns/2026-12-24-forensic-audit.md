@@ -91,6 +91,30 @@ claimed for that shape. The repro script does count that enumeration on reposito
 code (2026-12-27): the index lists 1,999,000 and 49,995,000 candidates there, every one
 skipped as an exact copy.
 
+### Fixed-budget ablation
+
+The budget is fixed: seeded synthetic corpora at the audit's three scales, counting
+candidate pairs instead of seconds. The "Every pair" row is the pre-#4044 shape, a model
+count of n(n−1)/2. The other rows are pairs the #4044 index lists on repository code.
+
+| Pass | Corpus | 2,000 | 5,000 | 10,000 | Growth, 10,000 / 2,000 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Every pair (model) | any | 1,999,000 | 12,497,500 | 49,995,000 | 25.01x |
+| Governance near-duplicates | density-constant (gated) | 13,052 | 32,527 | 65,730 | 5.04x |
+| Governance near-duplicates | first generator | 24,865 | 170,647 | 718,070 | 28.88x |
+| Governance near-duplicates | look-alike worst case | 1,999,000 | not run | 49,995,000 | 25.01x |
+| Contradiction scan, tag pass | sparse tags | 1,163 | 3,017 | 6,218 | 5.35x |
+
+The governance rows are in the [raw log](./2026-12-24-forensic-audit.receipts.log). That
+run had no installed dependencies, so it skipped the contradiction row;
+[#4236](https://github.com/joshuaswarren/remnic/pull/4236) records it, and the repro
+script reproduces it after an install.
+
+> **Honest negative result:** the index does not make the governance pass near-linear on
+> every corpus. On the first generator's corpus its work still grew 28.88x for 5x the
+> memories, and on the look-alike worst case it saved nothing. See
+> [`honest_negative_results`](#honest_negative_results) for all eight.
+
 ### Other receipts worth keeping
 
 - [#4069](https://github.com/joshuaswarren/remnic/issues/4069) — encrypted backup
@@ -235,7 +259,7 @@ skips loudly.
    every-pair references checking output identity. Three governance shapes: a
    density-constant corpus (gated on near-linear growth), the first generator's corpus
    (reported, see negative #1), and the look-alike worst case. Wall-clock is printed
-   as context only.
+   to stderr, as context only.
 5. Re-derive each of the eight `honest_negative_results` below as a receipt, from the
    snapshot table and the live ledger, and fail if the draft stops citing a figure the
    receipts restate.

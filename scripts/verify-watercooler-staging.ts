@@ -12,6 +12,12 @@
  * `--url`/`--token` verifies an already deployed staging server instead. That
  * mode does not seed; pass `--home-namespace` and use a deployment whose
  * existing memories answer `--query` across projects.
+ *
+ * The local run also asserts adjacent-repo discovery recall across seeded repo
+ * scopes: a fixed set of seeded queries is asked from at least two distinct
+ * repos. Each response must include verified adjacent memories up to the
+ * per-pattern member cap, and the responses together must cover every repo
+ * (#17607 G19).
  */
 
 import { spawnSync } from "node:child_process";
@@ -27,7 +33,7 @@ import { pathToFileURL } from "node:url";
 import { EngramAccessHttpServer, EngramAccessService, Orchestrator, parseConfig } from "@remnic/core";
 import { z } from "zod";
 
-import { watercoolerProjectKey } from "../packages/remnic-core/src/watercooler-recall.js";
+import { MAX_MEMBERS_PER_PATTERN, watercoolerProjectKey } from "../packages/remnic-core/src/watercooler-recall.js";
 
 export const LATENCY_BUDGET_MS = 1000;
 /** Consecutive fuzzy recalls the latency gate requires, each answering in budget. */
@@ -78,6 +84,19 @@ export const STAGE = Object.freeze({
   sharedMemoryVariants: SHARED_MEMORY_VARIANTS,
   fuzzyQueries: FUZZY_QUERIES,
 });
+
+/** Distinct seeded repo scopes (distinct cwds) the scoped-recall gate requires. */
+export const MIN_QUERY_SCOPES = 2;
+/**
+ * The seeded queries of the scoped-recall gate. Each is asked from every seeded
+ * repo scope, so the set as a whole spans at least two distinct repo scopes.
+ * They are fuzzy: no phrasing quotes a seeded memory verbatim.
+ */
+export const SCOPED_RECALL_QUERIES = [
+  "failing webhook deliveries under load",
+  "webhook retry queue backing off under failure",
+  "ingest pipeline giving up on a delivery after retries",
+] as const;
 
 interface RepoPlan {
   slug: string;
@@ -464,6 +483,121 @@ function sharedTermsIn(terms: readonly string[], text: string): number {
 }
 
 /**
+ * One seeded repo scope the scoped-recall gate asks queries from. `project`
+ * is the watercooler project key of the repo's namespace; `sharedMemory` is
+ * the exact failure-retry memory seeded into it.
+ */
+export interface QueryScopeSeed {
+  slug: string;
+  project: string;
+  sharedMemory: string;
+}
+
+/** How the scoped-recall gate resolved: which scopes were asked and which adjacent repos answered. */
+export interface ScopedAdjacentRecallResult {
+  pass: boolean;
+  scopeSlugs: string[];
+  queries: readonly string[];
+  foundAdjacentSlugs: string[];
+  problems: string[];
+}
+
+/** Count only returned members backed by the exact seeded memory, not project listings. */
+async function matchSeededMembers(
+  discoveries: VerifiedDiscovery[],
+  seeds: readonly QueryScopeSeed[],
+  readMemory: MemoryReader
+): Promise<Set<string>> {
+  const matches = new Set<string>();
+  for (const { members } of discoveries) {
+    for (const member of members) {
+      if (!member.verified) continue;
+      const seed = seeds.find(({ project }) => project === member.project);
+      if (seed && (await readMemory(member.namespace, member.path))?.includes(seed.sharedMemory)) {
+        matches.add(seed.slug);
+      }
+    }
+  }
+  return matches;
+}
+
+/**
+ * Ask every seeded query from every scope. The shared lesson can form a single
+ * pattern, so each response must verify as many adjacent repos as that pattern
+ * can return. Every seed must still be verified at least once across all recalls.
+ */
+export async function assertScopedAdjacentRecall(
+  scopes: readonly QueryScopeSeed[],
+  queries: readonly string[],
+  recall: (scope: QueryScopeSeed, query: string) => Promise<WatercoolerDiscovery | null>,
+  readMemory: MemoryReader
+): Promise<ScopedAdjacentRecallResult> {
+  const result: ScopedAdjacentRecallResult = {
+    pass: false,
+    scopeSlugs: scopes.map((scope) => scope.slug),
+    queries,
+    foundAdjacentSlugs: [],
+    problems: [],
+  };
+  if (scopes.length < MIN_QUERY_SCOPES) {
+    result.problems.push(
+      `${scopes.length} scope(s): seeded queries cannot span at least ${MIN_QUERY_SCOPES} distinct repo scopes`
+    );
+    return result;
+  }
+  if (queries.length === 0) {
+    result.problems.push("no seeded queries");
+    return result;
+  }
+  // Stored text does not change across queries; one browse per member serves
+  // both the verification and the seeded-text match.
+  const memoryCache = new Map<string, string | null>();
+  const cachedReadMemory: MemoryReader = async (namespace, memoryPath) => {
+    const key = `${namespace}${memoryPath}`;
+    if (!memoryCache.has(key)) memoryCache.set(key, await readMemory(namespace, memoryPath));
+    return memoryCache.get(key) ?? null;
+  };
+  const found = new Set<string>();
+  for (const scope of scopes) {
+    const others = scopes.filter((other) => other.project !== scope.project);
+    const required = Math.min(others.length, MAX_MEMBERS_PER_PATTERN);
+    for (const query of queries) {
+      const label = `query "${query}" from ${scope.slug}`;
+      const watercooler = await recall(scope, query);
+      if (watercooler === null || watercooler.unavailable !== undefined) {
+        result.problems.push(
+          `${label}: ${watercooler === null ? "no usable watercooler field" : `unavailable (${watercooler.unavailable})`}`
+        );
+        continue;
+      }
+      const discoveries = await verifyDiscoveries(watercooler, {
+        readMemory: cachedReadMemory,
+        homeProject: scope.project,
+      });
+      const matches = await matchSeededMembers(discoveries, others, cachedReadMemory);
+      if (matches.size < required) {
+        const missing = others.filter(({ slug }) => !matches.has(slug));
+        result.problems.push(
+          `${label}: expected ${required} verified adjacent repos, found ${matches.size}; missing ${missing.map(({ slug }) => slug).join(", ")}`
+        );
+      }
+      for (const slug of matches) found.add(slug);
+    }
+  }
+  result.foundAdjacentSlugs = [...found].sort();
+  if (result.problems.length > 0) return result;
+  const unseen = scopes.filter(({ slug }) => !found.has(slug));
+  if (unseen.length > 0) {
+    result.problems.push(
+      `no verified adjacent-repo item(s) across scoped recalls for ${unseen.map(({ slug }) => slug).join(", ")}`
+    );
+    return result;
+  }
+  result.pass = true;
+  return result;
+}
+
+/**
  * Verify the watercooler's claims independently through `readMemory`.
  * An unavailable watercooler cannot back any claim, so it verifies nothing.
  */
@@ -618,6 +752,7 @@ export interface WatercoolerStagingReport {
   query: string;
   projectsSeen: number;
   discoveries: VerifiedDiscovery[];
+  scopedRecall?: ScopedAdjacentRecallResult;
   latencyMs: {
     cold: number;
     warm: number[];
@@ -638,6 +773,11 @@ export function renderReport(report: WatercoolerStagingReport): string[] {
     `watercooler staging: mode ${report.mode}; seeded ${report.repos.length} real git repos with ${report.seededMemories} memories`,
     `watercooler staging: fuzzy query: "${report.query}"`,
   ];
+  if (report.scopedRecall) {
+    lines.push(
+      `watercooler staging: scoped recall ${report.scopedRecall.scopeSlugs.length} scopes x ${report.scopedRecall.queries.length} queries; adjacent repos recalled: ${report.scopedRecall.foundAdjacentSlugs.join(", ")}`
+    );
+  }
   report.discoveries.forEach((discovery, index) => {
     lines.push(
       `watercooler staging: discovery ${index + 1}: ${discovery.projects.join(", ")} — terms ${discovery.sharedTerms.join(", ")} — ${discovery.verified ? "verified" : "UNVERIFIED"}`
@@ -785,13 +925,15 @@ export async function runWatercoolerStagingVerification(
         : `plain recall answered HTTP ${plain.status}`
     );
 
-    const recallWithFlag = async (sessionKey: string, query = recallBody.query) => {
-      const result = await call("POST", "/engram/v1/recall", {
+    const recallWithFlag = async (sessionKey: string, query = recallBody.query, cwd?: string) => {
+      const body: RecallRequestBody = {
         ...recallBody,
         query,
         sessionKey,
         watercooler: true,
-      });
+      };
+      if (cwd !== undefined) body.cwd = cwd;
+      const result = await call("POST", "/engram/v1/recall", body);
       return { ...result, data: parseResponse(recallResponseSchema, result.raw) };
     };
 
@@ -852,6 +994,39 @@ export async function runWatercoolerStagingVerification(
     const readMemory = memoryReader(call, staging?.memoryDir);
     const homeProject = watercoolerProjectKey(homeNamespace);
     const discoveries = discovery ? await verifyDiscoveries(discovery, { readMemory, homeProject }) : [];
+    let scopedRecall: ScopedAdjacentRecallResult | undefined;
+    if (!external) {
+      const scopedSeeds: QueryScopeSeed[] = [];
+      for (const repo of repos) {
+        const project = watercoolerProjectKey(repo.namespace);
+        if (project === null) continue;
+        scopedSeeds.push({ slug: repo.slug, project, sharedMemory: repo.sharedMemory });
+      }
+      const cwdBySlug = new Map(repos.map((repo) => [repo.slug, repo.dir]));
+      // The seeded queries are fixed even when --query customizes the corpus
+      // probe: only the seeded phrasings can retrieve the seeded shared lesson.
+      scopedRecall = await assertScopedAdjacentRecall(
+        scopedSeeds,
+        SCOPED_RECALL_QUERIES,
+        async (scope, query) => {
+          const result = await recallWithFlag(
+            `staging-watercooler-scope-${scope.slug}-${SCOPED_RECALL_QUERIES.indexOf(query)}`,
+            query,
+            cwdBySlug.get(scope.slug)
+          );
+          return result.status === 200 && result.data?.watercooler ? result.data.watercooler : null;
+        },
+        readMemory
+      );
+      log.record(
+        "scoped-adjacent-recall",
+        scopedRecall.pass,
+        scopedRecall.pass
+          ? `${scopedRecall.scopeSlugs.length} seeded repo scopes x ${scopedRecall.queries.length} seeded queries: ` +
+              `each response met the adjacent-repo member target; verified across all recalls: ${scopedRecall.foundAdjacentSlugs.join(", ")}`
+          : scopedRecall.problems.slice(0, 3).join("; ")
+      );
+    }
     const spanning = homeProject
       ? discoveries.flatMap((item) => {
           if (!item.verified) return [];
@@ -904,6 +1079,7 @@ export async function runWatercoolerStagingVerification(
       query: options.query,
       projectsSeen: discovery?.projectsSeen ?? 0,
       discoveries,
+      scopedRecall,
       latencyMs: {
         cold: cold.elapsedMs,
         warm: usableLatencies,

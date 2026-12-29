@@ -489,6 +489,12 @@ function parseOptionalEnvName(raw: unknown, property: string): string | undefine
   return raw;
 }
 
+export function resolveOpenaiApiKey(value: string): string | undefined {
+  // Only the entire placeholder written by `remnic init` is optional.
+  if (value === "${OPENAI_API_KEY}" && !readEnvVar("OPENAI_API_KEY")) return undefined;
+  return resolveEnvVars(value);
+}
+
 export function resolveEnvVars(value: string): string {
   const resolved = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, envVar: string) => {
     const envValue = readEnvVar(envVar);
@@ -791,7 +797,7 @@ export function parseConfig(
     // operator wants Remnic to use local LLMs and never try direct OpenAI.
     apiKey = undefined;
   } else if (typeof cfg.openaiApiKey === "string" && cfg.openaiApiKey.length > 0) {
-    apiKey = resolveEnvVars(cfg.openaiApiKey);
+    apiKey = resolveOpenaiApiKey(cfg.openaiApiKey);
   } else if (modelSource === "gateway") {
     // Gateway mode deliberately delegates LLM calls to OpenClaw's model chain.
     // Do not implicitly capture OPENAI_API_KEY from the Remnic process env here:
@@ -801,9 +807,6 @@ export function parseConfig(
   } else {
     apiKey = readEnvVar("OPENAI_API_KEY");
   }
-
-  // API key is optional at load time — retrieval works without it.
-  // Extraction will log a warning if called without a key.
 
   const taskModelChain = parseModelChainConfig(cfg.taskModelChain, "taskModelChain");
   // Gateway-routed background tasks (flush plan, hourly summary cron, recall

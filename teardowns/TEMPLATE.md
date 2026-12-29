@@ -51,6 +51,19 @@ receipt are not allowed here. Include the full ledger of issues/PRs the audit fi
 | --- | ---: |
 | {{verbatim number}} | {{verbatim number}} |
 
+### Fixed-budget ablation
+
+{{Hold the budget fixed (same seeds, same scales) and count work, not wall-clock. One row
+for the baseline, one per variant, including the variants that did not help.}}
+
+| Variant | Corpus | {{small}} | {{medium}} | {{large}} | Growth, {{large}} / {{small}} |
+| --- | --- | ---: | ---: | ---: | ---: |
+| {{baseline}} | {{corpus}} | {{count}} | {{count}} | {{count}} | {{ratio}} |
+| {{with the fix}} | {{corpus}} | {{count}} | {{count}} | {{count}} | {{ratio}} |
+
+> **Honest negative result:** {{the row where the fix did not help, in one or two
+> sentences}}. See [`honest_negative_results`](#honest_negative_results) for the rest.
+
 ### Other receipts worth keeping
 
 - {{Link to the issue and quote the observed result.}}
