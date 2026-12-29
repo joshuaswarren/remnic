@@ -57,11 +57,13 @@ def check(ok, msg):
 
 def checkout_receipt():
     """Name the commit and Python that ran, so a committed log says which tree produced it."""
+    here = Path(__file__).resolve().parent  # the repo holding the script, not the caller's cwd
     try:
         sha = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], capture_output=True,
-                             text=True, check=True, timeout=30).stdout.strip()
+                             text=True, check=True, timeout=30, cwd=here).stdout.strip()
         dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
-                               capture_output=True, text=True, check=True, timeout=120).stdout.strip()
+                               capture_output=True, text=True, check=True, timeout=120,
+                               cwd=here).stdout.strip()
         where = f"{sha}, {'DIRTY' if dirty else 'clean'} tree"
     except (OSError, subprocess.SubprocessError):
         where = "no git checkout"
@@ -200,6 +202,8 @@ def check_manifest(scripts, shipped_tasks):
 def check_toolkit_scripts(root):
     """Every benchmark script the fetched toolkit contains must match its committed hash."""
     pins = [line.split() for line in SCRIPT_PINS.read_text().splitlines() if line.strip()]
+    check(all(len(p) == 2 for p in pins), "each pin line must be '<sha256>  <path>'")
+    check(len({p[1] for p in pins}) == len(pins) == 7, "pin manifest must list 7 distinct scripts")
     drifted = [path for digest, path in pins
                if hashlib.sha256((root / path).read_bytes()).hexdigest() != digest]
     check(not drifted, f"benchmark scripts differ from the pinned hashes: {drifted}")
