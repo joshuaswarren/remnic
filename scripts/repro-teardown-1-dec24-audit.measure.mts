@@ -53,6 +53,10 @@ if (process.env.REMNIC_NATIVE_TS === "1") {
 const receipt = (line: string): void => {
   console.log(`[receipt] ${line}`);
 };
+/** Wall-clock context goes to stderr: stdout must repeat exactly (scripts/check-teardown-scripts.mjs). */
+const timing = (line: string): void => {
+  console.error(`[receipt] timing (informational, one run per cell) | ${line}`);
+};
 const fail = (line: string): never => {
   console.error(`[receipt] FAIL: ${line}`);
   process.exit(1);
@@ -399,12 +403,10 @@ const REFERENCE_SCALE = 2000; // the one audit scale where the every-pair refere
 const EVERY_PAIR_GROWTH = pairUniverse(10000) / pairUniverse(2000); // ~25x: quadratic by construction
 
 const governanceIndexed = new Map<string, Map<number, number>>();
-const governanceMs = new Map<string, Map<number, number>>();
 const governanceGrowth = new Map<string, number>();
 
 for (const recipe of CORPUS_RECIPES) {
   const indexed = new Map<number, number>();
-  const timings = new Map<number, number>();
   for (const n of AUDIT_SCALES) {
     const corpus = makeAuditCorpus(n, recipe);
     const universe = pairUniverse(n);
@@ -417,7 +419,7 @@ for (const recipe of CORPUS_RECIPES) {
     const unpartitioned = countGovernanceCandidates(corpus, false);
     const started = performance.now();
     const shipped = findSemanticDuplicatePairs(asMemories(corpus));
-    timings.set(n, performance.now() - started);
+    const ms = performance.now() - started;
     const shippedIds = shipped.map(
       (pair): [string, string] => [pair.candidate.frontmatter.id, pair.canonical.frontmatter.id],
     );
@@ -437,15 +439,11 @@ for (const recipe of CORPUS_RECIPES) {
         ` | reduction ${(universe / Math.max(partitioned, 1)).toFixed(0)}x | pairs ${shipped.length}, ` +
         (reference ? "every-pair reference identical" : "every-pair reference checked at 2,000 only"),
     );
-    receipt(
-      `timing (informational, one run per cell) | governance near-duplicates | ${recipe.name} | n=${fmt(n)} | ${timings.get(n)?.toFixed(1)} ms` +
-        ` | pairs=${shipped.length}`,
-    );
+    timing(`governance near-duplicates | ${recipe.name} | n=${fmt(n)} | ${ms.toFixed(1)} ms | pairs=${shipped.length}`);
   }
   const growth2k = indexed.get(2000) ?? 0;
   const growth = growth2k > 0 ? (indexed.get(10000) ?? 0) / growth2k : 0;
   governanceIndexed.set(recipe.name, indexed);
-  governanceMs.set(recipe.name, timings);
   governanceGrowth.set(recipe.name, growth);
   if (recipe.densityConstant) {
     if (growth >= 15) {
@@ -546,9 +544,7 @@ if (generatePairs) {
         ` | indexed ${fmt(indexed)} | reduction ${(universe / Math.max(indexed, 1)).toFixed(0)}x` +
         ` | queued ${shipped.length} (entity strategy + tag pass), every-pair reference identical`,
     );
-    receipt(
-      `timing (informational, one run per cell) | contradiction scan, sparse tags | n=${fmt(n)} | ${ms.toFixed(1)} ms | queued=${shipped.length}`,
-    );
+    timing(`contradiction scan, sparse tags | n=${fmt(n)} | ${ms.toFixed(1)} ms | queued=${shipped.length}`);
   }
   scanGrowth = (scanIndexed.get(2000) ?? 0) > 0 ? (scanIndexed.get(10000) ?? 0) / (scanIndexed.get(2000) ?? 1) : 0;
   cited(
@@ -675,7 +671,7 @@ cited(`${sparseTrail}, ${sparseGrowth.toFixed(2)}x)`);
 receipt(
   `negative #1: the pre-fix headline (184.5 s at 10,000) is not reproducible by design — #4044 removed the quadratic scans.` +
     ` 10,000 cell, fixed budget: the index enumerates ${fmt(indexedAt(SPARSE, 10000))} of ${fmt(universe10k)} pairs on the density-constant corpus` +
-    ` (shipped pass ${governanceMs.get(SPARSE)?.get(10000)?.toFixed(0) ?? "n/a"} ms here, informational) and ${fmt(indexedAt(DENSE, 10000))} on the` +
+    ` and ${fmt(indexedAt(DENSE, 10000))} on the` +
     ` first generator's corpus (fixed vocabulary, chained copies), which stays quadratic-shaped (${denseGrowth.toFixed(2)}x; ${denseTrail}).` +
     ` Scoped on purpose: the look-alike worst case still enumerates every pair (${fmt(worst10k.indexed)} at 10,000) and returns none`,
 );

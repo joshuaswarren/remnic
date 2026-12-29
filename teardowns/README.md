@@ -38,7 +38,11 @@ that re-runs the audit steps:
 - One `[receipt]` line per step, so the output is itself evidence.
 - Optional steps (network, toolchain) skip loudly with a receipt instead of failing.
 - Exit status reflects verification failures only.
+- stdout is identical on every run. Clocks, timings and other run context go to stderr.
 - Machine-independent: no absolute home paths, no machine names, `~`/`$HOME` in examples.
+
+CI runs every teardown's scripts twice and fails if one is missing, errors, or prints
+different stdout the second time. Check locally with `node scripts/check-teardown-scripts.mjs`.
 
 ## Preview the site
 
