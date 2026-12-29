@@ -244,10 +244,11 @@ try {
       if (adjacentMembers.length > 0 && out.watercooler?.unavailable === undefined) discoveries += 1;
       // Validate every surfaced member before the adjacent filter: a member
       // whose key went missing is dropped by the filter, so checking only the
-      // survivors could never fail.
+      // survivors could never fail. The payload is untrusted live output, so
+      // the constructor check skips a non-string key instead of crashing.
       if (
         adjacentMembers.length > 0 &&
-        allMembers.every((member) => member.project.length > 0)
+        allMembers.every((member) => member.project?.constructor === String && member.project.length > 0)
       ) {
         slugs += 1;
       }
