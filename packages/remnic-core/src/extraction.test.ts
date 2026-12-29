@@ -10,8 +10,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { classifyExtractionThrownError, classifyFallbackParseFailure, formatExtractionParseFailureLog } from "./extraction.js";
+import { parseConfig } from "./config.js";
+import { classifyExtractionThrownError, classifyFallbackParseFailure, ExtractionEngine, formatExtractionParseFailureLog } from "./extraction.js";
 import { classifyLocalLlmRejected, LocalLlmRejectedError } from "./extraction-error-classification.js";
+import { log } from "./logger.js";
+
+test("extraction names OPENAI_API_KEY only when no model can serve the request (#4258)", async (t) => {
+  const warnings = t.mock.method(log, "warn", (..._args: Parameters<typeof log.warn>) => {});
+  const engine = new ExtractionEngine({ ...parseConfig({}), openaiApiKey: undefined });
+  const messages = () => warnings.mock.calls.map(({ arguments: [message] }) => message).join("\n");
+  assert.doesNotMatch(messages(), /OpenAI API key|OPENAI_API_KEY/);
+  const result = await engine.extract([
+    { role: "user", content: "Remember that I prefer green over blue for project Moonlight.", timestamp: "2026-01-01T12:00:00Z" },
+  ]);
+  assert.equal(result.extractionFailureClass, "auth_config");
+  assert.match(messages(), /set OPENAI_API_KEY for direct OpenAI extraction/);
+});
 
 test("classifyExtractionThrownError: 401/403 → auth_config", () => {
   assert.equal(classifyExtractionThrownError({ status: 401 }), "auth_config");
