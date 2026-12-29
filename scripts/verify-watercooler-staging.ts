@@ -809,6 +809,8 @@ export interface WatercoolerStagingReport {
   ok: boolean;
   mode: "local" | "external";
   repos: string[];
+  /** The seeded repos with the fields the knowledge-label binder needs. */
+  seededRepos: readonly { slug: string; namespace?: string; sharedMemory: string }[];
   seededMemories: number;
   query: string;
   projectsSeen: number;
@@ -1149,6 +1151,7 @@ export async function runWatercoolerStagingVerification(
       ok: failures.length === 0,
       mode: external ? "external" : "local",
       repos: repos.map((repo) => repo.slug),
+      seededRepos: repos.map(({ slug, namespace, sharedMemory }) => ({ slug, namespace, sharedMemory })),
       seededMemories: repos.reduce((count, repo) => count + repo.memoryIds.length, 0),
       query: options.query,
       projectsSeen: discovery?.projectsSeen ?? 0,

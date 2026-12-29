@@ -311,8 +311,12 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   }
   // Each label must come from the repo seeded with that kind, not from any
   // snippet anywhere in the report.
+  assert.ok(report.seededRepos.length >= 3);
+  for (const repo of report.seededRepos) {
+    assert.equal(typeof repo.namespace, "string", `${repo.slug} has a project namespace`);
+  }
   assert.deepEqual(
-    adjacentKnowledgeRecordProblems(report.repos, report.discoveries.flatMap((discovery) => discovery.members)),
+    adjacentKnowledgeRecordProblems(report.seededRepos, report.discoveries.flatMap((discovery) => discovery.members)),
     []
   );
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
@@ -323,6 +327,19 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   assert.equal(report.latencyMs.samples.length, FUZZY_SAMPLE_COUNT);
   assert.ok(report.latencyMs.samples.every((sample) => sample.status === 200 && sample.discoveries > 0));
   assert.ok(report.latencyMs.samples.every((sample) => STAGE.fuzzyQueries.includes(sample.query)));
+});
+
+test("adjacentKnowledgeRecordProblems binds members by namespace, not by content alone", () => {
+  const repos = [{ slug: "forge-web", namespace: "ns-web", sharedMemory: "web shares the lesson." }];
+  // Right content, right label, wrong namespace: it is not forge-web's record.
+  const problems = adjacentKnowledgeRecordProblems(repos, [
+    {
+      namespace: "ns-docs",
+      snippet: "Verified fact: web shares the lesson.\nEvidence for this verified fact: seen",
+      verified: true,
+    },
+  ]).join("\n");
+  assert.match(problems, /forge-web has no verified member carrying its seeded know_fact label/);
 });
 
 test("adjacentKnowledgeRecordProblems binds each label to the repo seeded with it", () => {
