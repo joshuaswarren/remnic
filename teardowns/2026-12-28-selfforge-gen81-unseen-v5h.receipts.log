@@ -1,0 +1,21 @@
+[receipt] teardown #2 repro start
+[receipt] run from 7f4ac3a0e, clean tree, python 3.11.2
+[receipt] campaign log | `moe_gen6_ctrl` | 30/42 | 47/60 | 49/50 | 5/5 | 131/157 |
+[receipt] campaign log | `moe_gen7_ctrl` | 30/42 | 48/60 | 50/50 | 4/5 | 132/157 |
+[receipt] campaign log | `moe_gen81_raw` | 36/42 | 45/60 | 49/50 | 5/5 | 135/157 |
+[receipt] campaign log | `moe_ties85_15_d30` | 39/42 | 47/60 | 50/50 | 4/5 | 140/157 |
+[receipt] campaign log | `moe_ties80_20_d35` | 36/42 | 49/60 | 50/50 | 4/5 | 139/157 |
+[receipt] campaign log | `moe_ties70_30_d35` | 41/42 | 48/60 | 50/50 | 4/5 | 143/157 |
+[receipt] campaign log | `moe_sftbase_ties80_20_d35` | 40/42 | 48/60 | 50/50 | 4/5 | 142/157 |
+[receipt] shipped Q4_K_M task rows: 39/42, failed ['v5-hld-020', 'v5-hld-022', 'v5-hld-023']
+[receipt] write-up paired test: b=11 c=0 p=0.000977 (p recomputed; b-c matches the logged gap)
+[receipt] write-up paired test: b=15 c=3 p=0.007538 (p recomputed; b-c matches the logged gap)
+[receipt] Bonferroni over 4 merges: p=0.0039
+[receipt] committed eval_receipt.json is byte-identical to Hugging Face, sha256 45a4c4bb7377ea9032fee6005ca8cfd4171391d2d485b66da333751fecee62cf
+[receipt] committed soup_receipt.json is byte-identical to Hugging Face, sha256 4cc016b6fdd1140a5a9f8c500f36370d85ab8d6f5eb945b47cf05afb6e1eb1e6
+[receipt] receipt JSON scores and paired counts match the log and write-up; adapter sha256 8a1894e8669c109d1e262cb67c39d352d594712528aa4c0d9bd3d0f7c50211a5
+[receipt] benchmark scripts at 290fa75: 7 pinned, all sha256 match
+[receipt] task manifest: 42 tasks, 7 families, none shared with the public split, sha256 e831a119302622b8fbb6f2116234f7cb86d749c54d6b328faef0643e8fd4cb92
+[receipt] shipped Q4_K_M task rows match the manifest's 42 task IDs and families
+[receipt] SKIP live benchmark (pass --endpoint on a CUDA host)
+[receipt] teardown #2 repro complete

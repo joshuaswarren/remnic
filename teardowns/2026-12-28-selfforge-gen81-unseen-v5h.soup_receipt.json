@@ -1,0 +1,19 @@
+{
+  "method": "ties_effective_delta_gpu",
+  "inputs": [
+    "/content/adapters/gen7_moe_ties85_15_d30",
+    "/content/adapters/gen8_moe"
+  ],
+  "weights": [
+    0.7,
+    0.3
+  ],
+  "density": 0.35,
+  "rank": 32,
+  "alpha": 64.0,
+  "modules": 40,
+  "mean_svd_err_pct": 24.71,
+  "mean_sign_agreement": 0.5331,
+  "weights_sha256": "8a1894e8669c109d1e262cb67c39d352d594712528aa4c0d9bd3d0f7c50211a5",
+  "elapsed_s": 7.99
+}
