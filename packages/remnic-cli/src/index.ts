@@ -47,7 +47,7 @@ import { writeFile as fsWriteFile } from "node:fs/promises";
 import * as childProcess from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { defaultOffFlagGate } from "./bench-flag-gate.js";
+import { benchFlagGateRecord, defaultOffFlagGate, resolveDefaultOffFlags } from "./bench-flag-gate.js";
 import {
   parseConfig,
   type PluginConfig,
@@ -1217,10 +1217,10 @@ async function loadBenchDefinitionsFromPackage(): Promise<BenchmarkDefinition[] 
 const MISSING_BENCH_RUNTIME_HINT =
   "@remnic/bench. Build the workspace packages (or install @remnic/bench) and retry.";
 
-async function resolveAllBenchmarks(): Promise<string[]> {
+async function resolveAllBenchmarks(parsed: ParsedBenchArgs): Promise<string[]> {
   const packageBenchmarks = await loadBenchDefinitionsFromPackage();
   if (packageBenchmarks) {
-    const defaultOffGate = defaultOffFlagGate();
+    const defaultOffGate = defaultOffFlagGate(benchFlagGateRecord(parsed.remnicConfigPath));
     return packageBenchmarks
       .filter((entry) => entry.runnerAvailable)
       .filter(defaultOffGate)
@@ -3015,6 +3015,8 @@ async function runBenchViaPackage(
       judgeProvider: plan.runtime.judgeProvider,
       internalProvider: plan.runtime.internalProvider,
       remnicConfig: plan.runtime.effectiveRemnicConfig,
+      // Baseline isolates the user config: carry the selection-time default-off opt-in.
+      ...(await resolveDefaultOffFlags(parsed.remnicConfigPath, loadBenchDefinitionsFromPackage, plan.runtime.profile)),
       drainTimeoutMs: plan.runtime.adapterOptions.drainTimeoutMs,
       // Issue #1573 PR1: judge-result cache controls from the CLI flags.
       ...(parsed.noJudgeCache ? { noJudgeCache: true } : {}),
@@ -10503,7 +10505,7 @@ async function cmdBench(rest: string[]): Promise<void> {
   }
 
   let selectedBenchmarks = parsed.all
-    ? await resolveAllBenchmarks()
+    ? await resolveAllBenchmarks(parsed)
     : parsed.benchmarks;
   if (selectedBenchmarks.length === 0) {
     console.error(

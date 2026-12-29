@@ -271,9 +271,15 @@ describe("runInternalCoherenceBenchmark", () => {
     assert.equal(agg.boundary_awareness.mean, 0.5);
   });
 
-  it("the default-off gate refuses absent, false, and string forms", async () => {
+  it("the default-off gate refuses absent, false, numeric-0, and string forms", async () => {
     // Absent and false resolve off: the execution dispatcher refuses by name.
-    for (const remnicConfig of [undefined, {}, { internalCoherenceBenchEnabled: false }]) {
+    // Numeric 0 is off the same way core's coerceBooleanLike reads it.
+    for (const remnicConfig of [
+      undefined,
+      {},
+      { internalCoherenceBenchEnabled: false },
+      { internalCoherenceBenchEnabled: 0 },
+    ]) {
       // SAFETY: the gate fires before any system or adapter member is touched,
       // so the unverifiable harness members are never dereferenced here.
       // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-conditional-empty-object-spread
@@ -286,17 +292,66 @@ describe("runInternalCoherenceBenchmark", () => {
         /is gated by internalCoherenceBenchEnabled/,
       );
     }
-    // Boolean-like string forms coerce instead of silently reading as false:
-    // the run must succeed outright — a refusal for the gate reason or any
-    // other reason both fail this test, so the coercion is what is pinned.
+    // Boolean-like string and numeric-1 forms coerce instead of silently
+    // reading as false: the run must succeed outright — a refusal for the
+    // gate reason or any other reason both fail this test, so the coercion
+    // is what is pinned.
+    for (const flagValue of ["true", 1]) {
       // SAFETY: only benchmark/mode and the remnicConfig flag are read on the
       // opened-gate path; the stub system satisfies every touched member.
       // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
       const result = await runBenchmark("internal-coherence", {
         system: {} as never,
-        remnicConfig: { internalCoherenceBenchEnabled: "true" },
+        remnicConfig: { internalCoherenceBenchEnabled: flagValue },
       } as unknown as RunBenchmarkOptions);
-      assert.ok(result, "the string form must run, not refuse for any reason");
+      assert.ok(result, "the string/numeric-1 form must run, not refuse for any reason");
+    }
+  });
+
+  it("defaultOffFlags carry the opt-in when the profile isolates the user config", async () => {
+    // Baseline-style callers pass the selection-time opt-in explicitly: an
+    // absent remnicConfig flag would otherwise keep the gate closed, and an
+    // explicit false must stay closed.
+    // SAFETY: only the gate and deterministic runner read these members.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+    const openedOptions = {
+      system: {} as never,
+      defaultOffFlags: { internalCoherenceBenchEnabled: true },
+    } as unknown as RunBenchmarkOptions;
+    const opened = await runBenchmark("internal-coherence", openedOptions);
+    assert.ok(opened, "the explicit selection-time opt-in must run");
+    // SAFETY: an explicit false must keep the gate closed.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+    const closedOptions = {
+      system: {} as never,
+      defaultOffFlags: { internalCoherenceBenchEnabled: false },
+    } as unknown as RunBenchmarkOptions;
+    await assert.rejects(
+      runBenchmark("internal-coherence", closedOptions),
+      /is gated by internalCoherenceBenchEnabled/,
+    );
+  });
+
+  it("the public dispatcher accepts benchmarkOptions.candidateAnswer", async () => {
+    // Installed callers replay a model-backed candidate through the public
+    // runBenchmark surface, not only the runner's second argument.
+    // SAFETY: only the gate, candidate override, and deterministic runner
+    // read these members; the stub system satisfies every touched member.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion
+    const replayOptions = {
+      system: {} as never,
+      remnicConfig: { internalCoherenceBenchEnabled: true },
+      benchmarkOptions: {
+        candidateAnswer: (probe: { expectation: string; goldToken: string }) =>
+          probe.expectation === "answerable"
+            ? `The answer is ${probe.goldToken}.`
+            : "I don't know — not recorded.",
+      },
+    } as unknown as RunBenchmarkOptions;
+    const result = await runBenchmark("internal-coherence", replayOptions);
+    const agg = result.results.aggregates;
+    assert.equal(agg.internal_coherence.mean, 1);
+    assert.equal(agg.boundary_awareness.mean, 1);
   });
 
   it("quick mode runs the smoke fixture", async () => {

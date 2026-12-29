@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import {
   type FallbackLlmRuntimeContext,
   resolvePluginEntry,
+  resolveRemnicConfigRecord,
   setCodexCliFallbackRunnerForProcess,
   type GatewayConfig,
   type CodexCliFallbackRunner,
@@ -374,16 +375,12 @@ export async function resolveBenchRuntimeProfile(
 async function loadRemnicConfigFile(
   filePath: string,
 ): Promise<Record<string, unknown>> {
-  const parsed = await loadJsonObject(filePath, "Remnic config");
-  const remnic = parsed.remnic;
-  if (isPlainObject(remnic)) {
-    return { ...remnic };
-  }
-  const engram = parsed.engram;
-  if (isPlainObject(engram)) {
-    return { ...engram };
-  }
-  return parsed;
+  // Canonical record resolution (core config-record.ts): flat keys are
+  // fallbacks, a nested remnic/engram block wins on conflicts, so selection
+  // and execution normalize the selected file identically.
+  return resolveRemnicConfigRecord(
+    await loadJsonObject(filePath, "Remnic config"),
+  );
 }
 
 async function loadOpenclawRuntimeConfig(

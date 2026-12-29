@@ -141,6 +141,10 @@ function remnicConfigFlagOn(
   if (value === undefined || value === null) return false;
   if (value === true) return true;
   if (value === false) return false;
+  // Config JSON may carry numeric booleans; core's coerceBooleanLike maps
+  // 1/0 the same way (connectors/coerce.ts).
+  if (value === 1) return true;
+  if (value === 0) return false;
   if (Object.prototype.toString.call(value) === "[object String]") {
     const normalized = String(value).trim().toLowerCase();
     if (["true", "1", "yes", "on"].includes(normalized)) return true;
@@ -171,9 +175,15 @@ export async function runBenchmark(
 
   // Default-off alpha gates (docs/releases.md): a definition that declares
   // defaultOffFlag runs only when that config key resolves true. Absent,
-  // false, and boolean-like string forms are verified in the colocated tests.
+  // false, and boolean-like string/numeric forms are verified in the
+  // colocated tests. Callers whose runtime profile isolates execution from
+  // the user's config (baseline) carry the selection-time opt-in explicitly
+  // via defaultOffFlags; an explicit false keeps the gate closed.
   const gateFlag = registeredBenchmark.meta.defaultOffFlag;
-  if (gateFlag && !remnicConfigFlagOn(options.remnicConfig, gateFlag)) {
+  if (
+    gateFlag &&
+    !(options.defaultOffFlags?.[gateFlag] ?? remnicConfigFlagOn(options.remnicConfig, gateFlag))
+  ) {
     throw new Error(
       `Benchmark "${benchmarkId}" is gated by ${gateFlag}; set it to true in the remnic config to opt in (default-off).`,
     );

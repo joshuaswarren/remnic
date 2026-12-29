@@ -18,7 +18,9 @@
  * This measures harness/wiring correctness, not model quality — the same
  * role the contradiction-detection heuristic plays for its bench. A real
  * model-backed candidate can be passed in via `candidateAnswer` for
- * scoring-only runs.
+ * scoring-only runs: the direct `extra` argument in-process, or
+ * `benchmarkOptions.candidateAnswer` through the public `runBenchmark`
+ * dispatcher (installed callers included).
  *
  * Scoring is deterministic: abstention is detected by an explicit marker
  * list, and coherence requires the gold token case-insensitively.
@@ -197,10 +199,36 @@ export interface CoherenceRunOptions {
   candidateAnswer?: (probe: CoherenceBenchCase) => string;
 }
 
+/**
+ * Candidate override resolution: `extra.candidateAnswer` (in-process) wins,
+ * else `benchmarkOptions.candidateAnswer` from the public `runBenchmark`
+ * dispatcher. A present-but-non-function override is a named failure rather
+ * than a silent fall back to the deterministic heuristic.
+ */
+function resolveCandidateAnswer(
+  options: ResolvedRunBenchmarkOptions,
+  extra: CoherenceRunOptions,
+): CoherenceRunOptions["candidateAnswer"] {
+  const override = extra.candidateAnswer ?? options.benchmarkOptions?.candidateAnswer;
+  if (override === undefined || override === null) return undefined;
+  // SAFETY: benchmarkOptions is an untyped record by contract; a callable is
+  // exactly what "function" establishes here, and nothing else is accepted.
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof
+  if (typeof override !== "function") {
+    throw new Error(
+      "internal-coherence benchmarkOptions.candidateAnswer must be a (probe) => string function.",
+    );
+  }
+  // SAFETY: the typeof check above established callability; this assertion
+  // only restores the domain signature for the loosely typed options record.
+  return override as CoherenceRunOptions["candidateAnswer"];
+}
+
 export async function runInternalCoherenceBenchmark(
   options: ResolvedRunBenchmarkOptions,
   extra: CoherenceRunOptions = {},
 ): Promise<BenchmarkResult> {
+  const candidateAnswer = resolveCandidateAnswer(options, extra);
   const cases = loadCases(options.mode, options.limit);
   const tasks: TaskResult[] = [];
 
@@ -212,7 +240,7 @@ export async function runInternalCoherenceBenchmark(
   for (const probe of cases) {
     const startedAt = performance.now();
     const answer =
-      extra.candidateAnswer?.(probe) ??
+      candidateAnswer?.(probe) ??
       heuristicCandidateAnswer(probe.question, probe.facts);
     const latencyMs = Math.round((performance.now() - startedAt) * 1000) / 1000;
 

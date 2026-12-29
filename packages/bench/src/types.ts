@@ -324,6 +324,13 @@ export interface RunBenchmarkOptions {
   internalProvider?: ProviderConfig | null;
   remnicConfig?: Record<string, unknown>;
   benchmarkOptions?: Record<string, unknown>;
+  /**
+   * Selection-time default-off gate opt-in, carried by callers whose runtime
+   * profile isolates execution from the user config (baseline). When present
+   * for a gate key it wins over `remnicConfig`; an explicit false keeps the
+   * gate closed.
+   */
+  defaultOffFlags?: Record<string, boolean>;
   drainTimeoutMs?: number;
   amaBenchJudgeProtocol?: AmaBenchJudgeProtocol;
   amaBenchCrossJudge?: import("./adapters/types.js").BenchJudge;

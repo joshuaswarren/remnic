@@ -158,10 +158,10 @@ test("--all selection resolves to runnable package benchmarks when package metad
   const source = await readFile("packages/remnic-cli/src/index.ts", "utf8");
 
   assert.match(source, /category === "ingestion"/);
-  assert.match(source, /async function resolveAllBenchmarks\(\)/);
+  assert.match(source, /async function resolveAllBenchmarks\(parsed: ParsedBenchArgs\)/);
   assert.match(source, /packageBenchmarks\s*\n\s*\.filter\(\s*\(entry\) =>\s*entry\.runnerAvailable\s*\)/s);
   assert.doesNotMatch(source, /packageBenchmarks[\s\S]*?entry\.meta\?\.category !== "ingestion"/);
-  assert.match(source, /let selectedBenchmarks = parsed\.all\s+\? await resolveAllBenchmarks\(\)/s);
+  assert.match(source, /let selectedBenchmarks = parsed\.all\s+\? await resolveAllBenchmarks\(parsed\)/s);
   assert.match(source, /async function resolveKnownBenchmarkIds\(\): Promise<Set<string>>/);
   assert.match(source, /const knownBenchmarkIds = await resolveKnownBenchmarkIds\(\);/);
   assert.match(source, /selectedBenchmarks\.filter\(\(benchmarkId\) => !knownBenchmarkIds\.has\(benchmarkId\)\)/);
