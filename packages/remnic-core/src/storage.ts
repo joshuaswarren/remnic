@@ -2263,7 +2263,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
      * (falling back to the process-wide default); pass an explicit boolean to
      * override per-instance (tests, memory-constrained readers).
      */
-    hotMemoriesCacheEnabledOverride?: boolean
+    hotMemoriesCacheEnabledOverride?: boolean,
+    private readonly secureStoreMemoryRoot = baseDir,
   ) {
     super();
     this.deletionRevisionStore = new DeletionRevisionStore({
@@ -6378,7 +6379,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
       // Admit each still-stale name once in waiting order, then new arrivals.
       const pending = new Set(staleEntityNames);
-      const previous = await readSynthesisOrder(this);
+      const previous = await readSynthesisOrder(this, this.secureStoreMemoryRoot);
       // A newer pass admitted work absent from our snapshot. Leave its rotation intact.
       if (revision !== queueRevision() && previous.some(name => !pending.has(name))) return [];
       const waiting = previous.filter(name => pending.delete(name));

@@ -14,6 +14,7 @@ import {
   serializeEntityFile,
 } from "../packages/remnic-core/src/storage.js";
 import { parseConfig } from "../packages/remnic-core/src/config.js";
+import { NamespaceStorageRouter } from "../packages/remnic-core/src/namespaces/storage.js";
 import { normalizeLegacyEntityName } from "../packages/remnic-core/src/entity-id-normalization.js";
 import { normalizeEntityText } from "../packages/remnic-core/src/entity-schema.js";
 import {
@@ -21,6 +22,7 @@ import {
   serializeEntityTimelineEntry,
 } from "../packages/remnic-core/src/storage/entity-timeline.js";
 import {
+  MAGIC_HEADER_SIZE,
   SecureStoreDecryptError,
   SecureStoreLockedError,
   isEncryptedFile,
@@ -28,7 +30,8 @@ import {
   writeMaybeEncryptedFile,
 } from "../packages/remnic-core/src/secure-store/secure-fs.js";
 import { buildMetadata } from "../packages/remnic-core/src/secure-store/metadata.js";
-import { buildHeader, writeHeader } from "../packages/remnic-core/src/secure-store/header.js";
+import { buildHeader, secureStoreDir, writeHeader } from "../packages/remnic-core/src/secure-store/header.js";
+import { lock, unlock } from "../packages/remnic-core/src/secure-store/keyring.js";
 import { rebuildMemoryProjection } from "../packages/remnic-core/src/maintenance/rebuild-memory-projection.js";
 import {
   rewriteProjectedMemoryEntityReference,
@@ -4414,6 +4417,77 @@ test("only a verified store can rebuild a damaged encrypted synthesis queue", as
   assert.deepEqual(await storage.refreshEntitySynthesisQueue(1), initial);
   assert.equal(isEncryptedFile(await readFile(queuePath)), true);
   assert.deepEqual(await storage.readEntitySynthesisQueue(), initial);
+});
+
+test("bounded synthesis refresh verifies the root key before rebuilding a truncated encrypted queue", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-truncated-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storage = new StorageManager(dir);
+  await storage.ensureDirectories();
+  await storage.writeEntity("Cedar", "project", ["Pending evidence."], { source: "extraction" });
+  const derivedKey = Buffer.alloc(32, 5);
+  const header = buildHeader({ derivedKey, metadata: buildMetadata({ algorithm: "scrypt", salt: Buffer.alloc(16, 5) }) });
+  await writeHeader(dir, header);
+  await storage.setSecureStoreKeyAndWait(derivedKey);
+  const initial = await storage.refreshEntitySynthesisQueue();
+  const queuePath = path.join(storage.stateDir, "entity-synthesis-queue.json");
+  const truncated = (await readFile(queuePath)).subarray(0, MAGIC_HEADER_SIZE + 1);
+  await writeFile(queuePath, truncated);
+
+  await storage.setSecureStoreKeyAndWait(Buffer.alloc(32, 7));
+  await assert.rejects(storage.refreshEntitySynthesisQueue(1), /envelope too short/);
+  assert.deepEqual(await readFile(queuePath), truncated);
+
+  await storage.setSecureStoreKeyAndWait(derivedKey, false);
+  await assert.rejects(storage.refreshEntitySynthesisQueue(1), /envelope too short/);
+  assert.deepEqual(await readFile(queuePath), truncated);
+
+  await storage.setSecureStoreKeyAndWait(derivedKey);
+  const secureDir = secureStoreDir(dir);
+  await rm(secureDir, { recursive: true });
+  await writeFile(secureDir, "not a directory");
+  await assert.rejects(storage.refreshEntitySynthesisQueue(1), { code: "ENOTDIR" });
+  assert.deepEqual(await readFile(queuePath), truncated);
+  await rm(secureDir);
+  await writeHeader(dir, header);
+
+  assert.deepEqual(await storage.refreshEntitySynthesisQueue(1), initial);
+  assert.equal(isEncryptedFile(await readFile(queuePath)), true);
+  assert.deepEqual(await storage.readEntitySynthesisQueue(), initial);
+});
+
+test("bounded synthesis refresh verifies a namespace queue against its owning memory root", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-ns-queue-"));
+  const keyringId = secureStoreDir(memoryDir);
+  t.after(async () => {
+    lock(keyringId);
+    await rm(memoryDir, { recursive: true, force: true });
+  });
+  const derivedKey = Buffer.alloc(32, 5);
+  const metadata = buildMetadata({ algorithm: "scrypt", salt: Buffer.alloc(16, 5) });
+  await writeHeader(memoryDir, buildHeader({ derivedKey, metadata }));
+  unlock(keyringId, Buffer.from(derivedKey));
+  const router = new NamespaceStorageRouter(parseConfig({ memoryDir, namespacesEnabled: true, secureStoreEnabled: true }));
+  const storage = await router.storageFor("team");
+  const queuePath = path.join(storage.stateDir, "entity-synthesis-queue.json");
+  const entityName = normalizeEntityName("Cedar", "project");
+  // Plaintext evidence isolates wrong-key rejection to the queue recovery path.
+  await new StorageManager(storage.dir).writeEntity("Cedar", "project", ["Pending evidence."], { source: "extraction" });
+  assert.deepEqual(await storage.refreshEntitySynthesisQueue(), [entityName]);
+  const damaged = await readFile(queuePath);
+  damaged[damaged.length - 1] ^= 1;
+  await writeFile(queuePath, damaged);
+
+  const wrongKey = Buffer.alloc(32, 7);
+  await writeHeader(storage.dir, buildHeader({ derivedKey: wrongKey, metadata }));
+  await storage.setSecureStoreKeyAndWait(wrongKey);
+  await assert.rejects(storage.refreshEntitySynthesisQueue(1), SecureStoreDecryptError);
+  assert.deepEqual(await readFile(queuePath), damaged);
+
+  await router.storageFor("team"); // Reinstall the root key through the production router.
+  assert.deepEqual(await storage.refreshEntitySynthesisQueue(1), [entityName]);
+  assert.equal(isEncryptedFile(await readFile(queuePath)), true);
+  assert.deepEqual(await storage.readEntitySynthesisQueue(), [entityName]);
 });
 
 test("an older scan cannot replace a newer rotation that admitted another entity", async (t) => {
