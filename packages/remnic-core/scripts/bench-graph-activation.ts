@@ -502,6 +502,30 @@ function printReport(report: AbbaReport): void {
   );
 }
 
+/** Map get/set/has calls made by `run`. Unlike ms, this repeats exactly on any host. */
+function countMapOps(run: () => void): number {
+  const { get, set, has } = Map.prototype;
+  let ops = 0;
+  Map.prototype.get = function (key) {
+    ops += 1;
+    return get.call(this, key);
+  };
+  Map.prototype.set = function (key, value) {
+    ops += 1;
+    return set.call(this, key, value);
+  };
+  Map.prototype.has = function (key) {
+    ops += 1;
+    return has.call(this, key);
+  };
+  try {
+    run();
+  } finally {
+    Object.assign(Map.prototype, { get, set, has });
+  }
+  return ops;
+}
+
 const opts = parseOptions(process.argv.slice(2));
 const hub = makeHubCorpus(opts.nodes);
 const sparse = makeSparseCorpus(opts.nodes);
@@ -636,4 +660,21 @@ reports.push(
 );
 
 for (const report of reports) printReport(report);
+
+// Map operations the PageRank pass adds: the same warm queries at 8 iterations minus at 0.
+for (const [corpus, queries, legacyAdj, indexed] of [
+  ["hub", hubQueries, hubAdjLegacy, hubIndexedFast],
+  ["sparse", sparseQueries, sparseAdjLegacy, sparseIndexedFast],
+] as const) {
+  const pageRankOps = (
+    run: (traversal: typeof DEFAULT_TRAVERSAL & { seeds: string[] }) => SpreadingActivationResult[],
+  ): number => {
+    const at = (iterations: number): number =>
+      countMapOps(() => queries.forEach((seeds) => run({ ...DEFAULT_TRAVERSAL, iterations, seeds })));
+    return at(DEFAULT_TRAVERSAL.iterations) - at(0);
+  };
+  const legacy = pageRankOps((traversal) => legacySpreadingActivation(legacyAdj, traversal));
+  const fast = pageRankOps((traversal) => runSpreadingActivationSync(indexed, traversal));
+  console.log(`map-ops corpus=${corpus} nodes=${opts.nodes} queries=${queries.length} legacy=${legacy} fast=${fast}`);
+}
 console.log("\nALL PARITY GATES PASSED (bit-identical output across every ABBA rep).");
