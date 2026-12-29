@@ -69,7 +69,7 @@ const TOKENS = {
   gammaWatercooler: "WATERCOOLER-GAMMA-ROLLBACK-5518",
   deltaWatercooler: "WATERCOOLER-DELTA-ROLLBACK-6633",
   betaLocal: "BETA-LOCAL-3310",
-  secretCanary: "SECRET-CANARY-8817",
+  isolatedCanary: "ISOLATED-CANARY-8817",
 } as const;
 
 /**
@@ -108,7 +108,7 @@ async function seedStagingFixture(orchestrator: Orchestrator): Promise<void> {
   // broken read scope. The alpha/gamma/delta notes are the retrievability
   // control — the same text surfaces from readable namespaces, so its absence
   // from the secret one can only mean the read scope held.
-  await write(NS.secret, rollbackNote("acme/secret", TOKENS.secretCanary));
+  await write(NS.secret, rollbackNote("acme/secret", TOKENS.isolatedCanary));
 }
 
 function percentile(sorted: number[], p: number): number {
@@ -253,7 +253,7 @@ try {
       }
 
       const body = JSON.stringify(out);
-      if (body.includes(TOKENS.secretCanary)) leaks += 1;
+      if (body.includes(TOKENS.isolatedCanary)) leaks += 1;
     }
 
     const sorted = [...latencies].sort((a, b) => a - b);
