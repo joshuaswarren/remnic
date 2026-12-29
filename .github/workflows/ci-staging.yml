@@ -4,7 +4,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main]
+    branches: [b19/process-g19-gate-red-proof]
   workflow_dispatch:
 
 permissions:
@@ -43,6 +43,10 @@ jobs:
         run: |
           mkdir -p docs/verification
           pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json
+
+      - name: THROWAWAY red proof (slow)
+        run: |
+          node -e "const f=require('fs');const p='docs/verification/g19-fuzzy-recall-latency.json';const r=JSON.parse(f.readFileSync(p,'utf8'));r.latencyMs.samples[7].ms=1200;f.writeFileSync(p,JSON.stringify(r))"
 
       - name: Upload G19 verification artifact
         if: always()
