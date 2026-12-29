@@ -180,7 +180,7 @@ export class EntitySynthesisCoordinator {
     const queued = await storage.refreshEntitySynthesisQueue(maxEntities);
     let processed = 0;
 
-    for (const entityName of queued) {
+    for (const entityName of queued.slice(0, maxEntities)) {
       try {
         const raw = await storage.readEntity(entityName);
         if (!raw) continue;

@@ -43,3 +43,16 @@ export async function listStaleEntitySynthesisNames(
     .sort((left, right) => compareEntityTimestamps(right.latestTimestamp, left.latestTimestamp))
     .map(({ entityName }) => entityName);
 }
+
+/** The queue is derived. A damaged ordering hint never replaces or hides source evidence. */
+export function parseEntitySynthesisQueue(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && "entityNames" in parsed && Array.isArray(parsed.entityNames)) {
+      return parsed.entityNames.filter((name): name is string => typeof name === "string");
+    }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  return [];
+}

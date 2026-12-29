@@ -4349,6 +4349,25 @@ test("refreshEntitySynthesisQueue orders stale entities by parsed latest timelin
   }
 });
 
+test("overlapping synthesis passes rotate once each and recover damaged queue order", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-rotate-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storage = new StorageManager(dir);
+  await storage.ensureDirectories();
+  for (const name of ["Cedar", "Falcon", "Opal"]) {
+    await storage.writeEntity(name, "project", ["Pending evidence."], { source: "extraction" });
+  }
+  const queuePath = path.join(dir, "state", "entity-synthesis-queue.json");
+  const initial = await storage.refreshEntitySynthesisQueue();
+  assert.equal(initial.length, 3);
+  for (const damaged of ["{", "null"]) {
+    await writeFile(queuePath, damaged);
+    const batches = await Promise.all([storage, new StorageManager(dir)].map(s => s.refreshEntitySynthesisQueue(1)));
+    assert.deepEqual(new Set(batches.flat()), new Set(initial.slice(0, 2)));
+    assert.deepEqual(await storage.readEntitySynthesisQueue(), [initial[2], initial[0], initial[1]]);
+  }
+});
+
 test("refreshEntitySynthesisQueue keeps canonical filenames when headings drift", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-synthesis-queue-filename-"));
   try {
