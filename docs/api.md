@@ -205,7 +205,8 @@ The other projects are read with the caller's own `memory_search` at `scope: "al
 The harness writes memories over HTTP using each repo's `cwd`, then restarts the staging server to warm Orama.
 It verifies adjacent-project discoveries against the staged files, namespace browse, and stored text.
 It then asks the seeded queries from every seeded repo scope. Each response must include verified adjacent-repo memories up to the per-pattern member cap, and the responses together must cover every seeded repo.
-It also asks 50 consecutive fuzzy recalls, each phrased differently at random, and every one must answer HTTP 200 with a discovery in less than 1,000 ms by default.
+It also asks 50 consecutive fuzzy recalls, each phrased differently at random. Every one must answer HTTP 200 with a discovery; their p50 and p95 round-trip latency must both be under 1,000 ms by default, and the slowest sample is gated on the same budget.
+The CI staging job writes the machine-readable result to `docs/verification/g19-fuzzy-recall-latency.json` and uploads it as the `g19-fuzzy-recall-latency-staging` artifact.
 One adjacent repo stores a breakthrough (`know_fact`) and another a dead end (`know_fail`); both must come back labelled.
 
 Use `--repos 4` to test four repos.

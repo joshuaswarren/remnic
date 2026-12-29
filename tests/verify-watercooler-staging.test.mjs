@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import test from "node:test";
 
 import {
   FUZZY_SAMPLE_COUNT,
+  G19_VERIFICATION_ARTIFACT_PATH,
   LATENCY_BUDGET_MS,
   MIN_QUERY_SCOPES,
   SCOPED_RECALL_QUERIES,
@@ -123,13 +125,16 @@ test("verifyDiscoveries reports nothing for an unavailable watercooler without r
   assert.equal(reads, 0);
 });
 
-test("the stage seeds at least three repos with a fuzzy query quoted nowhere verbatim", () => {
+test("the stage seeds at least three repos with fuzzy queries quoted nowhere verbatim", () => {
   assert.ok(STAGE.minRepos >= 3, "at least three seed repos");
   assert.ok(STAGE.sharedMemoryVariants.length >= STAGE.minRepos, "a distinct shared-memory variant per seed repo");
-  const query = STAGE.query.toLowerCase();
-  for (const content of STAGE.sharedMemoryVariants) {
-    assert.ok(!query.includes(content.toLowerCase()), `a seed is quoted verbatim by the query: ${content}`);
-    assert.ok(!content.toLowerCase().includes(query), `the query is quoted verbatim by a seed: ${content}`);
+  assert.ok(STAGE.fuzzyQueries.length >= 4, "several fuzzy phrasings for the 50 latency samples");
+  assert.equal(new Set(STAGE.fuzzyQueries).size, STAGE.fuzzyQueries.length, "fuzzy phrasings are distinct");
+  for (const query of [STAGE.query, ...STAGE.fuzzyQueries].map((value) => value.toLowerCase())) {
+    for (const content of STAGE.sharedMemoryVariants) {
+      assert.ok(!query.includes(content.toLowerCase()), `a seed is quoted verbatim by the query: ${content}`);
+      assert.ok(!content.toLowerCase().includes(query), `the query is quoted verbatim by a seed: ${content}`);
+    }
   }
 });
 
@@ -169,7 +174,7 @@ test("deployed staging requires HTTPS outside loopback", () => {
   }
 });
 
-test("deployed staging verifies browsed discoveries and rejects failed warm recalls", async (t) => {
+test("deployed staging verifies browsed discoveries and rejects failed fuzzy samples", async (t) => {
   const stored = { id: "0", path: "/memories/0.md", content: LESSON };
   let patterns = [pattern("project-payments", "project-checkout")];
   let flagged = 0;
@@ -236,7 +241,7 @@ test("deployed staging verifies browsed discoveries and rejects failed warm reca
   const failed = await runWatercoolerStagingVerification(args);
   assert.equal(failed.discoveries[0]?.verified, true);
   assert.equal(failed.ok, false);
-  assert.match(failed.failures.join("\n"), /fuzzy-sample-latency: \d+\/50 consecutive/);
+  assert.match(failed.failures.join("\n"), new RegExp(`fuzzy-p50-p95-under-budget: 0/${FUZZY_SAMPLE_COUNT} consecutive`));
 
   // A deployed corpus answering `--query` is sampled at that query, not at the seeded lesson.
   patterns = [pattern("project-payments", "project-checkout")];
@@ -255,6 +260,9 @@ test("redactKeyMaterial strips keys and secrets but keeps the rest of the line",
 
 test("renderReport prints PASS or FAIL plus every failure line", () => {
   const base = {
+    schemaVersion: 1,
+    goal: "G19",
+    generatedAt: "2026-12-29T00:00:00.000Z",
     ok: true,
     mode: "local",
     repos: ["forge-api", "forge-web", "forge-docs"],
@@ -262,7 +270,17 @@ test("renderReport prints PASS or FAIL plus every failure line", () => {
     query: STAGE.query,
     projectsSeen: 2,
     discoveries: [],
-    latencyMs: { cold: 34, warm: [10], p50: 10, slowest: 10 },
+    latencyMs: {
+      cold: 34,
+      warm: [10],
+      p50: 10,
+      p95: 10,
+      slowest: 10,
+      budgetMs: LATENCY_BUDGET_MS,
+      sampleCount: 1,
+      percentileMethod: "nearest-rank",
+      samples: [{ index: 1, query: STAGE.query, status: 200, ms: 10, discoveries: 1 }],
+    },
     checks: [],
   };
   const passed = renderReport({ ...base, failures: [] }).join("\n");
@@ -300,8 +318,25 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
     "an adjacent repo's dead end (know_fail) comes back labelled"
   );
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
+  assert.ok(report.latencyMs.p95 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.slowest < LATENCY_BUDGET_MS);
   assert.equal(report.latencyMs.warm.length, FUZZY_SAMPLE_COUNT);
+  assert.equal(report.latencyMs.sampleCount, FUZZY_SAMPLE_COUNT);
+  assert.equal(report.latencyMs.samples.length, FUZZY_SAMPLE_COUNT);
+  assert.ok(report.latencyMs.samples.every((sample) => sample.status === 200 && sample.discoveries > 0));
+  assert.ok(report.latencyMs.samples.every((sample) => STAGE.fuzzyQueries.includes(sample.query)));
+});
+
+test("the CI staging job writes the G19 verification artifact", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/ci-staging.yml", import.meta.url), "utf8");
+  assert.match(workflow, /^ {2}ci-staging:/m);
+  assert.ok(workflow.includes("types: [opened, synchronize, reopened, ready_for_review]"), "ready draft PRs run the job");
+  assert.ok(workflow.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"), "main-push runs are never cancelled");
+  assert.ok(
+    workflow.includes(`pnpm run verify:watercooler-staging --report ${G19_VERIFICATION_ARTIFACT_PATH}`),
+    "the job passes the G19 verification path to the staging harness without an extra argument separator"
+  );
+  assert.ok(workflow.includes(`path: ${G19_VERIFICATION_ARTIFACT_PATH}`), "the job uploads that exact artifact");
 });
 
 // ---------------------------------------------------------------------------

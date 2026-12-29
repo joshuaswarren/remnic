@@ -38,6 +38,8 @@ import { MAX_MEMBERS_PER_PATTERN, watercoolerProjectKey } from "../packages/remn
 export const LATENCY_BUDGET_MS = 1000;
 /** Consecutive fuzzy recalls the latency gate requires, each answering in budget. */
 export const FUZZY_SAMPLE_COUNT = 50;
+/** Where the CI staging job writes the machine-readable G19 verification artifact. */
+export const G19_VERIFICATION_ARTIFACT_PATH = "docs/verification/g19-fuzzy-recall-latency.json";
 const MIN_SHARED_TERMS = 3;
 const MIN_SEED_REPOS = 3;
 const PRINCIPAL = "staging-agent";
@@ -702,9 +704,12 @@ function memoryReader(
   };
 }
 
-function percentile50(values: readonly number[]): number {
+/** Nearest-rank percentile, matching the other recall stress probes. Returns 0 for an empty list. */
+function percentile(values: readonly number[], share: number): number {
+  if (values.length === 0) return 0;
   const sorted = [...values].sort((left, right) => left - right);
-  return sorted[Math.floor(sorted.length / 2)] ?? 0;
+  const rank = Math.ceil(share * sorted.length) - 1;
+  return sorted[Math.min(sorted.length - 1, Math.max(0, rank))] ?? 0;
 }
 
 /** Config errors can embed key material picked up from the environment; never print it. */
@@ -738,15 +743,20 @@ class CheckLog {
   }
 }
 
-/** One consecutive fuzzy recall: what was asked, what came back, how long it took. */
-interface FuzzySample {
+/** One consecutive fuzzy recall: what was asked, what came back, and how long it took. */
+export interface FuzzyLatencySample {
+  index: number;
   query: string;
   status: number;
   ms: number;
   discoveries: number;
+  unavailable?: string;
 }
 
 export interface WatercoolerStagingReport {
+  schemaVersion: 1;
+  goal: "G19";
+  generatedAt: string;
   ok: boolean;
   mode: "local" | "external";
   repos: string[];
@@ -755,7 +765,17 @@ export interface WatercoolerStagingReport {
   projectsSeen: number;
   discoveries: VerifiedDiscovery[];
   scopedRecall?: ScopedAdjacentRecallResult;
-  latencyMs: { cold: number; warm: number[]; p50: number; slowest: number };
+  latencyMs: {
+    cold: number;
+    warm: number[];
+    p50: number;
+    p95: number;
+    slowest: number;
+    budgetMs: number;
+    sampleCount: number;
+    percentileMethod: "nearest-rank";
+    samples: FuzzyLatencySample[];
+  };
   checks: Check[];
   failures: string[];
 }
@@ -781,7 +801,7 @@ export function renderReport(report: WatercoolerStagingReport): string[] {
     }
   });
   lines.push(
-    `watercooler staging: latency cold ${report.latencyMs.cold} ms, ${report.latencyMs.warm.length} fuzzy samples p50 ${report.latencyMs.p50} ms, slowest ${report.latencyMs.slowest} ms against the ${LATENCY_BUDGET_MS} ms reference budget`,
+    `watercooler staging: latency cold ${report.latencyMs.cold.toFixed(1)} ms, ${report.latencyMs.samples.length} fuzzy samples p50 ${report.latencyMs.p50.toFixed(1)} ms, p95 ${report.latencyMs.p95.toFixed(1)} ms, slowest ${report.latencyMs.slowest.toFixed(1)} ms against the ${report.latencyMs.budgetMs} ms budget`,
     `watercooler staging: ${report.ok ? "PASS" : "FAIL"}`
   );
   for (const failure of report.failures) lines.push(`  ${failure}`);
@@ -933,21 +953,34 @@ export async function runWatercoolerStagingVerification(
     const cold = await recallWithFlag("staging-watercooler-verify-cold");
     // Consecutive fuzzy recalls, each phrased differently at random: the gate is
     // every sample, not the median, so a slow phrasing cannot hide behind a fast one.
-    const samples: FuzzySample[] = [];
+    const samples: FuzzyLatencySample[] = [];
     // A corpus reached by `--query` may not answer the seeded webhook lesson at all.
     const sampleQueries = options.query === STAGE.query ? FUZZY_QUERIES : [options.query];
     for (let index = 0; index < FUZZY_SAMPLE_COUNT; index += 1) {
       const query = sampleQueries[randomInt(sampleQueries.length)]!;
       const result = await recallWithFlag(`staging-watercooler-verify-sample-${index}`, query);
       const discovery = result.data?.watercooler;
-      const answered = result.status === 200 && discovery?.unavailable === undefined;
-      samples.push({ query, status: result.status, ms: result.elapsedMs, discoveries: discovery?.patterns?.length ?? 0 });
-      if (!answered) {
-        console.log(`      sample ${index + 1}: HTTP ${result.status} without a usable discovery for "${query}"`);
+      const sample: FuzzyLatencySample = {
+        index: index + 1,
+        query,
+        status: result.status,
+        ms: result.elapsedMs,
+        discoveries: discovery?.patterns?.length ?? 0,
+      };
+      if (discovery?.unavailable !== undefined) sample.unavailable = discovery.unavailable;
+      samples.push(sample);
+      if (result.status !== 200 || sample.discoveries === 0 || sample.unavailable !== undefined) {
+        console.log(
+          `      sample ${index + 1}: HTTP ${result.status} without a usable discovery for "${query}"${sample.unavailable ? ` (${sample.unavailable})` : ""}`
+        );
       }
     }
-    const usable = samples.filter((sample) => sample.status === 200 && sample.discoveries > 0);
-    const p50 = percentile50(usable.map((sample) => sample.ms));
+    const usable = samples.filter(
+      (sample) => sample.status === 200 && sample.discoveries > 0 && sample.unavailable === undefined
+    );
+    const usableLatencies = usable.map((sample) => sample.ms);
+    const p50 = percentile(usableLatencies, 0.5);
+    const p95 = percentile(usableLatencies, 0.95);
 
     const discovery = cold.status === 200 && cold.data?.watercooler ? cold.data.watercooler : null;
     log.record(
@@ -961,13 +994,14 @@ export async function runWatercoolerStagingVerification(
     );
 
     const slowest = samples.reduce((worst, sample) => (sample.ms > worst.ms ? sample : worst));
-    // Gate on the same rounded value the report prints, so a run cannot pass and then read as at-budget.
     log.record(
-      "fuzzy-sample-latency",
+      "fuzzy-p50-p95-under-budget",
       samples.length === FUZZY_SAMPLE_COUNT &&
         usable.length === samples.length &&
-        Math.round(slowest.ms) < options.latencyBudgetMs,
-      `${usable.length}/${samples.length} consecutive fuzzy samples answered HTTP 200 with a discovery; slowest ${slowest.ms.toFixed(1)} ms ("${slowest.query}") against the ${options.latencyBudgetMs} ms budget`
+        p50 < options.latencyBudgetMs &&
+        p95 < options.latencyBudgetMs &&
+        slowest.ms < options.latencyBudgetMs,
+      `${usable.length}/${samples.length} consecutive fuzzy samples answered HTTP 200 with a discovery; p50 ${p50.toFixed(1)} ms, p95 ${p95.toFixed(1)} ms, slowest ${slowest.ms.toFixed(1)} ms ("${slowest.query}") against the ${options.latencyBudgetMs} ms budget`
     );
 
     const readMemory = memoryReader(call, staging?.memoryDir);
@@ -1060,6 +1094,9 @@ export async function runWatercoolerStagingVerification(
 
     const failures = log.entries.filter((entry) => !entry.passed).map((entry) => `${entry.name}: ${entry.detail}`);
     const report: WatercoolerStagingReport = {
+      schemaVersion: 1,
+      goal: "G19",
+      generatedAt: new Date().toISOString(),
       ok: failures.length === 0,
       mode: external ? "external" : "local",
       repos: repos.map((repo) => repo.slug),
@@ -1069,10 +1106,15 @@ export async function runWatercoolerStagingVerification(
       discoveries,
       scopedRecall,
       latencyMs: {
-        cold: Math.round(cold.elapsedMs),
-        warm: usable.map((sample) => Math.round(sample.ms)),
-        p50: Math.round(p50),
-        slowest: Math.round(slowest.ms),
+        cold: cold.elapsedMs,
+        warm: usableLatencies,
+        p50,
+        p95,
+        slowest: slowest.ms,
+        budgetMs: options.latencyBudgetMs,
+        sampleCount: samples.length,
+        percentileMethod: "nearest-rank",
+        samples,
       },
       checks: log.entries,
       failures,
@@ -1096,6 +1138,7 @@ async function main(): Promise<number> {
   for (const line of renderReport(report)) console.log(line);
   console.log(`REPORT=${JSON.stringify(report)}`);
   if (reportPath) {
+    await mkdir(path.dirname(reportPath), { recursive: true });
     await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
     console.log(`report written to ${redactHome(reportPath)}`);
   }
