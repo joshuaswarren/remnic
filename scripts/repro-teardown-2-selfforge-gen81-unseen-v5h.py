@@ -24,6 +24,7 @@ import collections
 import hashlib
 import json
 import math
+import os
 import platform
 import re
 import subprocess
@@ -41,6 +42,10 @@ TOOLKIT_COMMIT = "290fa751dea58133c9970f247ac71e4e9ce58217"
 MANIFEST_SHA256 = "e831a119302622b8fbb6f2116234f7cb86d749c54d6b328faef0643e8fd4cb92"
 # sha256sum -c format: the seven benchmark scripts at TOOLKIT_COMMIT, byte for byte.
 SCRIPT_PINS = STEM.with_suffix(".toolkit-scripts.sha256")
+# Inherited from a hook or another checkout, these would point our git calls at that repo.
+GIT_ENV = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                        "GIT_COMMON_DIR")}
 WINNER, BASELINE = "moe_ties70_30_d35", "moe_gen6_ctrl"
 SUITE_SIZES = {"General-5": 5, "Canary-50": 50, "OptBench-v4": 60, "OptBench-v5h": 42}
 
@@ -60,10 +65,10 @@ def checkout_receipt():
     here = Path(__file__).resolve().parent  # the repo holding the script, not the caller's cwd
     try:
         sha = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], capture_output=True,
-                             text=True, check=True, timeout=30, cwd=here).stdout.strip()
+                             text=True, check=True, timeout=30, cwd=here, env=GIT_ENV).stdout.strip()
         dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
                                capture_output=True, text=True, check=True, timeout=120,
-                               cwd=here).stdout.strip()
+                               cwd=here, env=GIT_ENV).stdout.strip()
         where = f"{sha}, {'DIRTY' if dirty else 'clean'} tree"
     except (OSError, subprocess.SubprocessError):
         where = "no git checkout"
@@ -168,7 +173,7 @@ def check_published(arms, q4_total, paired_tests):
 
 
 def git(*args):
-    subprocess.run(["git", *args], check=True, capture_output=True, text=True, timeout=300)
+    subprocess.run(["git", *args], check=True, capture_output=True, text=True, timeout=300, env=GIT_ENV)
 
 
 def fetch_toolkit(dest):
