@@ -5,7 +5,10 @@ import test from "node:test";
 import {
   FUZZY_SAMPLE_COUNT,
   LATENCY_BUDGET_MS,
+  MIN_QUERY_SCOPES,
+  SCOPED_RECALL_QUERIES,
   STAGE,
+  assertScopedAdjacentRecall,
   parseArgs,
   redactKeyMaterial,
   renderReport,
@@ -290,4 +293,119 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.slowest < LATENCY_BUDGET_MS);
   assert.equal(report.latencyMs.warm.length, FUZZY_SAMPLE_COUNT);
+});
+
+// ---------------------------------------------------------------------------
+// Scoped adjacent-repo discovery recall (#17607 G19)
+// ---------------------------------------------------------------------------
+
+const SCOPED_SEEDS = [
+  {
+    slug: "forge-api",
+    project: "project-api",
+    namespace: "project-api",
+    sharedMemory: "The forge-api ingest pipeline retries failed webhook deliveries with exponential backoff.",
+  },
+  {
+    slug: "forge-web",
+    project: "project-web",
+    namespace: "project-web",
+    sharedMemory: "forge-web shares the ingest pipeline contract: failed webhook deliveries retry with exponential backoff.",
+  },
+  {
+    slug: "forge-docs",
+    project: "project-docs",
+    namespace: "project-docs",
+    sharedMemory: "forge-docs records that the ingest pipeline retries failed webhook deliveries with exponential backoff.",
+  },
+];
+
+function scopedMember(namespace, sharedMemory) {
+  return { project: namespace, namespace, path: `/memories/${namespace}.md`, snippet: sharedMemory, score: 0.9 };
+}
+
+/**
+ * Every scope answers every query with one pattern grouping the other scopes'
+ * shared memories, except the slugs in `omit` — those repos go unrecalled.
+ * Stored text is the seeded memory itself.
+ */
+function scopedFixture(omit = []) {
+  const responses = new Map();
+  for (const seed of SCOPED_SEEDS) {
+    const members = SCOPED_SEEDS.filter((other) => other.slug !== seed.slug && !omit.includes(other.slug)).map((other) =>
+      scopedMember(other.namespace, other.sharedMemory)
+    );
+    responses.set(seed.slug, {
+      patterns: [
+        {
+          sharedTerms: ["webhook", "backoff", "retry", "ingest"],
+          projects: members.map((member) => member.namespace),
+          touchesThisRecall: false,
+          members,
+        },
+      ],
+      projectsSeen: members.length,
+    });
+  }
+  const contentByNamespace = new Map(SCOPED_SEEDS.map((seed) => [seed.namespace, seed.sharedMemory]));
+  return {
+    recall: async (scope) => responses.get(scope.slug) ?? null,
+    readMemory: (namespace) => Promise.resolve(contentByNamespace.get(namespace) ?? null),
+  };
+}
+
+test("the scoped recall queries are fuzzy phrasings quoted nowhere verbatim in the seeds", () => {
+  assert.ok(SCOPED_RECALL_QUERIES.length >= MIN_QUERY_SCOPES, "at least as many seeded queries as required scopes");
+  for (const query of SCOPED_RECALL_QUERIES) {
+    for (const content of STAGE.sharedMemoryVariants) {
+      assert.ok(!content.toLowerCase().includes(query.toLowerCase()), `the query is quoted verbatim by a seed: ${query}`);
+    }
+  }
+});
+
+test("assertScopedAdjacentRecall passes when every scoped response includes the other scopes' seeded memories", async () => {
+  const fixture = scopedFixture();
+  const asked = [];
+  const outcome = await assertScopedAdjacentRecall(
+    SCOPED_SEEDS,
+    SCOPED_RECALL_QUERIES,
+    async (scope, query) => {
+      asked.push([scope.slug, query]);
+      return fixture.recall(scope, query);
+    },
+    fixture.readMemory
+  );
+  assert.deepEqual(outcome.problems, []);
+  assert.equal(outcome.pass, true);
+  assert.deepEqual(outcome.foundAdjacentSlugs, ["forge-api", "forge-docs", "forge-web"]);
+  // Every seeded query is asked from every scope: the set spans three distinct repo scopes.
+  const askedScopes = new Set(asked.map(([slug]) => slug));
+  assert.deepEqual([...askedScopes].sort(), ["forge-api", "forge-docs", "forge-web"]);
+  assert.equal(asked.length, SCOPED_SEEDS.length * SCOPED_RECALL_QUERIES.length);
+  const askedQueries = new Set(asked.map(([, query]) => query));
+  assert.deepEqual([...askedQueries].sort(), [...SCOPED_RECALL_QUERIES].sort());
+});
+
+test("assertScopedAdjacentRecall names the scope and adjacent repo whose expected item is missing", async () => {
+  const fixture = scopedFixture(["forge-docs"]);
+  const outcome = await assertScopedAdjacentRecall(SCOPED_SEEDS, [SCOPED_RECALL_QUERIES[0]], fixture.recall, fixture.readMemory);
+  assert.equal(outcome.pass, false);
+  const problems = outcome.problems.join("\n");
+  assert.match(problems, /forge-docs/);
+  assert.match(problems, /forge-api/);
+  assert.match(problems, /forge-web/);
+  // forge-docs is only an expected adjacent item when the query is asked from
+  // one of the other scopes — its own scope never expects its own memory.
+  assert.equal(outcome.problems.length, SCOPED_SEEDS.length - 1);
+});
+
+test("assertScopedAdjacentRecall refuses a seed set that cannot span two distinct repo scopes", async () => {
+  const outcome = await assertScopedAdjacentRecall(
+    SCOPED_SEEDS.slice(0, 1),
+    SCOPED_RECALL_QUERIES,
+    async () => null,
+    () => Promise.resolve(null)
+  );
+  assert.equal(outcome.pass, false);
+  assert.match(outcome.problems.join("\n"), new RegExp(`at least ${MIN_QUERY_SCOPES} distinct repo scopes`));
 });

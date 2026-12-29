@@ -204,7 +204,8 @@ The other projects are read with the caller's own `memory_search` at `scope: "al
 `npm run verify:watercooler-staging` creates three local Git repos with distinct origins.
 The harness writes memories over HTTP using each repo's `cwd`, then restarts the staging server to warm Orama.
 It verifies adjacent-project discoveries against the staged files, namespace browse, and stored text.
-It then asks 50 consecutive fuzzy recalls, each phrased differently at random, and every one must answer HTTP 200 with a discovery in less than 1,000 ms by default.
+It then asks the seeded queries from every seeded repo scope, and each response must include the shared memory seeded in every other repo as a verified adjacent-repo item.
+It also asks 50 consecutive fuzzy recalls, each phrased differently at random, and every one must answer HTTP 200 with a discovery in less than 1,000 ms by default.
 
 Use `--repos 4` to test four repos.
 For deployed staging, pass `--url`, `--token`, and `--home-namespace` with an already seeded corpus.
