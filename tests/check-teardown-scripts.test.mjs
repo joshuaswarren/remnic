@@ -74,6 +74,12 @@ test("fails when the second run prints different output", options, (t) => {
   assert.match(output, /FAIL scripts\/repro-teardown-1-demo\.sh: stdout differs on the second run at line 2/);
 });
 
+test("runs a repro script that no teardown names", options, (t) => {
+  const { status, output } = check(t, { "scripts/repro-teardown-2-uncited.sh": "#!/bin/sh\nexit 3\n" });
+  assert.equal(status, 1);
+  assert.match(output, /FAIL scripts\/repro-teardown-2-uncited\.sh: exited 3/);
+});
+
 test("fails when there are no teardowns to check", options, (t) => {
   const { status, output } = check(t, { "teardowns/README.md": "Index\n", "teardowns/TEMPLATE.md": "{{N}}\n" });
   assert.equal(status, 1);

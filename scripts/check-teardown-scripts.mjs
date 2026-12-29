@@ -7,7 +7,7 @@
 // Usage: node scripts/check-teardown-scripts.mjs
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
 const TEARDOWN_DIRS = ["teardowns", "docs/teardowns"];
@@ -33,6 +33,11 @@ function findScripts() {
       if (named.length === 0) fail(`${file}: names no scripts/repro-teardown-*.sh or .py`);
       for (const script of named) scripts.set(script, file);
     }
+  }
+  // A script no teardown names yet still has to run.
+  for (const entry of existsSync("scripts") ? readdirSync("scripts") : []) {
+    const [script] = `scripts/${entry}`.match(REPRO_PATTERN) ?? [];
+    if (script === `scripts/${entry}` && !scripts.has(script)) scripts.set(script, script);
   }
   return scripts;
 }
@@ -66,7 +71,7 @@ function checkScript(script, publisher) {
     const at = before.findIndex((line, index) => line !== after[index]);
     const line = at === -1 ? before.length : at;
     return fail(
-      `${script}: stdout differs on the second run at line ${line + 1}\n  first:  ${before[line]}\n  second: ${after[line]}`,
+      `${script}: stdout differs on the second run at line ${line + 1}\n  first:  ${before[line]}\n  second: ${after[line]}`
     );
   }
   console.log(`PASS ${script}`);
