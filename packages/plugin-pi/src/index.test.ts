@@ -643,6 +643,42 @@ test("session_start status probe uses the startup timeout", async (t) => {
   assert.deepEqual(statuses, [["remnic", "Remnic offline"]]);
 });
 
+test("a 401 from the live probe names the credential rejection instead of plain offline", async (t) => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const { pi, emit } = makePiHarness();
+  const statuses: Array<[string, string]> = [];
+  const extension = createRemnicPiExtension({
+    config: {
+      ...baseConfig(),
+      authToken: "stale-token",
+      recallEnabled: false,
+      observeEnabled: false,
+      compactionEnabled: false,
+      mcpToolsEnabled: false,
+      statusEnabled: true,
+      startupRequestTimeoutMs: 2000,
+    },
+  });
+  // SAFETY: makePiHarness implements every PiApi method the extension uses (on, registerCommand, registerTool, appendEntry).
+  await extension(pi as any);
+
+  await emit("session_start", {}, {
+    cwd: "/tmp/remnic-pi",
+    ui: {
+      setStatus: (key: string, value: string) => statuses.push([key, value]),
+    },
+    sessionManager: { getSessionId: () => "offline-auth-test", getEntries: () => [] },
+  });
+
+  await waitFor(() => statuses.length > 0, "status after the startup probe gets a 401");
+  assert.deepEqual(statuses, [["remnic", "Remnic offline — daemon rejected credentials (HTTP 401)"]]);
+});
+
 test("MCP tools/list retries once after a transient failure and registers tools", async (t) => {
   const originalFetch = globalThis.fetch;
   let mcpCalls = 0;
@@ -1645,6 +1681,8 @@ test("session_shutdown preserves Pi branch entry identity before observing", asy
           timestamp: 1710000000000,
           message: { role: "user", content: "remember this" },
         },
+        { id: "entry-2", message: { role: "user", content: "repeat", timestamp: 12345 } },
+        { id: "entry-3", message: { role: "user", content: "repeat", timestamp: 12345 } },
       ],
     },
   };
@@ -1655,6 +1693,11 @@ test("session_shutdown preserves Pi branch entry identity before observing", asy
   const rawContent = observeBodies[0].messages?.[0]?.rawContent as Record<string, unknown>;
   assert.equal(rawContent.entryId, "entry-1");
   assert.equal(rawContent.timestamp, 1710000000000);
+  assert.deepEqual(
+    observeBodies[0].messages.map((m: { rawContent: { entryId: string } }) => m.rawContent.entryId),
+    ["entry-1", "entry-2", "entry-3"],
+    "distinct unqueued entries retain their identity even with equal timestamps and content",
+  );
 });
 
 test("session_shutdown skips branch messages already observed at turn_end", async (t) => {
@@ -3196,13 +3239,16 @@ test("session_shutdown replays the branch even when the daemon breaker is trippe
   });
   await extension(pi as any);
 
-  const message = { role: "assistant", content: "done" };
+  const message = { role: "assistant", content: "done", timestamp: 12345 };
   const ctx = {
     cwd: "/tmp/remnic-pi",
     sessionManager: {
       getSessionId: () => "shutdown-breaker-test",
       getEntries: () => [],
-      getBranch: () => [{ id: "entry-1", message }],
+      getBranch: () => [
+        { id: "entry-1", message },
+        { id: "entry-2", message: { ...message, timestamp: 12346 } },
+      ],
     },
   };
 
@@ -3216,6 +3262,11 @@ test("session_shutdown replays the branch even when the daemon breaker is trippe
   // successful contact then drains what turn_end queued.
   await emit("session_shutdown", {}, ctx);
   assert.equal(observeBodies.length, 2, "shutdown bypassed the breaker, observed the branch, and drained the queue");
+  assert.deepEqual(
+    observeBodies.map((body) => body.messages.map((m: { rawContent: { timestamp: number } }) => m.rawContent.timestamp)),
+    [[12346], [12345]],
+    "only the unqueued turn goes live; the failed turn replays once from the queue",
+  );
 });
 
 test("session_shutdown observe uses the general request budget, not the per-turn budget (review cursor)", async (t) => {
@@ -3517,6 +3568,7 @@ test("a successful /remnic-recall clears a stale circuit breaker (review cursor)
       daemonCooldownMs: 60000,
     },
   });
+  // SAFETY: makePiHarness implements every PiApi method the extension uses (on, registerCommand, registerTool, appendEntry).
   await extension(pi as any);
 
   const ctx = {
@@ -3768,17 +3820,17 @@ test("before_agent_start bounds its startup-probe wait to the smaller of the sta
   assert.ok(recallCalls >= 1, "the recall path still runs once the bounded probe wait elapses");
 });
 
-test("observe-only first turn joins the in-flight startup probe so an unreachable verdict skips the doomed observe", async (t) => {
+test("observe-only first turn joins the in-flight startup probe and replays once at shutdown after cooldown", async (t) => {
   const originalFetch = globalThis.fetch;
-  let observeCalls = 0;
-  globalThis.fetch = async (input) => {
+  const posts: Array<{ idempotencyKey: string; messages: Array<{ rawContent: unknown }> }> = [];
+  globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url.endsWith("/engram/v1/live")) {
       // Still deciding when the first observe fires, then the daemon answers down.
       await new Promise((r) => setTimeout(r, 40));
       throw new Error("The socket connection was closed unexpectedly.");
     }
-    if (url.endsWith("/engram/v1/observe")) observeCalls += 1;
+    if (url.endsWith("/engram/v1/observe")) posts.push(JSON.parse(String(init?.body)));
     return new Response(JSON.stringify({ ok: true, namespace: "default" }), { status: 200 });
   };
   t.after(() => { globalThis.fetch = originalFetch; });
@@ -3800,22 +3852,31 @@ test("observe-only first turn joins the in-flight startup probe so an unreachabl
   });
   await extension(pi);
 
+  const message = { role: "user", content: "hello", timestamp: 12345 };
   const ctx = {
     cwd: "/tmp/remnic-pi",
     ui: { setStatus: () => {}, notify: () => {} },
-    sessionManager: { getSessionId: () => "observe-joins-probe" },
+    sessionManager: {
+      getSessionId: () => "observe-joins-probe",
+      getBranch: () => [{ id: "entry-1", message: { ...message } }],
+    },
   };
 
   await emit("session_start", {}, ctx);
   const startedAt = Date.now();
   // The first message_end fires while the startup probe is still in flight.
-  await emit("message_end", { message: { role: "user", content: "hello" } }, ctx);
+  await emit("message_end", { message }, ctx);
   const elapsed = Date.now() - startedAt;
 
   // Observe joined the probe (bounded) and, finding the daemon unreachable, skipped the
   // doomed call instead of burning the full turn budget on it.
-  assert.equal(observeCalls, 0, "the unreachable verdict prevented the doomed first-turn observe");
+  assert.equal(posts.length, 0, "the unreachable verdict prevented the doomed first-turn observe");
   assert.ok(elapsed < 1000, `the observe decided in ${elapsed}ms once the probe settled, not after the full turn budget`);
+
+  await emit("session_shutdown", {}, ctx);
+  assert.equal(posts.length, 1, "shutdown must not send an enriched copy under a second key");
+  assert.ok(posts[0].idempotencyKey);
+  assert.deepEqual(posts[0].messages.map((m) => m.rawContent), [message], "only the original queued body drains");
 });
 
 test("a superseded startup probe cannot trip the breaker or override a newer success", async (t) => {

@@ -217,8 +217,17 @@ export class ThreadingManager {
     const turnTime = new Date(turn.timestamp).getTime();
     const state = this.runStateFor(turn);
 
-    // Time gap > threshold = new thread
-    if (state.lastTurnTimestamp) {
+    // A timestamp that cannot be parsed cannot establish temporal
+    // adjacency, so fail closed into a fresh thread rather than gluing an
+    // unrelated turn onto the current one.
+    if (!Number.isFinite(turnTime)) {
+      return true;
+    }
+
+    // Time gap > threshold = new thread. The check compares against null
+    // explicitly: a turn exactly at the epoch has timestamp 0, which is
+    // falsy and would silently disable the gap check for the next turn.
+    if (state.lastTurnTimestamp !== null) {
       const gapMs = turnTime - state.lastTurnTimestamp;
       const gapMinutes = gapMs / (1000 * 60);
       if (gapMinutes > this.gapMinutes) {
@@ -275,7 +284,11 @@ export class ThreadingManager {
         }
       }
 
-      state.lastTurnTimestamp = turnTime;
+      // Only a parseable timestamp may seed the next turn's gap check: NaN
+      // is falsy and would suppress gap detection for the following turn.
+      if (Number.isFinite(turnTime)) {
+        state.lastTurnTimestamp = turnTime;
+      }
 
       return state.currentThreadId!;
     } finally {

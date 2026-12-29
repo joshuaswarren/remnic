@@ -61,8 +61,10 @@ export class LcmSummarizer {
         : batches.slice(0, -1);
 
       for (const batch of completeBatches) {
-        const created = await this.createLeafNode(sessionId, batch);
-        if (created) nodesCreated++;
+        // A peer may have committed a smaller batch. Don't skip the still
+        // unsummarized remainder by publishing later batches from this read.
+        if (!(await this.createLeafNode(sessionId, batch))) break;
+        nodesCreated++;
       }
     }
 
@@ -91,20 +93,21 @@ export class LcmSummarizer {
     const summary = await this.summarizeWithEscalation(combinedText, targetTokens);
     const summaryText = preserveEpistemicQualifiersInCompaction(summary.text, [combinedText]);
 
-    this.dag.insertNode({
-      id: generateNodeId(),
-      session_id: sessionId,
-      depth: 0,
-      parent_id: null,
-      summary_text: summaryText,
-      token_count: estimateTokens(summaryText),
-      msg_start: messages[0].turn_index,
-      msg_end: messages[messages.length - 1].turn_index,
-      escalation: summary.escalation,
-      fallback_reason: summary.fallbackReason,
-    });
-
-    return true;
+    return this.dag.insertLeafIfCurrent(
+      {
+        id: generateNodeId(),
+        session_id: sessionId,
+        depth: 0,
+        parent_id: null,
+        summary_text: summaryText,
+        token_count: estimateTokens(summaryText),
+        msg_start: messages[0].turn_index,
+        msg_end: messages[messages.length - 1].turn_index,
+        escalation: summary.escalation,
+        fallback_reason: summary.fallbackReason,
+      },
+      messages.map((message) => message.id),
+    );
   }
 
   /** Roll up orphan nodes at each depth level up to maxDepth. */
@@ -133,7 +136,7 @@ export class LcmSummarizer {
         const sourceTexts = batch.map((n) => n.summary_text);
         const summaryText = preserveEpistemicQualifiersInCompaction(summary.text, sourceTexts);
 
-        this.dag.insertNode(
+        const created = this.dag.insertRollupIfCurrent(
           {
             id: generateNodeId(),
             session_id: sessionId,
@@ -149,6 +152,7 @@ export class LcmSummarizer {
           batch.map((n) => n.id),
         );
 
+        if (!created) break;
         totalCreated++;
       }
     }

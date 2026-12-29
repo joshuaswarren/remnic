@@ -3,7 +3,8 @@ import { parseBackgroundGeneration } from "./background-generation-config.js";
 import type { BackgroundGenerationConfig } from "./background-generation-config.js";
 import { readEnvVar } from "./runtime/env.js";
 import { parseTaskLlmConfig } from "./task-llm-config.js";
-export interface LocalLlmConfig {
+import { parseExtractionLaneConfig, type ExtractionLaneConfig } from "./config-extraction-lane.js";
+export interface LocalLlmConfig extends ExtractionLaneConfig {
   // Local LLM Provider (v2.1)
   localLlmEnabled: boolean;
   localLlmUrl: string;
@@ -68,8 +69,15 @@ export function parseLocalLlmConfig(
   resolveEnvVars: (value: string) => string,
 ): LocalLlmParseResult {
   const taskLlm = parseTaskLlmConfig(cfg);
+  const lane = parseExtractionLaneConfig(cfg);
   return {
     backgroundGeneration: parseBackgroundGeneration(cfg, resolveEnvVars),
+    // Dedicated extraction lane (config-extraction-lane.ts). Listed key by key:
+    // the config-contract validator reads this literal, not a nested spread.
+    localLlmExtractionLaneEnabled: lane.localLlmExtractionLaneEnabled,
+    localLlmExtractionUrl: lane.localLlmExtractionUrl,
+    localLlmExtractionModel: lane.localLlmExtractionModel,
+    localLlmExtractionMaxConcurrency: lane.localLlmExtractionMaxConcurrency,
     localLlmEnabled: cfg.localLlmEnabled === true || cfg.localLlmEnabled === "true",
     localLlmUrl:
       typeof cfg.localLlmUrl === "string" && cfg.localLlmUrl.length > 0

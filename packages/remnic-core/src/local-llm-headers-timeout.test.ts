@@ -19,6 +19,7 @@ import {
   LocalLlmRejectedError,
 } from "./extraction-error-classification.js";
 import { probeFetch, type LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
+import { resetLocalLlmRateLimitStateForTests } from "./local-llm-rate-limit.js";
 import { classifyAnalysisProviderError } from "./activity/timeline/analysis-provider.js";
 import { ChatTransport, EXTRACTION_MIN_TRANSPORT_BUDGET_MS, isInvalidDispatcherArg, resolveProxyEnv, routeBudgets } from "./local-llm-transport.js";
 import { initLogger, resetLogger } from "./logger.js";
@@ -628,31 +629,48 @@ test("REMNIC_LOCAL_LLM_DIRECT=1 also sends availability probes around a global p
   }
 });
 
-test("aborting during a retry backoff stops the local request lane", async () => {
-  const original = globalThis.fetch;
-  const abortController = new AbortController();
-  let calls = 0;
-  globalThis.fetch = (async () => {
-    calls += 1;
-    setTimeout(() => abortController.abort(new Error("deadline")), 10);
-    return new Response("temporary failure", { status: 503 });
-  }) as typeof fetch;
+// A 500 waits localLlmRetryBackoffMs. A 503 takes the rate-limit wait, which is
+// random and can be 0: Retry-After sets its minimum (#3961). The mocked clock
+// stands still, so only the abort can end either wait.
+for (const status of [500, 503]) {
+  test(`aborting during a retry backoff stops the local request lane (${status})`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const original = globalThis.fetch;
+    const abortController = new AbortController();
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return new Response("temporary failure", { status, headers: { "retry-after": "5" } });
+    };
+    const abortOnRetry = (message: string): void => {
+      // The client logs the retry just before it waits. setImmediate runs once the wait has begun.
+      if (/retrying \(attempt|backing off/.test(message)) {
+        setImmediate(() => abortController.abort(new Error("deadline")));
+      }
+    };
+    initLogger({ info() {}, warn: abortOnRetry, error() {} });
+    resetLocalLlmRateLimitStateForTests();
 
-  try {
-    const client = new LocalLlmClient(
-      createConfig({ localLlmRetry5xxCount: 2, localLlmRetryBackoffMs: 5_000 }),
-    );
-    primeClient(client);
-    const result = await client.chatCompletion(
-      [{ role: "user", content: "extract facts" }],
-      { signal: abortController.signal },
-    );
-    assert.equal(result, null);
-    assert.equal(calls, 1);
-  } finally {
-    globalThis.fetch = original;
-  }
-});
+    try {
+      const client = new LocalLlmClient(
+        // The budget must exceed the wait: a longer wait is skipped at once, without an abort.
+        createConfig({ localLlmTimeoutMs: 30_000, localLlmRetry5xxCount: 2, localLlmRetryBackoffMs: 5_000 }),
+      );
+      primeClient(client);
+      const result = await client.chatCompletion(
+        [{ role: "user", content: "extract facts" }],
+        { signal: abortController.signal },
+      );
+      assert.equal(result, null);
+      assert.equal(calls, 1);
+      assert.equal(abortController.signal.aborted, true, "the abort must end the wait");
+    } finally {
+      globalThis.fetch = original;
+      resetLogger();
+      resetLocalLlmRateLimitStateForTests();
+    }
+  });
+}
 
 test("availability probes stop after the caller aborts", async () => {
   const abortController = new AbortController();

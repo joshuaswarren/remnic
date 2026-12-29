@@ -6,7 +6,7 @@ import test from "node:test";
 
 import type Database from "better-sqlite3";
 
-import { LcmArchive, UNSUMMARIZED_SESSIONS_SQL } from "./lcm/archive.js";
+import { FIRST_SESSION_SQL, FOLLOWING_SESSION_SQL, LcmArchive, UNSUMMARIZED_TAIL_SQL } from "./lcm/archive.js";
 import { LcmDag, ORPHAN_NODES_SQL } from "./lcm/dag.js";
 import { ensureLcmStateDir, openLcmDatabase } from "./lcm/schema.js";
 
@@ -115,7 +115,7 @@ test("resume scan returns exactly the sessions the old statement returned", asyn
   for (const seed of [1, 2, 3, 7, 42, 99]) {
     await withDb(({ archive, db }) => {
       seedScenario(db, seed);
-      for (const minTurns of [1, 2, 3, 8, 20]) {
+      for (const minTurns of [1, 2, 3, 8, 20, 0.5, 2.5, Number.POSITIVE_INFINITY, Number.NaN]) {
         const expected = // SAFETY: the statement selects one `session_id` column.
         (db.prepare(OLD_UNSUMMARIZED_SESSIONS_SQL).all(minTurns) as SessionRow[])
           .map((r) => r.session_id)
@@ -137,12 +137,21 @@ test("resume scan with minTurns <= 0 still returns nothing", async () => {
 
 test("resume scan plan never joins per message row and never reads table rows", async () => {
   await withDb(({ db }) => {
-    const plan = // SAFETY: EXPLAIN QUERY PLAN rows carry a `detail` column.
-    (db.prepare(`EXPLAIN QUERY PLAN ${UNSUMMARIZED_SESSIONS_SQL}`).all(8, 8) as PlanRow[]).map((r) => r.detail);
-    const text = plan.join("\n");
-    assert.doesNotMatch(text, /AUTOMATIC/, `an automatic index is built per statement run:\n${text}`);
-    for (const line of plan.filter((d) => /lcm_messages|lcm_summary_nodes/.test(d) && /^(SCAN|SEARCH)/.test(d))) {
-      assert.match(line, /COVERING INDEX/, `touches table rows (cold random reads on the event loop):\n${text}`);
+    const statements: Array<[string, unknown[]]> = [
+      [FIRST_SESSION_SQL, []],
+      [FOLLOWING_SESSION_SQL, ["s1"]],
+      [UNSUMMARIZED_TAIL_SQL, ["s1", "s1", 8]],
+    ];
+    for (const [sql, bound] of statements) {
+      const plan = // SAFETY: EXPLAIN QUERY PLAN rows carry a `detail` column.
+      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bound) as PlanRow[]).map((r) => r.detail);
+      const text = plan.join("\n");
+      assert.doesNotMatch(text, /AUTOMATIC/, `an automatic index is built per statement run:\n${text}`);
+      const reads = plan.filter((d) => /lcm_messages|lcm_summary_nodes/.test(d) && /^(SCAN|SEARCH)/.test(d));
+      assert.ok(reads.length > 0, text);
+      for (const line of reads) {
+        assert.match(line, /^SEARCH .*COVERING INDEX/, `reads table rows or a whole index (cold reads on the event loop):\n${text}`);
+      }
     }
   });
 });
@@ -178,6 +187,53 @@ test("last leaf end per session is answered from an index without reading summar
     const plan = (db.prepare("EXPLAIN QUERY PLAN SELECT MAX(msg_end) AS last_end FROM lcm_summary_nodes WHERE session_id = ? AND depth = 0").all("a") as PlanRow[])
       .map((r) => r.detail).join("\n");
     assert.match(plan, /COVERING INDEX/, plan);
+  });
+});
+
+test("every LCM read behind recall and extraction seeks an index", async () => {
+  await withDb(({ archive, dag, db }) => {
+    for (let turn = 0; turn < 12; turn += 1) archive.appendMessage("chat:a", turn, "user", `deploy pipeline marker${turn} quokka`);
+    const statements = new Set<string>();
+    const prepare = db.prepare.bind(db);
+    // SAFETY: records the SQL and forwards it unchanged, so the prepared statement keeps its type.
+    db.prepare = ((sql: string) => {
+      statements.add(sql);
+      return prepare(sql);
+    }) as typeof db.prepare;
+
+    // Both searches return [] on a SQL error, so check that they found rows.
+    for (const scope of [["chat:a", undefined], [undefined, "chat:"], [undefined, undefined]] as const) {
+      assert.ok(archive.search("deploy pipeline", 5, scope[0], scope[1]).length > 0);
+      assert.ok(archive.searchWithContent("deploy pipeline", 5, scope[0], 1000, scope[1]).length > 0);
+    }
+    archive.searchStructuredParts("src/deploy.ts", 5, "chat:a");
+    archive.getMaxTurnIndex("chat:a");
+    archive.getMessages("chat:a", 0, 5);
+    archive.getUnsummarizedMessages("chat:a");
+    archive.getUnsummarizedMessages("chat:a", 5);
+    archive.countUnsummarizedMessages("chat:a");
+    archive.listSessionsWithUnsummarizedTurns(1);
+    archive.getMessageCount("chat:a");
+    dag.getOrphanNodesAtDepth("chat:a", 0);
+    dag.getNodesAtDepth("chat:a", 0);
+    dag.getDeepestNodes("chat:a");
+    dag.getMaxDepth("chat:a");
+    dag.getCoveringNodes("chat:a", 0, 5);
+    dag.getAllNodes("chat:a");
+    dag.getNodeCount("chat:a");
+
+    const searches = [...statements].filter((sql) => /lcm_messages_fts MATCH|lcm_message_parts p/.test(sql));
+    assert.equal(searches.length, 7, "three scopes of each search, plus structured parts");
+    for (const sql of statements) {
+      const unbound = Array.from(sql.matchAll(/\?/g), () => null);
+      // SAFETY: EXPLAIN QUERY PLAN rows carry a `detail` column.
+      const plan = (prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...unbound) as PlanRow[]).map((r) => r.detail);
+      const text = `${sql}\n${plan.join("\n")}`;
+      assert.doesNotMatch(text, /AUTOMATIC/, text);
+      // `INDEX n:M…` is an FTS5 MATCH lookup, and a subquery scan reads rows an inner SEARCH already found.
+      const fullScans = plan.filter((d) => /^SCAN /.test(d) && !/VIRTUAL TABLE INDEX \d+:M|^SCAN \(subquery/.test(d));
+      assert.deepEqual(fullScans, [], text);
+    }
   });
 });
 

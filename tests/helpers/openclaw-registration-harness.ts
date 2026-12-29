@@ -14,6 +14,18 @@ export interface CapturedOpenClawApi {
   registrationNames(method: string): string[];
 }
 
+/** Concrete JSON value shape for gateway config payloads authored by tests. */
+export type GatewayConfigValue =
+  | string
+  | number
+  | boolean
+  | null
+  | GatewayConfigValue[]
+  | { [key: string]: GatewayConfigValue };
+
+/** Object form of a gateway config payload (api.config, openclaw.json entries). */
+export type GatewayConfigObject = { [key: string]: GatewayConfigValue };
+
 const SERVICE_ID = "openclaw-remnic";
 const LEGACY_SERVICE_ID = "openclaw-engram";
 const GLOBAL_KEYS = [
@@ -50,10 +62,28 @@ export function captureOpenClawRegistrationApi(options: {
   runtime?: Record<string, unknown>;
   disabledMethods?: string[];
   logger?: Record<"debug" | "info" | "warn" | "error", (...args: unknown[]) => void>;
+  /**
+   * Model a legacy gateway that passes no plugin entry in `api.config` at
+   * all (#3612/#3613). When set, `config` is forwarded as-is (undefined
+   * unless `config` is given) and buildGatewayConfig's synthesized
+   * plugins.entries[SERVICE_ID] is omitted, so the plugin's file-backed
+   * fallback paths engage exactly as they do behind gateways that never
+   * surface the entry.
+   */
+  omitGatewayEntry?: boolean;
+  /**
+   * Full plugins.entries[SERVICE_ID] value the gateway passes in api.config
+   * (e.g. `{ config: {}, hooks: { allowPromptInjection: true } }`). When
+   * given it replaces the default `{ config: pluginConfig }` synthesis so
+   * tests can author gateway-side entry fields beyond `config`.
+   */
+  gatewayEntry?: GatewayConfigObject;
 } = {}): CapturedOpenClawApi {
   const captured: Record<string, RegistrationArgs[]> = {};
   const pluginConfig = options.pluginConfig ?? {};
-  const config = buildGatewayConfig(options.config, pluginConfig);
+  const config = options.omitGatewayEntry
+    ? options.config
+    : buildGatewayConfig(options.config, pluginConfig, options.gatewayEntry);
   const disabledMethods = new Set(options.disabledMethods ?? []);
   const target: Record<string, unknown> = {
     id: SERVICE_ID,
@@ -124,7 +154,8 @@ export function captureOpenClawRegistrationApi(options: {
 function buildGatewayConfig(
   config: Record<string, unknown> | undefined,
   pluginConfig: Record<string, unknown>,
-): Record<string, unknown> {
+  gatewayEntry?: GatewayConfigObject,
+) {
   const plugins =
     config?.plugins && typeof config.plugins === "object" && !Array.isArray(config.plugins)
       ? (config.plugins as Record<string, unknown>)
@@ -140,7 +171,7 @@ function buildGatewayConfig(
       ...plugins,
       entries: {
         ...entries,
-        [SERVICE_ID]: {
+        [SERVICE_ID]: gatewayEntry ?? {
           config: pluginConfig,
         },
       },

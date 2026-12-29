@@ -31,6 +31,7 @@ import {
 } from "./types.js";
 import { isEncryptedCapsuleFile, decryptCapsuleFileInMemory } from "./capsule-crypto.js";
 import { gunzipCapsuleArchive } from "./capsule-gunzip.js";
+import { isNodeLocalStatePath } from "./node-local-state.js";
 
 /**
  * Conflict-resolution mode for {@link importCapsule}. Inverse of the
@@ -111,11 +112,14 @@ export interface ImportCapsuleSkippedRecord {
    * `"exists"` — the target path already existed and the mode was `"skip"`,
    * OR the computed fork path already existed in fork mode.
    *
+   * `"node-local"` — the record is runtime state of the node that wrote the
+   * capsule (a version sentinel, a lock file). It is never written, in any mode.
+   *
    * `"checksum_mismatch"` is intentionally absent: a checksum failure aborts
    * the import entirely (fail-closed) rather than skipping the offending
    * record, so no `ImportCapsuleSkippedRecord` is ever produced for it.
    */
-  reason: "exists";
+  reason: "exists" | "node-local";
 }
 
 export interface ImportCapsuleImportedRecord {
@@ -425,6 +429,10 @@ export async function importCapsule(
   let reconcileNeeded = false;
   const applyRecords = async (): Promise<void> => {
   for (const rec of sortedRecords) {
+    if (isNodeLocalStatePath(rec.path)) {
+      skipped.push({ path: rec.path, reason: "node-local" });
+      continue;
+    }
     const targetRel = computeTargetPath(rec.path, mode, capsule.id);
     // Use rootReal (realpath-resolved) to stay consistent with phase 1's
     // traversal validation and avoid writing through stale symlinks.

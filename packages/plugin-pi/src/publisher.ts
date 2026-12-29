@@ -9,10 +9,8 @@ import {
   type PublishContext,
   type PublishResult,
   type PublisherCapabilities,
-  type TokenEntry,
   getConnectorToken,
-  loadTokenStore,
-  saveTokenStore,
+  rollbackTokenEntry,
 } from "@remnic/core";
 
 import {
@@ -259,10 +257,7 @@ export class HostMemoryExtensionPublisher implements MemoryExtensionPublisher {
     const dirSnapshots = snapshotDirs(
       this.ownedDirNames.map((dirName) => path.join(extensionRoot, dirName)),
     );
-    const priorTokenEntry =
-      ctx.rollbackTokenEntry === undefined
-        ? snapshotTokenEntry(this.host.connectorId)
-        : cloneTokenEntry(ctx.rollbackTokenEntry);
+    const priorTokenEntry = ctx.rollbackTokenEntry ? { ...ctx.rollbackTokenEntry } : ctx.rollbackTokenEntry;
 
     const token = getConnectorToken(this.host.connectorId);
     if (!token) {
@@ -340,9 +335,9 @@ export class HostMemoryExtensionPublisher implements MemoryExtensionPublisher {
       // block a non-`--force` reinstall (AGENTS.md #14 — don't destroy
       // committed state before the new state is confirmed). File/dir rollback
       // above still runs, so a failed first-time publish still cleans its root.
-      if (!(err instanceof OmpPreBundleError)) {
+      if (!(err instanceof OmpPreBundleError) && token && priorTokenEntry !== undefined) {
         try {
-          restoreTokenEntry(priorTokenEntry, this.host.connectorId);
+          rollbackTokenEntry(this.host.connectorId, token, priorTokenEntry ?? undefined);
         } catch (tokenErr) {
           ctx.log.warn(
             `${this.host.displayName} connector token rollback failed: ${tokenErr instanceof Error ? tokenErr.message : String(tokenErr)}`,
@@ -1089,20 +1084,4 @@ function readPriorConfig(configPath: string): Record<string, unknown> {
     const reason = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to load existing Remnic Pi config at ${configPath}: ${reason}`);
   }
-}
-
-function snapshotTokenEntry(connectorId: string): TokenEntry | null {
-  const entry = loadTokenStore().tokens.find((candidate) => candidate.connector === connectorId);
-  return cloneTokenEntry(entry ?? null);
-}
-
-function cloneTokenEntry(entry: TokenEntry | null): TokenEntry | null {
-  return entry ? { ...entry } : null;
-}
-
-function restoreTokenEntry(priorEntry: TokenEntry | null, connectorId: string): void {
-  const store = loadTokenStore();
-  store.tokens = store.tokens.filter((entry) => entry.connector !== connectorId);
-  if (priorEntry) store.tokens.push(priorEntry);
-  saveTokenStore(store);
 }

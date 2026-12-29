@@ -401,6 +401,41 @@ test("parseConfig emitLegacyTools coerces config/env (issue #1427)", () => {
   }
 });
 
+test("parseConfig MCP tool profile defaults to core and honors config/env (Workbook #245)", () => {
+  const prevRemnic = process.env.REMNIC_MCP_TOOL_PROFILE;
+  const prevEngram = process.env.ENGRAM_MCP_TOOL_PROFILE;
+  delete process.env.REMNIC_MCP_TOOL_PROFILE;
+  delete process.env.ENGRAM_MCP_TOOL_PROFILE;
+  try {
+    assert.equal(parseConfig({}).mcpToolProfile, "core");
+    process.env.REMNIC_MCP_TOOL_PROFILE = "full";
+    assert.equal(parseConfig({}).mcpToolProfile, "full", "REMNIC_ env opts into full");
+    assert.equal(parseConfig({ mcpToolProfile: "core" }).mcpToolProfile, "core", "config wins over env");
+    assert.equal(
+      parseConfig({ mcpToolProfile: "core" }, {}).mcpToolProfile,
+      "full",
+      "materialized schema default does not mask env",
+    );
+    assert.equal(
+      parseConfig({ mcpToolProfile: "core" }, { mcpToolProfile: "core" }).mcpToolProfile,
+      "core",
+      "explicit raw plugin config wins over env",
+    );
+    delete process.env.REMNIC_MCP_TOOL_PROFILE;
+    process.env.ENGRAM_MCP_TOOL_PROFILE = "full";
+    assert.equal(parseConfig({}).mcpToolProfile, "full", "ENGRAM_ env fallback opts into full");
+    process.env.REMNIC_MCP_TOOL_PROFILE = "core";
+    assert.equal(parseConfig({}).mcpToolProfile, "core", "REMNIC_ env wins over legacy env");
+    process.env.REMNIC_MCP_TOOL_PROFILE = "typo";
+    assert.throws(() => parseConfig({}), /mcpToolProfile expects/);
+  } finally {
+    if (prevRemnic === undefined) delete process.env.REMNIC_MCP_TOOL_PROFILE;
+    else process.env.REMNIC_MCP_TOOL_PROFILE = prevRemnic;
+    if (prevEngram === undefined) delete process.env.ENGRAM_MCP_TOOL_PROFILE;
+    else process.env.ENGRAM_MCP_TOOL_PROFILE = prevEngram;
+  }
+});
+
 test("parseConfig rejects a present-but-malformed emitLegacyTools (gotcha #51, #1427)", () => {
   // A typo must fail fast, not silently fall through to the default (true) and
   // re-enable legacy tool advertising.
@@ -3199,4 +3234,65 @@ test("parseConfig harmonicGraphCacheTtlMs defaults and validates (COS-825)", () 
   assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 999 }));
   assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 3_600_001 }));
   assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 2.5 }));
+});
+
+test("parseConfig pins the documented advanced-retrieval defaults (docs/advanced-retrieval.md)", () => {
+  const cfg = parseConfig({});
+  assert.equal(cfg.queryExpansionEnabled, false);
+  assert.equal(cfg.queryExpansionMaxQueries, 4);
+  assert.equal(cfg.queryExpansionMinTokenLen, 3);
+  assert.equal(cfg.rerankEnabled, false);
+  assert.equal(cfg.rerankProvider, "local");
+  assert.equal(cfg.rerankMaxCandidates, 20);
+  assert.equal(cfg.rerankTimeoutMs, 8000);
+  assert.equal(cfg.rerankCacheEnabled, true);
+  assert.equal(cfg.rerankCacheTtlMs, 3_600_000);
+  assert.equal(cfg.rerankCloudUrl, undefined);
+  assert.equal(cfg.rerankCloudModel, undefined);
+  assert.equal(cfg.rerankCloudApiKeyEnv, undefined);
+  // #3854 flipped the feedback loop on by default; the doc's table says so too.
+  assert.equal(cfg.feedbackEnabled, true);
+  assert.equal(cfg.negativeExamplesEnabled, false);
+  assert.equal(cfg.negativeExamplesPenaltyPerHit, 0.05);
+  assert.equal(cfg.negativeExamplesPenaltyCap, 0.25);
+  const optedOut = parseConfig({ feedbackEnabled: false });
+  assert.equal(optedOut.feedbackEnabled, false);
+});
+
+test("parseConfig falls back for non-finite maintenance-phase numerics", () => {
+  // A JSON literal like 1e999 parses to Infinity. Without the finite check
+  // an Infinity cadence silently disables the phase forever, a zero-clamped
+  // one runs every tick, and a threshold clamped to 0 consolidates the
+  // whole corpus into one cluster.
+  const rem = parseConfig({
+    dreams: { phases: { rem: { cadenceMs: Infinity, similarityThreshold: -Infinity, minIntervalMs: Infinity } } },
+  });
+  assert.equal(rem.dreamsPhases.rem.cadenceMs, 168 * 3_600_000);
+  assert.equal(rem.semanticConsolidationIntervalHours, 168);
+  assert.equal(rem.dreamsPhases.rem.similarityThreshold, 0.8);
+  assert.equal(rem.semanticConsolidationThreshold, 0.8);
+  assert.equal(rem.consolidationMinIntervalMs, 10 * 60_000);
+
+  const deep = parseConfig({
+    dreams: { phases: { deepSleep: { cadenceMs: -Infinity, versioningMaxPerPage: Infinity } } },
+  });
+  assert.equal(deep.dreamsPhases.deepSleep.cadenceMs, 24 * 3_600_000);
+  assert.equal(deep.versioningMaxPerPage, 50);
+
+  const legacy = parseConfig({
+    semanticConsolidationThreshold: Number.NaN,
+    consolidationMinIntervalMs: Infinity,
+    lifecycleArchiveDecayThreshold: -Infinity,
+    versioningMaxPerPage: Infinity,
+  });
+  assert.equal(legacy.semanticConsolidationThreshold, 0.8);
+  assert.equal(legacy.consolidationMinIntervalMs, 10 * 60_000);
+  assert.equal(legacy.lifecycleArchiveDecayThreshold, 0.85);
+  assert.equal(legacy.versioningMaxPerPage, 50);
+
+  const dreaming = parseConfig({ dreaming: { minIntervalMinutes: Infinity } });
+  assert.equal(dreaming.dreaming.minIntervalMinutes, 120);
+
+  const heartbeat = parseConfig({ heartbeat: { maxPreviousRuns: -Infinity } });
+  assert.equal(heartbeat.heartbeat.maxPreviousRuns, 5);
 });

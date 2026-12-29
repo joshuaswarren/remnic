@@ -13,6 +13,8 @@ import type { ReplicaPeersConfig } from "./replica-peers-config.js";
 import type { ExternalWikiRoot } from "./external-wiki-config.js";
 import type { StateViewResult } from "./recall-state-view.js";
 import type { ContradictionCusumConfig, ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
+import type { NativeKnowledgeOpenClawWorkspaceConfig } from "./native-knowledge-workspace-config.js";
+export type { NativeKnowledgeOpenClawWorkspaceConfig };
 import type { GraphPathScoringConfig } from "./graph-path-scoring-config.js"; export type { GraphPathScoringConfig };
 import type { OutcomeBoostConfig } from "./outcome-boost-config.js"; export type { OutcomeBoostConfig };
 export type { ContradictionCusumConfig, ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
@@ -254,17 +256,6 @@ export interface NativeKnowledgeObsidianVaultConfig {
   folderRules: NativeKnowledgeFolderRuleConfig[];
   dailyNotePatterns: string[];
   materializeBacklinks: boolean;
-}
-
-export interface NativeKnowledgeOpenClawWorkspaceConfig {
-  enabled: boolean;
-  bootstrapFiles: string[];
-  handoffGlobs: string[];
-  dailySummaryGlobs: string[];
-  automationNoteGlobs: string[];
-  workspaceDocGlobs: string[];
-  excludeGlobs: string[];
-  sharedSafeGlobs: string[];
 }
 
 /**
@@ -862,8 +853,8 @@ export interface PluginConfig
   /** Minimum token length to consider for query expansion. */
   queryExpansionMinTokenLen: number;
   rerankEnabled: boolean;
-  /** Rerank provider. "local" uses Local LLM only; "cloud" calls a `/v1/rerank`-compatible cross-encoder endpoint. */
-  rerankProvider: "local" | "cloud";
+  /** Rerank provider. "local" uses Local LLM only; "cloud" calls a `/v1/rerank`-compatible cross-encoder endpoint. "lexical" runs in process. */
+  rerankProvider: "local" | "cloud" | "lexical";
   rerankMaxCandidates: number;
   rerankTimeoutMs: number;
   rerankCacheEnabled: boolean;
@@ -2333,7 +2324,7 @@ export interface PluginConfig
    * `REMNIC_EMIT_LEGACY_TOOLS` (falls back to `ENGRAM_EMIT_LEGACY_TOOLS`).
    */
   emitLegacyTools: boolean;
-  /** MCP `tools/list` surface profile: `"full"` (default) or `"core"` minimal verbs + `tools_discover` (Workbook #204). */
+  /** MCP `tools/list` surface profile: `"core"` (default, 17 high-frequency tools) or `"full"`. Also `REMNIC_MCP_TOOL_PROFILE` / `--profile`. */
   mcpToolProfile: "full" | "core";
   // Codex citation parity (issue #379)
   /** Enable oai-mem-citation blocks in recall responses. Default false. */
@@ -2687,7 +2678,7 @@ export interface SourceConnectorProvenance {
   originRole?: "user" | "assistant" | "tool";
 }
 export type { BufferTurn } from "./buffer-turn.js";
-import type { BufferTurn } from "./buffer-turn.js";
+import type { BufferTurn, SourceLabels } from "./buffer-turn.js";
 
 export interface BufferEntryState {
   turns: BufferTurn[];
@@ -3111,7 +3102,7 @@ export interface MemoryLink {
  * best-effort offsets within the buffered turn text at write time and
  * form a half-open interval [charStart, charEnd) (rule 35).
  */
-export interface ProvenanceSource {
+export interface ProvenanceSource extends SourceLabels {
   /** Session key of the source turn (e.g. `project/<name>/<ts>`). */
   sessionKey: string;
   /** Host-supplied turn identifier, when one was provided. */
@@ -3482,6 +3473,8 @@ export interface QmdSearchResult extends OriginMetadata, RecallDriftAnnotation, 
    * MMR prefers it over `score`; additive boosts compose on this scale.
    */
   effectiveScore?: number;
+  /** Calibrated confidence of the backing memory; absent when none was loaded. */
+  confidence?: number;
   line?: number;
   explain?: QmdSearchExplain;
   transport?: "daemon" | "subprocess" | "hybrid" | "scoped_prefilter";

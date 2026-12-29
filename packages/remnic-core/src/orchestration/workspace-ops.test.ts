@@ -1,11 +1,23 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { parseConfig } from "../config.js";
 import { StorageManager } from "../storage.js";
 import { WorkspaceOpsCoordinator, type WorkspaceOpsDeps } from "./workspace-ops.js";
 import type { AccessTrackingEntry, PluginConfig } from "../types.js";
+
+type AccessStore = Pick<StorageManager, "readMemoryByPath" | "flushAccessTracking">;
+type StubStore = { [K in keyof AccessStore]: (...args: Parameters<AccessStore[K]>) => Promise<object | number | null | void> };
+
+/** A coordinator with only the dependencies its access-tracking test reaches. */
+function coordinatorWith<Deps extends { storageRouter: { storageFor(namespace: string): Promise<StubStore> } }>(
+  deps: Deps,
+): WorkspaceOpsCoordinator {
+  // SAFETY: a test that reaches a dependency it did not supply fails with a TypeError.
+  return new WorkspaceOpsCoordinator(deps as never);
+}
 
 test("gatherTodayFacts excludes support passport cards from day-summary input", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "remnic-workspace-passport-"));
@@ -61,7 +73,7 @@ test("flushAccessTracking keeps duplicate memory IDs scoped by memory path", asy
     sharedNamespace: "shared",
     namespacePolicies: [],
   } as unknown as PluginConfig;
-  const coordinator = new WorkspaceOpsCoordinator({
+  const coordinator = coordinatorWith({
     config,
     accessTrackingBuffer: new Map([
       ["default:same-id", { memoryId: "same-id", memoryPath: defaultPath, count: 1, lastAccessed: "2026-07-19T00:00:00.000Z" }],
@@ -71,12 +83,13 @@ test("flushAccessTracking keeps duplicate memory IDs scoped by memory path", asy
     namespaceFromPath: (memoryPath: string) => (memoryPath.includes(`${path.sep}shared${path.sep}`) ? "shared" : "default"),
     storageRouter: {
       storageFor: async (namespace: string) => ({
+        readMemoryByPath: async (p: string) => memories.find((memory) => memory.path === p) ?? null,
         flushAccessTracking: async (entries: AccessTrackingEntry[]) => {
           flushed.set(namespace, entries);
         },
       }),
     },
-  } as unknown as WorkspaceOpsDeps);
+  });
 
   await coordinator.flushAccessTracking();
 
@@ -109,7 +122,7 @@ test("flushAccessTracking reads buffered namespaces outside configured policies"
     sharedNamespace: "shared",
     namespacePolicies: [],
   } as unknown as PluginConfig;
-  const coordinator = new WorkspaceOpsCoordinator({
+  const coordinator = coordinatorWith({
     config,
     accessTrackingBuffer: new Map([
       [
@@ -131,16 +144,17 @@ test("flushAccessTracking reads buffered namespaces outside configured policies"
       memoryPath.includes(`${path.sep}project-x${path.sep}`) ? "project-x" : "default",
     storageRouter: {
       storageFor: async (namespace: string) => ({
+        readMemoryByPath: async (p: string) => memories.find((memory) => memory.path === p) ?? null,
         flushAccessTracking: async (entries: AccessTrackingEntry[]) => {
           if (namespace === "project-x") flushed = entries;
         },
       }),
     },
-  } as unknown as WorkspaceOpsDeps);
+  });
 
   await coordinator.flushAccessTracking();
 
-  assert.deepEqual(readNamespaces, [["default", "shared", "project-x"]]);
+  assert.deepEqual(readNamespaces, []);
   assert.deepEqual(flushed, [
     {
       memoryId: "same-id",
@@ -166,7 +180,7 @@ test("flushAccessTracking selects the buffered path within one namespace", async
     sharedNamespace: "shared",
     namespacePolicies: [],
   } as unknown as PluginConfig;
-  const coordinator = new WorkspaceOpsCoordinator({
+  const coordinator = coordinatorWith({
     config,
     accessTrackingBuffer: new Map([
       ["default:same-id", { memoryId: "same-id", memoryPath: "facts/first.md", count: 1, lastAccessed: "2026-07-19T00:00:00.000Z" }],
@@ -175,12 +189,13 @@ test("flushAccessTracking selects the buffered path within one namespace", async
     namespaceFromPath: () => "default",
     storageRouter: {
       storageFor: async () => ({
+        readMemoryByPath: async (p: string) => memories.find((memory) => memory.path === p) ?? null,
         flushAccessTracking: async (entries: AccessTrackingEntry[]) => {
           flushed = entries;
         },
       }),
     },
-  } as unknown as WorkspaceOpsDeps);
+  });
 
   await coordinator.flushAccessTracking();
 
@@ -205,7 +220,7 @@ test("flushAccessTracking resolves collection-prefixed QMD paths", async () => {
     sharedNamespace: "shared",
     namespacePolicies: [],
   } as unknown as PluginConfig;
-  const coordinator = new WorkspaceOpsCoordinator({
+  const coordinator = coordinatorWith({
     config,
     accessTrackingBuffer: new Map([
       [
@@ -223,12 +238,13 @@ test("flushAccessTracking resolves collection-prefixed QMD paths", async () => {
     storageRouter: {
       storageFor: async () => ({
         dir: "/memory",
+        readMemoryByPath: async (p: string) => memories.find((memory) => memory.path === p) ?? null,
         flushAccessTracking: async (entries: AccessTrackingEntry[]) => {
           flushed = entries;
         },
       }),
     },
-  } as unknown as WorkspaceOpsDeps);
+  });
 
   await coordinator.flushAccessTracking();
 
@@ -253,7 +269,7 @@ test("flushAccessTracking coalesces aliases for one memory", async () => {
     sharedNamespace: "shared",
     namespacePolicies: [],
   } as unknown as PluginConfig;
-  const coordinator = new WorkspaceOpsCoordinator({
+  const coordinator = coordinatorWith({
     config,
     accessTrackingBuffer: new Map([
       [
@@ -280,12 +296,13 @@ test("flushAccessTracking coalesces aliases for one memory", async () => {
     storageRouter: {
       storageFor: async () => ({
         dir: "/memory",
+        readMemoryByPath: async (p: string) => memories.find((memory) => memory.path === p) ?? null,
         flushAccessTracking: async (entries: AccessTrackingEntry[]) => {
           flushed = entries;
         },
       }),
     },
-  } as unknown as WorkspaceOpsDeps);
+  });
 
   await coordinator.flushAccessTracking();
 
@@ -297,6 +314,80 @@ test("flushAccessTracking coalesces aliases for one memory", async () => {
       lastAccessed: "2026-07-19T00:00:01.000Z",
     },
   ]);
+});
+
+/** A coordinator over a real store, counting full-corpus reads. */
+async function accessFixture(t: TestContext, bufferMaxSize: number) {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-access-flush-"));
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  const storage = new StorageManager(memoryDir);
+  const { id } = await storage.writeMemory("fact", "Counted memory", { source: "test" });
+  await storage.writeMemory("fact", "Unrelated memory", { source: "test" });
+  const memory = await storage.getMemoryById(id);
+  assert.ok(memory);
+  const scans = t.mock.method(storage, "readAllMemories");
+  const background: Promise<void>[] = [];
+  const coordinator = coordinatorWith({
+    config: parseConfig({ memoryDir, namespacesEnabled: false, accessTrackingBufferMaxSize: bufferMaxSize }),
+    accessTrackingBuffer: new Map(),
+    readAllMemoriesForNamespaces: () => storage.readAllMemories(),
+    namespaceFromPath: () => "default",
+    storageRouter: { storageFor: async () => storage },
+    trackRecallBackgroundWrite: (promise: Promise<void>) => void background.push(promise),
+  });
+  const accessCount = async () => (await storage.readMemoryByPath(memory.path))?.frontmatter.accessCount;
+  return { storage, memory, id, scans, background, coordinator, accessCount };
+}
+
+test("an access flush reads the counted memories, not the whole corpus", async (t) => {
+  const { memory, id, scans, coordinator, accessCount } = await accessFixture(t, 100);
+  coordinator.trackMemoryAccess([id], [memory.path]);
+  await coordinator.flushAccessTracking();
+  assert.equal(await accessCount(), 1);
+  assert.equal(scans.mock.callCount(), 0);
+});
+
+test("an access counted during a flush is kept, and does not start a second flush beside it", async (t) => {
+  const { storage, memory, id, background, coordinator, accessCount } = await accessFixture(t, 1);
+  const gate = Promise.withResolvers<void>();
+  const write = storage.flushAccessTracking.bind(storage);
+  let active = 0;
+  let mostActive = 0;
+  t.mock.method(storage, "flushAccessTracking", async (entries: AccessTrackingEntry[]) => {
+    mostActive = Math.max(mostActive, ++active);
+    await gate.promise;
+    const updated = await write(entries);
+    active -= 1;
+    return updated;
+  });
+  for (let i = 0; i < 3; i += 1) coordinator.trackMemoryAccess([id], [memory.path]);
+  gate.resolve();
+  await Promise.all(background);
+  assert.equal(await accessCount(), 3);
+  assert.equal(mostActive, 1);
+});
+
+test("an access flush leaves a demoted memory alone and out of the active corpus", async (t) => {
+  const { storage, memory, id, coordinator } = await accessFixture(t, 100);
+  const coldPath = path.join(storage.dir, "cold", path.relative(storage.dir, memory.path));
+  assert.equal(await storage.moveMemoryToPath(memory, coldPath), true);
+  const activeIds = async () => (await storage.readAllMemories()).map((active) => active.frontmatter.id);
+  assert.equal((await activeIds()).includes(id), false); // also warms the active cache
+  coordinator.trackMemoryAccess([id], [coldPath]);
+  await coordinator.flushAccessTracking();
+  assert.equal((await activeIds()).includes(id), false);
+  assert.equal((await storage.readMemoryByPath(coldPath))?.frontmatter.accessCount, memory.frontmatter.accessCount);
+});
+
+test("a failed access flush keeps its counts for the next one", async (t) => {
+  const { storage, memory, id, coordinator, accessCount } = await accessFixture(t, 100);
+  const broken = t.mock.method(storage, "flushAccessTracking", async () => { throw new Error("disk full"); });
+  coordinator.trackMemoryAccess([id], [memory.path]);
+  await assert.rejects(coordinator.flushAccessTracking(), /disk full/);
+  broken.mock.restore();
+  coordinator.trackMemoryAccess([id], [memory.path]);
+  await coordinator.flushAccessTracking();
+  assert.equal(await accessCount(), 2);
 });
 
 test("trackMemoryAccess keeps same-id accesses separate by path", () => {
@@ -410,6 +501,7 @@ function flushHarness(memories: FlushMemory[], buffered: FlushBuffer) {
     storageRouter: {
       storageFor: async () => ({
         dir: "/memory",
+        readMemoryByPath: async (p: string) => memories.find((memory) => memory.path === p) ?? null,
         flushAccessTracking: async (entries: AccessTrackingEntry[]) => {
           out.flushed = entries;
         },

@@ -42,12 +42,13 @@ export function refuseOverCapBatch(
   peekEntry: (key: string) => BufferEntryState | null,
   batches: readonly { bufferKey: string; turns: readonly BufferTurn[] }[],
   maxTurns: number,
+  warn = true,
 ): string | null {
   const incomingByKey = new Map<string, number>();
   for (const batch of batches) incomingByKey.set(batch.bufferKey, (incomingByKey.get(batch.bufferKey) ?? 0) + batch.turns.length);
   for (const [bufferKey, incoming] of incomingByKey) {
     if (heldTurnCount(peekEntry(bufferKey)) + incoming > maxTurns) {
-      warnTurnCapRefused(bufferKey, maxTurns);
+      if (warn) warnTurnCapRefused(bufferKey, maxTurns);
       return bufferKey;
     }
   }

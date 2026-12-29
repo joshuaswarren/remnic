@@ -6,9 +6,11 @@
  * Extracted into a dedicated sibling module so grandfathered orchestrator
  * files stay within their structural line ceilings.
  */
+import { isAbortedAsrTurn } from "../buffer-turn-helpers.js";
 import { resolveRecallAuxiliaryCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
 import { canWriteNamespace, defaultNamespaceForPrincipal, resolvePrincipal } from "../namespaces/principal.js";
+import { humanAuthoredText } from "../source-tier.js";
 import type { StorageManager } from "../storage.js";
 import type { BufferTurn, PluginConfig } from "../types.js";
 import {
@@ -37,7 +39,9 @@ export async function promoteInstantRulesForLiveTurns(
   if (!resolveRecallAuxiliaryCapabilities(params.config).correction) return;
   if (params.config.correctionCaptureMode !== "auto") return;
   try {
-    const userTurns = params.turns.filter((t) => t.role === "user");
+    // An aborted speech-to-text turn (Workbooks #272) is not something the user
+    // committed to saying, so it is never a correction whatever its role.
+    const userTurns = params.turns.filter((t) => t.role === "user" && !isAbortedAsrTurn(t));
     if (userTurns.length === 0) return;
 
     const principal = params.principal || resolvePrincipal(params.sessionKey, params.config);
@@ -91,7 +95,7 @@ export async function tryPromoteInstantRuleFromSignal(
   params: SignalInstantRuleParams,
 ): Promise<string | undefined> {
   if (!params.correctionEnabled) return undefined;
-  const cleaned = params.text?.trim() ?? "";
+  const cleaned = humanAuthoredText(params.text ?? "").trim();
   if (cleaned.length === 0) return undefined;
   try {
     const candidate = extractBehavioralRuleCandidate({

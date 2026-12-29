@@ -30,7 +30,7 @@ function fakeService(capture: { calls: unknown[] }): EngramAccessService {
 }
 
 test("MCP advertises action_confidence under engram and remnic names", async () => {
-  const server = new EngramMcpServer(fakeService({ calls: [] }));
+  const server = new EngramMcpServer(fakeService({ calls: [] }), { toolProfile: "full" });
   await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
 
   const tools = await server.handleRequest({

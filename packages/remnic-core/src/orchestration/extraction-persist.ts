@@ -92,6 +92,7 @@ import { NamespaceStorageRouter } from "../namespaces/storage.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
 import type { SearchBackend } from "../search/port.js";
 import { inferIntentFromText } from "../intent.js";
+import { isPeerForwardedOnly } from "../source-tier.js";
 import type {
   BehaviorSignalEvent,
   ExtractionResult,
@@ -587,6 +588,7 @@ export class ExtractionPersistCoordinator {
         "memoryId"
       >;
     }): Promise<string | undefined> => {
+      if (isPeerForwardedOnly(options.sources)) return undefined; // relayed text stays in its own store
       const toolScoped = promotionWithholdsToolScope(options);
       // P1-A (#2330 N+8): every exit returns the LAST copy id written, profile copies included.
       let promotedCopyId = (

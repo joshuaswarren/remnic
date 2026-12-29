@@ -197,6 +197,38 @@ test("shadow report proposes exactly one merge, two retires, one user-edited fla
   }
 });
 
+test("procedures written in a non-Latin script merge only when they say the same thing", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proc-maint-script-"));
+  try {
+    const storage = new StorageManager(dir);
+    await storage.ensureDirectories();
+    const body = (goal: string, intent: string): string =>
+      buildProcedurePersistBody(`When you work on goals like: ${goal}`, [
+        { order: 1, intent, toolCall: { kind: "shell", signature: "shell" } },
+      ]);
+    const release = body("выпустить платёжный сервис", "Проверить список готовности");
+    await writeProcedure(storage, "proc-release", release);
+    await writeProcedure(storage, "proc-release-copy", release);
+    await writeProcedure(storage, "proc-restore", body("восстановить базу из копии", "Найти последнюю копию"));
+
+    const report = await runProcedureLibraryMaintenance({
+      storage,
+      memoryDir: dir,
+      config: maintenanceConfig(),
+      apply: false,
+      now: NOW,
+    });
+
+    const merges = report.proposed.filter((action) => action.action === "merge");
+    assert.deepEqual(
+      merges.map((action) => [...action.memoryIds].sort()),
+      [["proc-release", "proc-release-copy"]],
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("apply executes transitions, stamps the #687 contract on the canonical, archives retires, is idempotent", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-proc-maint-apply-"));
   try {

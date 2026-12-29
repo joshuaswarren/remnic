@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { parseConfig } from "./config.js";
+import { LocalLlmRejectedError, classifyLocalLlmRejected } from "./extraction-error-classification.js";
 import {
   formatLocalLlmPoolKey,
   getLocalLlmTrippedBackendPoolState,
@@ -15,6 +16,7 @@ import {
   computeRateLimitDelayMs,
   endpointBackoffRemainingMs,
   extendEndpointBackoff,
+  getLocalLlmConcurrencyLimiter,
   isRateLimitedResponse,
   isTerminalLocalLlmProxyPoolError,
   parseRetryAfterMs,
@@ -45,6 +47,7 @@ type RateLimitTestOverrides = Partial<Record<"localLlmUrl", string>> &
       | "localLlmRetry5xxCount"
       | "localLlmRateLimitRetryCount"
       | "localLlmRateLimitBackoffMaxMs"
+      | "localLlm400TripThreshold"
       | "localLlmMaxConcurrency",
       number
     >
@@ -391,6 +394,91 @@ test("400 responses are not treated as rate limits", async () => {
   );
 });
 
+/** oMLX's memory guard answer as a gateway passes it on. `needGb` is what the prompt needs on top of memory in use. */
+function memoryGuardBody(needGb: string): string {
+  return JSON.stringify({
+    error: {
+      message:
+        `BadRequestError: oMLX prefill memory guard rejected this prompt: Prefill would require ~84.56 GB peak ` +
+        `(current 45.99 GB + KV+SDPA ${needGb} GB) but the prefill limit is 60.80 GB (dynamic ceiling 64.00 GB - ` +
+        `safety margin 3.20 GB). To continue, free system memory, or compact/reduce context.`,
+    },
+  });
+}
+
+test("a memory guard's 400 is a rate limit only while the prompt could fit", () => {
+  assert.equal(isRateLimitedResponse(400, memoryGuardBody("38.58")), true);
+  assert.equal(isRateLimitedResponse(400, "memory guard rejected this prompt"), true, "no sizes to judge by");
+  assert.equal(isRateLimitedResponse(400, memoryGuardBody("60.80")), false, "needs the whole limit");
+  assert.equal(isRateLimitedResponse(400, memoryGuardBody("112.40")), false, "never fits");
+  assert.equal(isRateLimitedResponse(400, "maximum context length is 8192 tokens; reduce context"), false);
+  assert.equal(isRateLimitedResponse(404, memoryGuardBody("38.58")), false);
+});
+
+test("a prompt the memory guard refused is sent again and succeeds once memory is free", async () => {
+  let calls = 0;
+  await withFetch(
+    async () => {
+      calls += 1;
+      return calls === 1 ? rateLimited(400, {}, memoryGuardBody("38.58")) : ok("extracted");
+    },
+    async () => {
+      const client = new LocalLlmClient(createConfig({ localLlmUrl: "http://127.0.0.1:1016" }));
+      const result = await client.chatCompletion([{ role: "user", content: "x" }]);
+      assert.equal(result?.content, "extracted");
+      assert.equal(calls, 2);
+    }
+  );
+});
+
+test("memory guard refusals neither fail the window for good nor stop the client", async () => {
+  let calls = 0;
+  await withFetch(
+    async () => {
+      calls += 1;
+      return calls <= 2 ? rateLimited(400, {}, memoryGuardBody("38.58")) : ok("extracted");
+    },
+    async () => {
+      const client = new LocalLlmClient(
+        createConfig({ localLlmUrl: "http://127.0.0.1:1017", localLlmRateLimitRetryCount: 1, localLlm400TripThreshold: 1 })
+      );
+      const options: LocalLlmChatCompletionOptions = { failureDiag: {} };
+      assert.equal(await client.chatCompletion([{ role: "user", content: "x" }], options), null);
+      assert.equal(calls, 2, "one attempt and one retry");
+      const status = failureStatus(options.failureDiag);
+      assert.equal(status, 400);
+      assert.equal(
+        classifyLocalLlmRejected(new LocalLlmRejectedError(status, undefined, false, options.failureDiag?.sawTransientAttempt)),
+        "provider_retryable",
+      );
+      // One counted 400 would start the client's cooldown here, and the next request would not be sent.
+      assert.equal((await client.chatCompletion([{ role: "user", content: "x" }]))?.content, "extracted");
+    }
+  );
+});
+
+test("a prompt that can never fit in memory stays a permanent refusal", async () => {
+  let calls = 0;
+  await withFetch(
+    async () => {
+      calls += 1;
+      return rateLimited(400, {}, memoryGuardBody("112.40"));
+    },
+    async () => {
+      const client = new LocalLlmClient(createConfig({ localLlmUrl: "http://127.0.0.1:1018" }));
+      const options: LocalLlmChatCompletionOptions = { failureDiag: {} };
+      assert.equal(await client.chatCompletion([{ role: "user", content: "x" }], options), null);
+      assert.equal(calls, 1);
+      assert.equal(
+        classifyLocalLlmRejected(
+          new LocalLlmRejectedError(failureStatus(options.failureDiag), undefined, false, options.failureDiag?.sawTransientAttempt),
+        ),
+        "provider_permanent",
+      );
+    }
+  );
+});
+
 test("process-wide concurrency cap bounds in-flight requests across clients", async () => {
   let inFlight = 0;
   let peak = 0;
@@ -583,4 +671,82 @@ test("#3841: unknown-model circuit is scoped to the requested model", () => {
   assert.ok(getLocalLlmTrippedBackendPoolState(now, chatUrl, "lcm-summarize", "jw-core-4b"));
   assert.equal(getLocalLlmTrippedBackendPoolState(now, chatUrl, "lcm-summarize", "MiniMax-M3.1-Flash"), null);
   assert.equal(getLocalLlmTrippedBackendPoolState(now, chatUrl, "lcm-summarize"), null);
+});
+
+// ---- concurrency lanes -------------------------------------------------------
+
+test("a single-class limiter gives every permit to background work, first come first served", async () => {
+  const limiter = new LocalLlmConcurrencyLimiter(2, { reserveCritical: false });
+  const first = await limiter.acquire();
+  const second = await limiter.acquire();
+  assert.ok(first && second, "both permits go to background callers: none is held in reserve");
+  assert.equal(limiter.inFlight, 2);
+  const order: string[] = [];
+  const third = limiter.acquire().then((release) => {
+    order.push("third");
+    return release;
+  });
+  const fourth = limiter.acquire({ highPriority: true }).then((release) => {
+    order.push("fourth");
+    return release;
+  });
+  assert.equal(limiter.queued, 2);
+  first();
+  (await third)?.();
+  (await fourth)?.();
+  second();
+  assert.deepEqual(order, ["third", "fourth"], "a later critical caller does not jump the lane's queue");
+  assert.equal(limiter.inFlight, 0);
+});
+
+test("the extraction lane's limiter is separate from the shared one", async () => {
+  resetLocalLlmRateLimitStateForTests();
+  try {
+    const shared = getLocalLlmConcurrencyLimiter(1);
+    const lane = getLocalLlmConcurrencyLimiter(2, "extraction");
+    assert.notEqual(lane, shared);
+    assert.equal(getLocalLlmConcurrencyLimiter(1, "shared"), shared);
+    assert.equal(getLocalLlmConcurrencyLimiter(2, "extraction"), lane);
+    const held = await shared.acquire();
+    assert.ok(held);
+    assert.equal(await shared.acquire({ timeoutMs: 0 }), null, "the shared lane is full");
+    const laneFirst = await lane.acquire({ timeoutMs: 0 });
+    const laneSecond = await lane.acquire({ timeoutMs: 0 });
+    assert.ok(laneFirst && laneSecond, "a full shared lane leaves the extraction lane's permits free");
+    assert.equal(await lane.acquire({ timeoutMs: 0 }), null, "the lane's own cap still holds");
+    assert.equal(shared.inFlight, 1);
+    laneFirst();
+    laneSecond();
+    held();
+    resetLocalLlmRateLimitStateForTests();
+    assert.notEqual(getLocalLlmConcurrencyLimiter(2, "extraction"), lane, "the test reset drops lane limiters too");
+  } finally {
+    resetLocalLlmRateLimitStateForTests();
+  }
+});
+
+test("rate-limit settings name the lane the concurrency cap belongs to", () => {
+  assert.equal(resolveRateLimitSettings({ localLlmMaxConcurrency: 4 }).lane, undefined, "absent means the shared lane");
+  const lane = resolveRateLimitSettings({ localLlmMaxConcurrency: 3, localLlmLane: "extraction" });
+  assert.equal(lane.lane, "extraction");
+  assert.equal(lane.maxConcurrency, 3);
+});
+
+test("a session on the extraction lane takes a lane permit, not a shared one", async () => {
+  resetLocalLlmRateLimitStateForTests();
+  try {
+    const shared = getLocalLlmConcurrencyLimiter(1);
+    const held = await shared.acquire();
+    assert.ok(held);
+    const settings = resolveRateLimitSettings({ localLlmMaxConcurrency: 1, localLlmLane: "extraction" });
+    const session = new LocalLlmRateLimitSession("http://127.0.0.1:1099/v1/chat/completions|op=extraction", settings, false, 50);
+    const gate = await session.beforeAttempt();
+    assert.equal(gate.kind, "go");
+    assert.equal(getLocalLlmConcurrencyLimiter(1, "extraction").inFlight, 1);
+    assert.equal(shared.inFlight, 1);
+    if (gate.kind === "go") gate.release();
+    held();
+  } finally {
+    resetLocalLlmRateLimitStateForTests();
+  }
 });

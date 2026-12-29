@@ -176,6 +176,33 @@ test("a mixed-scope claim drains each group under its exact captured scope", asy
   }
 });
 
+test("the scope groups of one claim share its time slice", async () => {
+  const d = await makeDrainer(NAMESPACED);
+  try {
+    await d.orchestrator.buffer.addTurn("sess-slice", {
+      ...turn("pinned capture", "sess-slice"),
+      acceptedCapture: true,
+      writeNamespaceOverride: "alice",
+      principalOverride: "alice",
+    });
+    await d.orchestrator.buffer.addTurn("sess-slice", turn("native one", "sess-slice", "2026-11-01T00:01:00.000Z"));
+    await d.orchestrator.buffer.save();
+    assert.equal(await d.runner.claim("sess-slice", "drain-1"), true);
+
+    const first = await d.runner.drainSession("sess-slice", { ownerId: "drain-1", sliceMs: 0 });
+    assert.equal(d.calls.length, 1, "the second group waits for the next pass");
+    assert.equal(first.status, "deferred");
+    assert.equal(first.reason, "drain_slice_ended");
+    assert.equal(first.turnsRemaining, 1);
+
+    const second = await d.runner.drainSession("sess-slice", { ownerId: "drain-1", sliceMs: 0 });
+    assert.equal(second.status, "drained");
+    assert.equal(d.calls.length, 2);
+  } finally {
+    await d.cleanup();
+  }
+});
+
 test("a policy-denied group stays pending, is reported, and never blocks other groups", async () => {
   // Namespaces DISABLED: the pinned non-default namespace can no longer be
   // honored, so the pinned group is denied while native work still drains.

@@ -242,6 +242,29 @@ test("loud degradation: a failing recognizer falls back to vector search, labele
   }
 });
 
+test("loud degradation: a recognizer without an answer has failed, it has not said that nothing matches", async () => {
+  const dir = await tmpNamespace();
+  try {
+    await saveRecognitionIndex(dir, { version: 1, entries: entries(2) });
+    for (const [reply, degraded, vectorResults] of [
+      [null, "recognizer_unavailable", ["vec-degraded"]],
+      [undefined, "recognizer_unavailable", ["vec-degraded"]],
+      ["[]", undefined, []],
+    ] as const) {
+      const outcome = await recallViaRecognitionTier({
+        memoryDir: dir,
+        query: "anything",
+        maxEntries: 10,
+        recognize: async () => reply,
+        vectorSearch: async () => ["vec-degraded"],
+      });
+      assert.deepEqual([outcome.ids, outcome.degraded, outcome.vectorResults], [[], degraded, vectorResults], String(reply));
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("runRecognitionTier: empty index short-circuits with no model call", async () => {
   let calls = 0;
   const run = await runRecognitionTier("q", [], async () => {

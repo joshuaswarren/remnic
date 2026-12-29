@@ -11,6 +11,9 @@
  */
 
 import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { installConnector } from "../../packages/remnic-core/src/connectors/index.ts";
+import { buildTokenEntry, commitTokenEntry, loadTokenStore, rotateRefreshToken } from "@remnic/core/tokens";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -50,12 +53,14 @@ test("hermes connector has expected capabilities", () => {
   assert.ok(window.includes("realtimeSync: true"), "hermes must support realtimeSync");
 });
 
-test("installConnector calls generateToken for every connector", () => {
-  const content = fs.readFileSync(CONNECTORS_SRC, "utf-8");
-  assert.ok(
-    content.includes("generateToken(options.connectorId)"),
-    "installConnector must call generateToken",
-  );
+test("installConnector issues a token for an HTTP connector", () => {
+  withTempHome((home) => {
+    assert.equal(installConnector({ connectorId: "replit", config: {} }).status, "installed");
+    const { tokens } = loadTokenStore(path.join(home, ".remnic", "tokens.json"));
+    assert.equal(tokens.length, 1);
+    assert.equal(tokens[0].connector, "replit");
+    assert.match(tokens[0].token, /^remnic_rl_/);
+  });
 });
 
 test("removeConnector calls revokeToken", () => {
@@ -160,6 +165,34 @@ function withTempHome(fn: (tmpHome: string) => void): void {
     try { fs.rmSync(tmpHome, { recursive: true }); } catch { /* ignore */ }
   }
 }
+
+test("failed connector config write preserves a concurrent OAuth rotation", () => {
+  withTempHome((home) => {
+    const tokensPath = path.join(home, ".remnic", "tokens.json");
+    commitTokenEntry({ ...buildTokenEntry("claude-ai"), refreshToken: "original" }, tokensPath);
+    const first = installConnector({ connectorId: "replit", config: {} });
+    assert.ok(first.configPath);
+    const rename = fs.renameSync;
+    let rotated = false;
+    try {
+      fs.renameSync = (from, to) => {
+        if (to !== first.configPath) return rename(from, to);
+        execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+          import { rotateRefreshToken } from "@remnic/core/tokens";
+          if (!rotateRefreshToken(token => token === "original", "current", process.argv[1])) process.exit(1);
+        `, tokensPath], { cwd: ROOT });
+        rotated = true;
+        throw new Error("simulated connector config failure");
+      };
+      assert.equal(installConnector({ connectorId: "replit", force: true, config: {} }).status, "error");
+    } finally {
+      fs.renameSync = rename;
+    }
+    assert.ok(rotated);
+    assert.equal(rotateRefreshToken((token) => token === "original", "replay", tokensPath), undefined);
+    assert.ok(rotateRefreshToken((token) => token === "current", "next", tokensPath));
+  });
+});
 
 test("withTempHome isolates connector writes and restores the exact environment", async () => {
   const mod = await import("../../packages/remnic-core/src/connectors/index.ts");
@@ -2892,8 +2925,8 @@ test("Phase D: YAML rollback failure surfaces inconsistent-state warning (not cl
   // can control which writes succeed vs. fail without touching the filesystem:
   //   Write 1: Phase C upsertHermesConfig YAML write   → SUCCEED
   //   Write 2: Phase D commitTokenEntry token write     → FAIL  (ENOSPC)
-  //   Write 3: Phase D token-store rollback             → SUCCEED (tokens restored)
-  //   Write 4: Phase D YAML rollback                   → FAIL  (ENOSPC)
+  //   Write 3: Phase D YAML rollback                   → FAIL  (ENOSPC)
+  // The token commit failed before rename, so no token-store restore is needed.
   //
   // Because ESM module caching shares the `fs` singleton, patching
   // `fs.writeFileSync` here affects the calls inside writeSecretFileSync and
@@ -2915,10 +2948,10 @@ test("Phase D: YAML rollback failure surfaces inconsistent-state warning (not cl
         });
         assert.equal(install1.status, "installed", "Initial install must succeed");
 
-        // Step 2: Monkey-patch fs.writeFileSync to inject failures on writes 2 and 4.
+        // Fail the token replacement and the subsequent YAML restore.
         const originalWriteFileSync = (fs as unknown as { writeFileSync: typeof fs.writeFileSync }).writeFileSync;
         let writeCallCount = 0;
-        const failOnCalls = new Set([2, 4]);
+        const failOnCalls = new Set([2, 3]);
         const patchedWriteFileSync: typeof fs.writeFileSync = function(...args: Parameters<typeof fs.writeFileSync>) {
           writeCallCount++;
           if (failOnCalls.has(writeCallCount)) {

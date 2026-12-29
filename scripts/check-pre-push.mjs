@@ -141,7 +141,7 @@ const CHECKS = [
     // point do not count as changed lines.
     env: {
       REMNIC_ANTI_SLOP_BASE_REF:
-        process.env.REMNIC_ANTI_SLOP_BASE_REF ?? resolvedBase?.mergeBase ?? "origin/main",
+        process.env.REMNIC_ANTI_SLOP_BASE_REF || resolvedBase?.mergeBase || "origin/main",
     },
     hint: "An added line trips an anti-slop rule (for example a type assertion without a SAFETY: comment). Fix the line, or justify it the way the rule message asks.",
   },
@@ -187,6 +187,11 @@ const CHECKS = [
     name: "manifest headroom",
     argv: ["node", "scripts/process-gates/manifest-headroom.mjs"],
     hint: "openclaw.plugin.json minified is over the 250,000 fail-at. Shrink before the next config addition lands.",
+  },
+  {
+    name: "install tag agreement",
+    argv: ["node", "scripts/process-gates/install-tag-agreement.mjs"],
+    hint: "A documented `npm install @remnic/<pkg>` has no explicit tag and resolves npm `latest`, which can trail the published line. Name a tag (e.g. @alpha) or version (issue #3439).",
   },
   {
     name: "branch shape",

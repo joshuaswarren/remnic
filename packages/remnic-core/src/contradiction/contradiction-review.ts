@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { ContradictionVerdict } from "./contradiction-judge.js";
+import { isDeferred, isTerminalResolution, replacesUnfoundedEntry } from "./contradiction-review-state.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -119,22 +120,6 @@ export function isDefaultReviewNamespace(
   return !requested || requested === defaultNamespace || resolvedNamespace === defaultNamespace;
 }
 
-const TERMINAL_RESOLUTIONS: Partial<Record<ResolutionVerb, true>> = {
-  "keep-a": true,
-  "keep-b": true,
-  merge: true,
-  // Every preference-drift verb is terminal: the user has answered the "is
-  // this preference still true?" question, so the item must leave the
-  // unresolved queue and never be re-proposed by a later scan (issue #2371).
-  keep: true,
-  supersede: true,
-  archive: true,
-};
-
-function isTerminalResolution(resolution: ResolutionVerb | undefined): boolean {
-  return resolution !== undefined && TERMINAL_RESOLUTIONS[resolution] === true;
-}
-
 function preservesDirectResolution(resolution: ResolutionVerb | undefined): boolean {
   return isTerminalResolution(resolution) || resolution === "both-valid";
 }
@@ -158,10 +143,6 @@ function parseIsoMillis(value: string | undefined): number | null {
   if (!value) return null;
   const millis = new Date(value).getTime();
   return Number.isFinite(millis) ? millis : null;
-}
-
-function isDeferred(pair: Pick<ContradictionPair, "resolution" | "deferredUntil">): boolean {
-  return pair.resolution === "needs-more-context" || Boolean(pair.deferredUntil);
 }
 
 function deferralUntilMillis(pair: ContradictionPair): number | null {
@@ -339,6 +320,15 @@ export function writePair(
   if (pair.namespace === undefined) {
     clearUnscopedMigrationMarkers(memoryDir);
   }
+  return writePairIntoPreparedQueue(memoryDir, pair, options);
+}
+
+/** The queue directory exists and its migration markers are already cleared. */
+function writePairIntoPreparedQueue(
+  memoryDir: string,
+  pair: Omit<ContradictionPair, "pairId"> & { memoryIds: [string, string] },
+  options: WritePairOptions,
+): ContradictionPair {
   const pairId = computePairId(pair.memoryIds[0], pair.memoryIds[1], pair.namespace);
   const existing = readPair(memoryDir, pairId);
 
@@ -346,7 +336,11 @@ export function writePair(
   if (isTerminalResolution(existing?.resolution)) {
     return existing!;
   }
-  const contentChanged = Boolean(existing && suppliedMemoryHashesChanged(existing, pair));
+  // An entry with nothing to weigh against the new verdict is replaced on the
+  // same path as one whose memory changed.
+  const contentChanged = Boolean(
+    existing && (suppliedMemoryHashesChanged(existing, pair) || replacesUnfoundedEntry(existing, pair)),
+  );
   if (existing?.resolution === "both-valid" && options.cooldownDays === undefined && !contentChanged) {
     return existing;
   }
@@ -415,12 +409,23 @@ export function writePairs(
 ): ContradictionPair[] {
   const seen = new Set<string>();
   const results: ContradictionPair[] = [];
+  if (pairs.length === 0) return results;
 
-  for (const pair of pairs) {
-    const key = computePairId(pair.memoryIds[0], pair.memoryIds[1], pair.namespace);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    results.push(writePair(memoryDir, pair, options));
+  // Clearing the migration markers lists the whole queue directory. One
+  // listing covers the batch; a marker a peer writes while the batch runs is
+  // cleared by a second listing at the end, as the per-pair clear did.
+  const unscopedCount = pairs.filter((pair) => pair.namespace === undefined).length;
+  ensureDir(memoryDir);
+  if (unscopedCount > 0) clearUnscopedMigrationMarkers(memoryDir);
+  try {
+    for (const pair of pairs) {
+      const key = computePairId(pair.memoryIds[0], pair.memoryIds[1], pair.namespace);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push(writePairIntoPreparedQueue(memoryDir, pair, options));
+    }
+  } finally {
+    if (unscopedCount > 1) clearUnscopedMigrationMarkers(memoryDir);
   }
 
   return results;

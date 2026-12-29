@@ -548,7 +548,7 @@ test("tools/list: engram.coding_architecture absent when gate off (byte-identica
 
 test("tools/list: engram.coding_architecture present when gate on", async () => {
   const stub = { briefingEnabled: true } as unknown as EngramAccessService;
-  const server = new EngramMcpServer(stub, { emitLegacyTools: true, architectureCardVisible: true });
+  const server = new EngramMcpServer(stub, { emitLegacyTools: true, architectureCardVisible: true, toolProfile: "full" });
   const response = await server.handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" });
   const names = extractToolNames(response);
   assert.equal(names.has("engram.coding_architecture"), true, "tool must be advertised when gate is on");

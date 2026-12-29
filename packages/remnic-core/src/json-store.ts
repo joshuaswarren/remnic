@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { isErrnoCode } from "./utils/errno.js";
+import { mapInBatches } from "./map-in-batches.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
 
 async function listJsonFilesStrictInner(dir: string, allowMissingDirectory: boolean): Promise<string[]> {
@@ -69,37 +70,38 @@ async function listJsonFileStatsInner(dir: string, allowMissingDirectory: boolea
     throw error;
   }
   const out: JsonFileStat[] = [];
+  // Joined once: `path.join` per entry is most of the listing's CPU time in a 24k-file folder.
+  const prefix = path.join(dir, path.sep);
   const filePaths: string[] = [];
   for (const entry of entries) {
     if (isMacOsReplicationJunkBasename(entry.name)) continue;
-    const fullPath = path.join(dir, entry.name);
+    const fullPath = prefix + entry.name;
     if (entry.isDirectory()) {
       out.push(...(await listJsonFileStatsInner(fullPath, false)));
     } else if (entry.isFile() && entry.name.endsWith(".json")) {
       filePaths.push(fullPath);
     }
   }
-  // Stats fan out per directory: sequential awaits make a 30k-file store take seconds.
-  const stats = await Promise.all(
-    filePaths.map(async (filePath) => {
-      try {
-        const fileStat = await lstat(filePath);
-        return fileStat.isFile()
-          ? {
-              filePath,
-              size: fileStat.size,
-              mtimeMs: fileStat.mtimeMs,
-              ctimeMs: fileStat.ctimeMs,
-              dev: fileStat.dev,
-              ino: String(fileStat.ino),
-            }
-          : null;
-      } catch {
-        // A file unlinked mid-walk simply does not take part in this snapshot.
-        return null;
-      }
-    })
-  );
+  // Batched: one await per file makes a 30k-file store take seconds, and starting every stat of a
+  // 24k-file folder at once blocks the main thread for about 400 ms.
+  const stats = await mapInBatches(filePaths, async (filePath) => {
+    try {
+      const fileStat = await lstat(filePath);
+      return fileStat.isFile()
+        ? {
+            filePath,
+            size: fileStat.size,
+            mtimeMs: fileStat.mtimeMs,
+            ctimeMs: fileStat.ctimeMs,
+            dev: fileStat.dev,
+            ino: String(fileStat.ino),
+          }
+        : null;
+    } catch {
+      // A file unlinked mid-walk simply does not take part in this snapshot.
+      return null;
+    }
+  });
   for (const fileStat of stats) if (fileStat) out.push(fileStat);
   return out;
 }

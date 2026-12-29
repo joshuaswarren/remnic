@@ -21,6 +21,7 @@ import { randomUUID } from "node:crypto";
 
 import { normalizeRetrievedMemoryProvenance, type RetrievedMemoryProvenance } from "./memory-provenance.js";
 import { estimateTokenCount } from "./token-estimate.js";
+import type { AnswerVerdicts, MemoryVerdict } from "./recall-xray-verdict.js";
 import type { RecallDisclosure, RecallTierExplain } from "./types.js";
 import type { StateLabel } from "./recall-state-view.js";
 import { isRecallDisclosure } from "./types.js";
@@ -102,6 +103,12 @@ export interface RecallXrayScoreDecomposition {
   tierPrior?: number;
   /** Additive boost from `reinforcement_count` frontmatter (issue #687 PR 3/4). */
   reinforcementBoost?: number;
+  /**
+   * True only when `final` was captured from the retrieval pipeline; a
+   * defaulted `final: 0` on an aligned/injected row carries no marker, so
+   * consumers can tell a real zero score from missing evidence (#17819).
+   */
+  scoreCaptured?: boolean;
   final: number;
 }
 
@@ -217,6 +224,8 @@ export interface RecallXrayResult {
   counterfactualAttribution?: {
     scoreDrop: number;
     share: number | null;
+    /** `attribution: "counterfactual-answer"` only; absent when the answer does not hang on this memory alone. */
+    verdict?: MemoryVerdict;
   };
 }
 
@@ -324,6 +333,8 @@ export interface RecallXraySnapshot {
     target: "answer" | "query";
     baseline: number;
     scored: number;
+    /** `attribution: "counterfactual-answer"` only: what the model answered and whether the check could run. */
+    answerCheck?: Pick<AnswerVerdicts, "answer" | "status" | "modelCalls">;
     latencyMs: number;
   };
 }
@@ -690,6 +701,7 @@ function cloneResult(result: RecallXrayResult): RecallXrayResult {
       scoreDrop: cf.scoreDrop,
       share: cf.share,
     };
+    if (cf.verdict) out.counterfactualAttribution.verdict = { ...cf.verdict };
   }
   return out;
 }
@@ -747,6 +759,11 @@ function cloneScoreDecomposition(
   const out: RecallXrayScoreDecomposition = {
     final: finiteNumber(value.final) ?? 0,
   };
+  // `false` is the meaningful state: it marks a defaulted final with no
+  // captured score; absent means the marker predates this normalizer.
+  if (value.scoreCaptured === true || value.scoreCaptured === false) {
+    out.scoreCaptured = value.scoreCaptured;
+  }
   const vector = finiteNumber(value.vector);
   if (vector !== undefined) out.vector = vector;
   const bm25 = finiteNumber(value.bm25);

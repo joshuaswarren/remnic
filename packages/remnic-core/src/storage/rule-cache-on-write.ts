@@ -1,9 +1,6 @@
-import {
-  DERIVED_RULE_MEMORIES_LAYER,
-  getCachedRuleMemories,
-  patchCachedRuleMemoriesOnWrite,
-} from "../memory-cache.js";
+import { DERIVED_RULE_MEMORIES_LAYER, advanceRuleView, ruleViewCached } from "../memory-cache.js";
 import type { MemoryFile } from "../types.js";
+import { expectRuleViewChange, ruleViewBuildRunning, settleRuleViewChange } from "./rule-view-changes.js";
 
 /** The storage facts the rule-cache write hook needs. */
 export interface RuleCacheWriteHost {
@@ -11,49 +8,43 @@ export interface RuleCacheWriteHost {
   getMemoryCorpusVersion(): number;
 }
 
-/** True when this dir holds a rule view at `version` for this key identity. */
-export function ruleCacheEntryWarm(baseDir: string, version: number, keyId: string, ttlMs: number): boolean {
-  return getCachedRuleMemories(baseDir, version, keyId, ttlMs) !== null;
+/** The corpus version one write produced, and whether it was the only change since `prevVersion`. */
+export interface RuleCacheWrite {
+  prevVersion: number;
+  produced: number;
+  exclusive: boolean;
+  keyId: string;
 }
 
 /**
- * Patch the derived rule view (semantic-rule-verifier) after ONE single-file
- * memory write, instead of dropping it on the corpus-version bump (issue
- * #15477). A warm store used to evict the whole rule cache on every write, so
- * the next recall's `searchVerifiedSemanticRules` rebuilt the view from
- * `readAllMemories()` — a scan of every memory file on a 100k+ corpus. This is
- * the derived-view sibling of the hot-memories re-key: the write path already
- * parsed the one written file, so the view is patched in place and re-keyed to
- * the version the write produced.
+ * Call right after a single-file write bumped the corpus version. When a rule view is cached or being
+ * built, this announces the change, so a view that needs it waits instead of being rebuilt. Returns
+ * whether the written file must be parsed for the view.
+ */
+export function announceRuleCacheWrite(baseDir: string, write: RuleCacheWrite): boolean {
+  if (!ruleViewCached(baseDir) && !ruleViewBuildRunning(baseDir)) return false;
+  if (!write.exclusive || write.produced !== write.prevVersion + 1) return false;
+  expectRuleViewChange(baseDir, write.produced, write.keyId);
+  return true;
+}
+
+/**
+ * Bring the derived rule view (semantic-rule-verifier) up to date after ONE single-file memory write,
+ * instead of dropping it on the corpus-version bump (issue #15477). Must follow every
+ * {@link announceRuleCacheWrite}, because a view may be waiting for the change.
  *
- * The same exclusivity guard as the hot re-key applies: only when the bump was
- * ours alone (produced === prevVersion + 1, still current, same key identity)
- * so the view cannot claim a peer write it never saw. Returns the cache layers
- * the write path must keep instead of evicting; undefined means the layer is
- * evicted exactly as before.
+ * The view cannot claim a peer write it never saw: only a bump that was ours alone is recorded, and
+ * the view stops at the first version without a record. Returns the cache layers the write path must
+ * keep instead of evicting; undefined means the layer is evicted exactly as before.
  */
 export function patchRuleCacheAfterSingleFileWrite(
   baseDir: string,
   host: RuleCacheWriteHost,
-  prevVersion: number,
-  write: {
-    produced: number;
-    exclusive: boolean;
-    keyId: string;
-    added?: MemoryFile;
-    removedPath?: string;
-  },
+  write: RuleCacheWrite & { added?: MemoryFile; removedPath?: string },
 ): readonly string[] | undefined {
-  if (write.added === undefined && write.removedPath === undefined) return undefined;
-  if (!write.exclusive || write.produced !== prevVersion + 1) return undefined;
-  if (host.getMemoryCorpusVersion() !== write.produced) return undefined;
-  if (host.hotCacheKeyId() !== write.keyId) return undefined;
-  const patched = patchCachedRuleMemoriesOnWrite(
-    baseDir,
-    { added: write.added, removedPath: write.removedPath },
-    prevVersion,
-    write.produced,
-    write.keyId,
-  );
-  return patched ? [DERIVED_RULE_MEMORIES_LAYER] : undefined;
+  const { added, removedPath } = write;
+  const known = (added !== undefined || removedPath !== undefined) && host.hotCacheKeyId() === write.keyId;
+  settleRuleViewChange(baseDir, write.produced, known ? { added, removedPath } : undefined);
+  if (!known || advanceRuleView(baseDir, write.produced) === false) return undefined;
+  return [DERIVED_RULE_MEMORIES_LAYER];
 }

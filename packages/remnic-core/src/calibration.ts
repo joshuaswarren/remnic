@@ -237,7 +237,10 @@ async function readCorrectionsImpl(memoryDir: string): Promise<CorrectionMemory[
       seen.add(id);
 
       const confMatch = fmMatch[1].match(/^confidence:\s*(.+)$/m);
-      const confidence = confMatch ? parseFloat(confMatch[1]) : 0.9;
+      // A frontmatter confidence is free text: parseFloat admits NaN and
+      // unbounded values, which then poison the +0.05 reinforcement bookkeeping.
+      // Route it through the same finite+clamp contract as the JSON rules.
+      const confidence = (confMatch ? parseConfidence(parseFloat(confMatch[1])) : undefined) ?? 0.9;
 
       const entityMatch = fmMatch[1].match(/^entityRef:\s*(.+)$/m);
       const entityRefs = entityMatch ? [entityMatch[1].trim()] : [];

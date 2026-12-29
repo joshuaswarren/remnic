@@ -199,6 +199,21 @@ export interface TemporalRecallPins {
   asOfTsMs?: number;
 }
 
+/** Recall sections whose every row is checked against the `asOf` pin. */
+const AS_OF_CHECKED_SECTIONS = new Set(["memories", "event-order", "verbatim-artifacts"]);
+
+/**
+ * Under an `asOf` pin, remove every section that is not on the checked list.
+ * Profiles, entity hints, transcripts and summaries carry no validity interval,
+ * so they describe the present and would leak it into a historical answer. An
+ * allowlist keeps a section added later out until it checks the pin.
+ */
+export function dropSectionsUncheckedForAsOf(sectionBuckets: Map<string, unknown>): void {
+  for (const sectionId of sectionBuckets.keys()) {
+    if (!AS_OF_CHECKED_SECTIONS.has(sectionId)) sectionBuckets.delete(sectionId);
+  }
+}
+
 /**
  * Drop-check used inside candidate loops: true when the rewind anchor is
  * active (finite) and the memory was created after it.  A missing or

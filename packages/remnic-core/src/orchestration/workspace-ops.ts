@@ -167,6 +167,8 @@ function canonicalMemoryPath(memoryPath: string, memoryDir: string): string {
   return path.resolve(path.isAbsolute(memoryPath) ? memoryPath : path.resolve(memoryDir, memoryPath));
 }
 export class WorkspaceOpsCoordinator {
+  private accessFlush: Promise<void> = Promise.resolve();
+
   constructor(
     private readonly deps: WorkspaceOpsDeps,
   ) {}
@@ -1011,11 +1013,57 @@ export class WorkspaceOpsCoordinator {
    * Flush access tracking buffer to disk.
    * Called during consolidation or when buffer is full.
    */
-  async flushAccessTracking(): Promise<void> {
-    if (this.deps.accessTrackingBuffer.size === 0) return;
+  flushAccessTracking(): Promise<void> {
+    // One flush at a time: two would both add to the same stored count.
+    const flush = this.accessFlush.then(() => this.flushTakenAccesses());
+    this.accessFlush = flush.catch(() => {});
+    return flush;
+  }
+
+  private async flushTakenAccesses(): Promise<void> {
+    const buffer = this.deps.accessTrackingBuffer;
+    if (buffer.size === 0) return;
+    // Empty the buffer first, so accesses counted during the flush wait for the next one.
+    const taken = new Map(buffer);
+    buffer.clear();
+    try {
+      await this.writeAccesses(taken);
+    } catch (err) {
+      for (const [key, update] of taken) {
+        const newer = buffer.get(key);
+        buffer.set(key, newer ? { ...newer, count: newer.count + update.count } : update);
+      }
+      throw err;
+    }
+  }
+
+  /** The counted memories by path; the whole corpus only for an access recorded without one. */
+  private async readAccessedMemories(
+    taken: WorkspaceOpsDeps["accessTrackingBuffer"],
+    namespaces: string[],
+  ): Promise<MemoryFile[]> {
+    const found: MemoryFile[] = [];
+    for (const { memoryPath, namespace } of taken.values()) {
+      if (!memoryPath) return this.deps.readAllMemoriesForNamespaces(namespaces);
+      const storage = await this.deps.storageRouter.storageFor(namespace ?? this.deps.namespaceFromPath(memoryPath));
+      const candidates = [
+        canonicalMemoryPath(memoryPath, this.deps.config.memoryDir),
+        ...(storage.dir ? accessTrackingPathCandidates(storage.dir, memoryPath).filter(path.isAbsolute) : []),
+      ];
+      for (const candidate of new Set(candidates)) {
+        const memory = await storage.readMemoryByPath(candidate);
+        if (!memory) continue;
+        found.push(memory);
+        break;
+      }
+    }
+    return found;
+  }
+
+  private async writeAccesses(taken: WorkspaceOpsDeps["accessTrackingBuffer"]): Promise<void> {
 
     const bufferedNamespaces = new Set<string>();
-    for (const [, update] of this.deps.accessTrackingBuffer) {
+    for (const [, update] of taken) {
       bufferedNamespaces.add(
         update.namespace ??
           (update.memoryPath
@@ -1032,7 +1080,7 @@ export class WorkspaceOpsCoordinator {
       : [this.deps.config.defaultNamespace];
     const namespaces = Array.from(new Set([...configuredNamespaces, ...bufferedNamespaces]));
     const memoriesByNamespace = new Map<string, MemoryFile[]>();
-    const memories = await this.deps.readAllMemoriesForNamespaces(namespaces);
+    const memories = await this.readAccessedMemories(taken, namespaces);
     for (const memory of memories) {
       const namespace = this.deps.namespaceFromPath(memory.path);
       const list = memoriesByNamespace.get(namespace) ?? [];
@@ -1044,7 +1092,7 @@ export class WorkspaceOpsCoordinator {
     const mergedEntriesByNamespace = new Map<string, Map<string, AccessTrackingEntry>>();
     const storageDirByNamespace = new Map<string, string | null>();
     const indexByNamespace = new Map<string, MemoryIndex>();
-    for (const [, update] of this.deps.accessTrackingBuffer) {
+    for (const [, update] of taken) {
       const memoryPath = update.memoryPath;
       const namespace =
         update.namespace ??
@@ -1102,7 +1150,6 @@ export class WorkspaceOpsCoordinator {
       await storage.flushAccessTracking(entries);
       flushedCount += entries.length;
     }
-    this.deps.accessTrackingBuffer.clear();
     log.debug(`flushed ${flushedCount} access tracking entries`);
   }
 }

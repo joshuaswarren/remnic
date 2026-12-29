@@ -20,6 +20,7 @@
 import { invalidateRuleMemoriesFastCache, readRuleMemoriesFast } from "../rule-memories-fast.js";
 import { composeMemoryEnvelope } from "../write-envelope.js";
 import { log } from "../logger.js";
+import { humanAuthoredText } from "../source-tier.js";
 import { serializeMutations } from "../utils/serialize-mutations.js";
 import type { StorageManager } from "../storage.js";
 import type { MemoryFile } from "../types.js";
@@ -262,10 +263,15 @@ export function extractBehavioralRuleCandidate(
 /**
  * Scan conversation turns (user turns only) for explicit corrections and
  * standing behavioral directives eligible for immediate rule promotion.
+ * Relayed agent messages and host notices inside a user turn are left out: a
+ * one-off order between agents is not a standing rule from the person.
  */
 export function detectInstantCorrectionRules(
-  turns: readonly DetectorTurn[],
+  rawTurns: readonly DetectorTurn[],
 ): BehavioralRuleCandidate[] {
+  const turns = rawTurns.map((turn) =>
+    turn.role === "user" ? { ...turn, content: humanAuthoredText(turn.content ?? "") } : turn,
+  );
   const results: BehavioralRuleCandidate[] = [];
   const seenKeys = new Set<string>();
 

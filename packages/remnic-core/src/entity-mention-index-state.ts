@@ -17,7 +17,7 @@ import type { NativeKnowledgeChunk } from "./native-knowledge.js";
 import type { StorageManager } from "./storage.js";
 import type { PluginConfig } from "./types.js";
 
-export const ENTITY_INDEX_VERSION = 3;
+export const ENTITY_INDEX_VERSION = 4;
 
 export type EntityMentionIndexEntry = {
   canonicalId: string;
@@ -41,6 +41,8 @@ export type EntityMentionIndexEntry = {
   activity: Array<{ date: string; note: string }>;
   factCount: number;
   memorySnippets: string[]; memorySnippetOrigins?: Array<string | undefined>;
+  /** Calibrated confidence of each memory snippet, by index. */
+  memorySnippetConfidences?: number[];
   nativeChunks: Array<{
     chunkId: string;
     title: string;

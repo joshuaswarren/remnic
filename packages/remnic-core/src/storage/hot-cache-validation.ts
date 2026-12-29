@@ -1,14 +1,17 @@
 import { stat } from "node:fs/promises";
+import { isScanForgotten } from "../hot-cache-retention.js";
 import {
   getCachedMemories,
   getHotCacheEntry,
   hotCacheReadStats,
+  keepOvertakenScan,
   promoteHotCacheVersion,
   setCachedMemories,
   type HotCacheStatEntry,
   type HotCacheStatsSnapshot,
 } from "../memory-cache.js";
 import type { MemoryFile } from "../types.js";
+import { hadSettled } from "../unchanged-memory-reads.js";
 
 /**
  * The slice of StorageManager the hot-cache read path needs. Structural, so
@@ -35,8 +38,9 @@ export interface HotCacheHost {
 /**
  * COS-825: publish a freshly scanned corpus with its scan-collected stat
  * snapshot. Counts one disk scan. The #1902 publish guards (version and key
- * identity unchanged through the scan) live here: the version guard prevents
- * clobbering a newer patched + re-keyed entry, the keyId guard prevents
+ * identity unchanged through the scan) live here: a scan that a write overtook
+ * is never published as current, only kept for reuse
+ * ({@link keepOvertakenScan}), the keyId guard prevents
  * publishing this key's decrypted corpus under a since-changed identity
  * (#1902 Codex Medium), and a cancelled scan never reaches this at all — the
  * checkpoints throw — so a partial corpus is never published.
@@ -50,11 +54,13 @@ export async function publishCorpusAfterScan(
   reuseLoadedAt?: number,
 ): Promise<void> {
   hotCacheReadStats.fullScans++;
-  if (
-    !host.isHotCacheEnabled() ||
-    host.getMemoryCorpusVersion() !== version ||
-    host.hotCacheKeyId() !== keyId
-  ) {
+  if (!host.isHotCacheEnabled() || host.hotCacheKeyId() !== keyId) return;
+  if (snapshot && isScanForgotten(host.dir, snapshot)) return;
+  const currentVersion = host.getMemoryCorpusVersion();
+  if (currentVersion !== version) {
+    if (snapshot) {
+      keepOvertakenScan(host.dir, memories, currentVersion, keyId, host.hotCacheTtlMs(), snapshot, reuseLoadedAt);
+    }
     return;
   }
   setCachedMemories(host.dir, memories, version, keyId, host.hotCacheTtlMs(), snapshot, reuseLoadedAt);
@@ -71,7 +77,7 @@ export async function readWithStableStat(
   fullPath: string,
   snapshot: HotCacheStatsSnapshot | undefined,
   read: () => Promise<string>,
-): Promise<{ raw: string; stat: { mtimeMs: number; size: number } } | null> {
+): Promise<{ raw: string; stat: HotCacheStatEntry } | null> {
   if (!snapshot) return { raw: await read(), stat: { mtimeMs: 0, size: 0 } };
   // One retry when a write straddled the read: the retried read pairs fresh
   // content with a fresh stat, so the file stays in the corpus instead of
@@ -81,7 +87,9 @@ export async function readWithStableStat(
     let before: HotCacheStatEntry;
     try {
       const st = await stat(fullPath);
+      const readAtMs = Date.now();
       before = { mtimeMs: st.mtimeMs, size: st.size };
+      if (hadSettled(st, readAtMs)) before.settledRead = { ino: st.ino, ctimeMs: st.ctimeMs, readAtMs };
     } catch {
       return null;
     }
@@ -137,7 +145,8 @@ export async function reuseUnchangedMemory(
     if (first.mtimeMs !== stamp.mtimeMs || first.size !== stamp.size) return null;
     const second = await stat(fullPath);
     if (second.mtimeMs !== stamp.mtimeMs || second.size !== stamp.size) return null;
-    snapshot.set(fullPath, { mtimeMs: second.mtimeMs, size: second.size });
+    // The stamp of the real read: these stats prove less than `settledRead` does.
+    snapshot.set(fullPath, stamp);
     reuse.reused += 1;
     return cached;
   } catch {
@@ -190,6 +199,6 @@ export async function serveHotMemoriesValidated(host: HotCacheHost, abortSignal?
     }
   }
   if (host.getMemoryCorpusVersion() !== versionAtStart) return null;
-  return promoteHotCacheVersion(host.dir, versionAtStart, keyId);
+  return promoteHotCacheVersion(host.dir, versionAtStart, keyId, entry);
 }
 

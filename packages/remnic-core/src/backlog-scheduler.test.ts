@@ -84,8 +84,8 @@ function makeDeps(state: StubState, queue: ExtractionQueueCoordinator): BacklogS
         const out = names
           .slice(begin, begin + limit)
           .map((key) => ({ key, turnCount: state.claimTurns.get(key) ?? 0, leased: false, leaseExpired: true }));
-        const consumed = begin + out.length;
-        return { entries: out, nextCursor: consumed < names.length ? names[consumed] : undefined };
+        // Like the store: the cursor is the last name returned, so no claim is skipped at a page boundary.
+        return { entries: out, nextCursor: out.at(-1)?.key };
       },
     },
     liveBufferCounts: () => state.counts,
@@ -383,10 +383,7 @@ test("the in-flight bound is the queue's own maxConcurrency", async () => {
     assert.equal(started.length, 2, "only maxConcurrency submissions are outstanding");
     assert.deepEqual(scheduler.snapshot().inFlight.sort(), ["k1", "k2"]);
     gates.get("k1")?.();
-    // Settle k1's SLOT (k2 is still gated and excluded), then the freed slot
-    // lets the next candidate submit.
-    await scheduler.settleForTest("k2");
-    await scheduler.tickForTest();
+    // No tick here: the freed slot takes the next candidate itself.
     await whenEntered("k3");
     assert.equal(started.length, 3, "a settled slot lets the next candidate submit");
     gates.get("k2")?.();
@@ -1228,7 +1225,7 @@ test("a zero concurrency limit disables submissions (the documented '0 disables'
   }
 });
 
-test("a discovery failure after the page cursor moved restores the cursor so the page is re-listed", async () => {
+test("a discovery failure after the page was listed does not lose the page", async () => {
   const queue = new ExtractionQueueCoordinator(1);
   const claimKeys: string[] = [];
   for (let i = 1; i <= 17; i += 1) claimKeys.push("claim-" + String(i).padStart(2, "0"));
@@ -1257,16 +1254,17 @@ test("a discovery failure after the page cursor moved restores the cursor so the
     // then the live-count read fails.
     await scheduler.tickForTest();
     await scheduler.settleForTest();
-    // The cursor was restored, so the SAME page is listed again and its
-    // claims drain — otherwise they wait for the cursor to wrap.
-    assert.equal(state.drained.length, 1, "the re-listed page is submitted on the next tick");
-    assert.equal(state.drained[0]?.key, claimKeys[0], "the first claim of the page drains first");
+    assert.deepEqual(
+      state.drained.map((entry) => entry.key).slice(0, 16),
+      claimKeys.slice(0, 16),
+      "the listed page drains on the next pass, in page order"
+    );
   } finally {
     await scheduler.stop();
   }
 });
 
-test("claims past the concurrency bound are re-listed on the next tick, in page order", async () => {
+test("claims past the concurrency bound keep their turn, in page order", async () => {
   const queue = new ExtractionQueueCoordinator(1);
   const claimKeys: string[] = [];
   for (let i = 1; i <= 17; i += 1) claimKeys.push("claim-" + String(i).padStart(2, "0"));
@@ -1299,6 +1297,26 @@ test("claims past the concurrency bound are re-listed on the next tick, in page 
   }
 });
 
+test("a single drain slot alternates disk-only work with a queue of capped sessions", async () => {
+  const state: StubState = {
+    counts: new Map(["a", "b", "c"].map((key) => [key, { turns: 4, retainedTurns: 0 }])),
+    claimed: new Set(["spill-1", "spill-2"]),
+    claimTurns: new Map([["spill-1", 3], ["spill-2", 2]]),
+    claimedThisRun: new Set(), outcomes: [], drained: [],
+  };
+  const scheduler = new BacklogScheduler({
+    ...makeDeps(state, new ExtractionQueueCoordinator(1)), maxTurnsPerSession: () => 4,
+  }, { pollMs: 3_600_000 });
+  scheduler.start();
+  try {
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.deepEqual(state.drained.map(({ key }) => key), ["a", "spill-1", "b", "spill-2", "c"]);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
 test("a live session at its per-session turn cap drains ahead of an older claim backlog", async () => {
   const queue = new ExtractionQueueCoordinator(1);
   const claimKeys: string[] = [];
@@ -1323,9 +1341,229 @@ test("a live session at its per-session turn cap drains ahead of an older claim 
     await scheduler.settleForTest();
     const drainedKeys = state.drained.map((entry) => entry.key);
     assert.equal(drainedKeys[0], "live-capped", "the capped live session takes the only slot before the claim page");
-    assert.equal(drainedKeys[1], claimKeys[0], "once it is claimed and drained, the claim backlog drains in page order");
-    assert.ok(!drainedKeys.includes("live-under-cap"), "an under-cap live session keeps waiting behind the claim page");
+    assert.equal(drainedKeys[1], claimKeys[0], "then the claim backlog drains in page order");
+    assert.equal(drainedKeys[2], "live-under-cap", "a live session under its cap alternates with the claims");
   } finally {
+    await scheduler.stop();
+  }
+});
+
+/** One slot, and each drain takes a minute: the first page's backoffs (15 minutes at most) end before the page does. */
+async function drainOrder(state: StubState, stuck: ReadonlySet<string>, drains: number): Promise<string[]> {
+  const order: string[] = [];
+  let nowMs = 0;
+  const done = Promise.withResolvers<void>();
+  const deps: BacklogSchedulerDeps = {
+    ...makeDeps(state, new ExtractionQueueCoordinator(1)),
+    drainKey: async (key) => {
+      nowMs += 60_000;
+      order.push(key);
+      if (order.length >= drains) done.resolve();
+      if (stuck.has(key)) {
+        return emptyOutcome(key, { status: "deferred", turnsRemaining: 5, reason: "extraction_dead_letter" });
+      }
+      state.claimTurns.set(key, 0);
+      return emptyOutcome(key);
+    },
+  };
+  const scheduler = new BacklogScheduler(deps, { pollMs: 1, now: () => nowMs });
+  // The poll timer is unref'd: this one keeps the process up, and bounds a scheduler that stops early.
+  const bound = setTimeout(done.resolve, 5_000);
+  scheduler.start();
+  try {
+    await done.promise;
+  } finally {
+    clearTimeout(bound);
+    await scheduler.stop();
+  }
+  return order.slice(0, drains);
+}
+
+test("a page of claims that never finish does not starve the claims behind it", async () => {
+  const claimKeys = Array.from({ length: 40 }, (_, index) => `claim-${String(index + 1).padStart(2, "0")}`);
+  const state: StubState = {
+    counts: new Map(),
+    claimed: new Set(claimKeys),
+    claimTurns: new Map(claimKeys.map((key) => [key, 5])),
+    claimedThisRun: new Set(),
+    outcomes: [],
+    drained: [],
+  };
+  const order = await drainOrder(state, new Set(claimKeys.slice(0, 16)), 40);
+  assert.deepEqual([...new Set(order)].sort(), claimKeys, "every claim gets a turn in one round");
+});
+
+test("claims that never finish do not starve live sessions, and the largest live session goes first", async () => {
+  const claimKeys = Array.from({ length: 16 }, (_, index) => `claim-${String(index + 1).padStart(2, "0")}`);
+  const state: StubState = {
+    counts: new Map([
+      ["live-small", { turns: 2, retainedTurns: 0 }],
+      ["live-large", { turns: 90, retainedTurns: 10 }],
+    ]),
+    claimed: new Set(claimKeys),
+    claimTurns: new Map(claimKeys.map((key) => [key, 5])),
+    claimedThisRun: new Set(),
+    outcomes: [],
+    drained: [],
+  };
+  const order = await drainOrder(state, new Set(claimKeys), 4);
+  assert.deepEqual(order, ["claim-01", "live-large", "claim-02", "live-small"]);
+});
+
+test("a live session that becomes pending while every slot is busy gets the next turn", async () => {
+  const claimKeys = Array.from({ length: 16 }, (_, index) => `claim-${String(index + 1).padStart(2, "0")}`);
+  const state: StubState = {
+    counts: new Map(),
+    claimed: new Set(claimKeys),
+    claimTurns: new Map(claimKeys.map((key) => [key, 5])),
+    claimedThisRun: new Set(),
+    outcomes: [],
+    drained: [],
+  };
+  const order: string[] = [];
+  const firstDrain = Promise.withResolvers<void>();
+  const deps: BacklogSchedulerDeps = {
+    ...makeDeps(state, new ExtractionQueueCoordinator(1)),
+    drainKey: async (key) => {
+      order.push(key);
+      if (order.length === 1) await firstDrain.promise;
+      return emptyOutcome(key, { status: "deferred", turnsRemaining: 5, reason: "extraction_dead_letter" });
+    },
+  };
+  const scheduler = new BacklogScheduler(deps, { pollMs: 3_600_000 });
+  scheduler.start();
+  try {
+    await scheduler.tickForTest();
+    state.counts.set("live-new", { turns: 4, retainedTurns: 0 });
+    await scheduler.tickForTest();
+    firstDrain.resolve();
+    await scheduler.settleForTest();
+    assert.deepEqual(order.slice(0, 2), ["claim-01", "live-new"]);
+  } finally {
+    firstDrain.resolve();
+    await scheduler.stop();
+  }
+});
+
+test("a live refill that finishes during discovery cannot return as a stale claim", async () => {
+  const state: StubState = {
+    counts: new Map([["live", { turns: 1, retainedTurns: 0 }]]),
+    claimed: new Set(["first"]), claimTurns: new Map([["first", 1]]), claimedThisRun: new Set(), outcomes: [], drained: [],
+  };
+  const deps = makeDeps(state, new ExtractionQueueCoordinator(1));
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const drain = deps.drainKey;
+  deps.drainKey = async (key, options) => {
+    if (key === "first") {
+      entered.resolve();
+      await release.promise;
+    }
+    return drain(key, options);
+  };
+  const scheduler = new BacklogScheduler(deps, { pollMs: 3_600_000 });
+  scheduler.start();
+  try {
+    await entered.promise;
+    deps.claims.listPage = async () => {
+      release.resolve();
+      await scheduler.settleForTest();
+      return { entries: [{ key: "live", turnCount: 1, leased: false, leaseExpired: true }] };
+    };
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.deepEqual(state.drained.map(({ key }) => key), ["first", "live"]);
+    assert.equal(scheduler.snapshot().counters.processed, 2);
+  } finally {
+    release.resolve();
+    await scheduler.stop();
+  }
+});
+
+test("claim listing failure leaves live work eligible and claimed mirrors count toward pressure", async () => {
+  const state: StubState = {
+    counts: new Map([0, 8, 9, 100, 1].map((turns) => [String(turns), { turns, retainedTurns: 0 }])),
+    claimed: new Set(["8", "9"]), claimTurns: new Map(), claimedThisRun: new Set(), outcomes: [], drained: [],
+  };
+  const deps = makeDeps(state, new ExtractionQueueCoordinator(1));
+  deps.maxSessions = () => 5;
+  deps.claims.listPage = async () => { throw new Error("EIO: claims directory"); };
+  const scheduler = new BacklogScheduler(deps, { pollMs: 3_600_000 });
+  scheduler.start();
+  try {
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.deepEqual(state.drained.map(({ key }) => key), ["1", "100"]);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
+test("entry pressure interleaves quick completions with FIFO even across busy refreshes", async () => {
+  const state: StubState = {
+    counts: new Map([300, 180, 2, 1, 4, 3].map((turns) => [`live-${turns}`, { turns, retainedTurns: 0 }])),
+    claimed: new Set(), claimTurns: new Map(), claimedThisRun: new Set(), outcomes: [], drained: [],
+  };
+  const deps = makeDeps(state, new ExtractionQueueCoordinator(1));
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const scheduler = new BacklogScheduler({
+    ...deps,
+    maxSessions: () => 6,
+    drainKey: async (key) => {
+      order.push(key);
+      entered.resolve();
+      await gate.promise;
+      state.claimTurns.set(key, 0);
+      return emptyOutcome(key);
+    },
+  }, { pollMs: 3_600_000 });
+  scheduler.start();
+  try {
+    await entered.promise;
+    // A busy poll must neither reset the FIFO turn nor promote a newcomer.
+    state.counts = new Map([["new", { turns: 1, retainedTurns: 0 }], ...state.counts]);
+    await scheduler.tickForTest();
+    gate.resolve();
+    await scheduler.settleForTest();
+    assert.deepEqual(order, ["live-1", "live-300", "new", "live-180", "live-2", "live-4", "live-3"]);
+    assert.equal(scheduler.snapshot().counters.processed, 7);
+  } finally {
+    gate.resolve();
+    await scheduler.stop();
+  }
+});
+
+test("a continuously occupied worker fetches the next claim page before a live refill", async () => {
+  const state: StubState = {
+    counts: new Map([["live-a", { turns: 2, retainedTurns: 0 }], ["live-b", { turns: 1, retainedTurns: 0 }]]),
+    claimed: new Set(["claim-a", "claim-b"]), claimTurns: new Map(), claimedThisRun: new Set(), outcomes: [], drained: [],
+  };
+  const deps = makeDeps(state, new ExtractionQueueCoordinator(1));
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const order: string[] = [];
+  deps.claims.listPage = async (after) => {
+    const key = after === undefined ? "claim-a" : "claim-b";
+    return { entries: [{ key, turnCount: 10, leased: false, leaseExpired: true }], nextCursor: key };
+  };
+  deps.drainKey = async (key) => {
+    order.push(key);
+    entered.resolve();
+    await gate.promise;
+    return emptyOutcome(key);
+  };
+  const scheduler = new BacklogScheduler(deps, { pollMs: 3_600_000 });
+  scheduler.start();
+  try {
+    await entered.promise;
+    await scheduler.tickForTest();
+    gate.resolve();
+    await scheduler.settleForTest();
+    assert.deepEqual(order, ["claim-a", "live-a", "claim-b", "live-b"]);
+  } finally {
+    gate.resolve();
     await scheduler.stop();
   }
 });

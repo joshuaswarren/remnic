@@ -1,5 +1,6 @@
 import path from "node:path";
 import { readFile } from "node:fs/promises";
+import { bumpMemoryCorpusVersionForDir } from "../memory-corpus-version.js";
 import {
   fileExists,
   listFilesRecursive,
@@ -11,6 +12,7 @@ import {
 } from "./fs-utils.js";
 import { parseConflictPolicy, type ConflictPolicy } from "./conflict-policy.js";
 import { validateManifestRecords } from "./integrity.js";
+import { isVersionSentinelPath } from "./node-local-state.js";
 import { ExportManifestV1Schema } from "./types.js";
 
 export type { ConflictPolicy };
@@ -50,6 +52,10 @@ export async function importMarkdownBundle(opts: ImportMdOptions): Promise<{ wri
   for (const record of records) {
     const relPosix = record.path;
     const dstAbs = await resolveSafeArchiveTarget(targetRoot, relPosix);
+    if (isVersionSentinelPath(relPosix)) {
+      skipped += 1;
+      continue;
+    }
     const content = record.content;
 
     const exists = await fileExists(dstAbs);
@@ -76,8 +82,14 @@ export async function importMarkdownBundle(opts: ImportMdOptions): Promise<{ wri
 
   if (opts.dryRun) return { written: 0, skipped };
 
-  for (const w of writes) {
-    await writeSafeArchiveTarget(targetRoot, w.relPath, w.content);
+  try {
+    for (const w of writes) {
+      await writeSafeArchiveTarget(targetRoot, w.relPath, w.content);
+    }
+  } finally {
+    // Also after a failed write: the records before it are on disk, and a
+    // process with a warm cache must read them.
+    if (writes.length > 0) bumpMemoryCorpusVersionForDir(targetAbs);
   }
 
   return { written: writes.length, skipped };

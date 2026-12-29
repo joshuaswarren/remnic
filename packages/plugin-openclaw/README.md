@@ -203,6 +203,8 @@ refresh the snapshot with `npm run check:openclaw-sdk-surface -- --write`.
 CI jobs that provision OpenClaw should use
 `npm run check:openclaw-sdk-surface:required` or pass
 `-- --require --package-root <path>` so a missing SDK fails instead of skipping.
+The checked-in `fixtures/openclaw/v2026.12.16` release snapshot also anchors
+schema and hook compatibility tests to a specific upstream commit.
 
 Last compatibility sweep: December 20, 2026, recording `openclaw@2026.12.16`
 as the build/SDK target and extending the reviewed peer range to it. No Remnic

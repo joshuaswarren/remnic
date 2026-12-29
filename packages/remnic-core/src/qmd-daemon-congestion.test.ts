@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
-import { daemonCongestionForTest, QmdClient } from "./qmd.js";
+import { daemonCongestionForTest, QmdClient, qmdIndexMutationForTest } from "./qmd.js";
 import type { QmdDaemonSession } from "./qmd-daemon-session.js";
 
 /**
@@ -517,6 +517,46 @@ test("a caller abort during a slow hybrid query still rejects instead of hedging
   assert.equal(calls.length, 1, "no lex fallback after the caller left");
 });
 
+/** First call hangs until its signal fires; later calls answer at once. */
+function hangingFirstCall(calls: CapturedCall[]): CallToolFn {
+  return async (name, args, _timeout, signal) => {
+    calls.push({ name, args });
+    if (calls.length === 1) await sleep(10_000, undefined, { signal });
+    return mcpOk([{ path: `r${calls.length}.md` }]);
+  };
+}
+
+test("a hybrid query killed by its deadline degrades the next search, even below the slow mark", async () => {
+  const calls: CapturedCall[] = [];
+  const { client, internals } = makeClient(hangingFirstCall(calls));
+  // The production shape: the recall fetch deadline (2 s) sits far below the slow mark (10 s).
+  internals.daemonSlowQueryMs = 10_000;
+
+  // Recall joins the deadline with the request signal, as here.
+  const signal = AbortSignal.any([new AbortController().signal, AbortSignal.timeout(20)]);
+  await assert.rejects(client.search("too slow for recall", "memories", 3, undefined, { signal }), {
+    name: "AbortError",
+  });
+  await sleep(5); // the waiter is released just before the shared call unwinds
+  const next = await client.search("next recall", "memories", 3);
+  assert.deepEqual(legTypes(calls[1]!), ["lex"]);
+  assert.deepEqual(next.map((r) => r.path), ["r2.md"]);
+});
+
+test("a caller that walks away early leaves the next search hybrid", async () => {
+  const calls: CapturedCall[] = [];
+  const { client, internals } = makeClient(hangingFirstCall(calls));
+  internals.daemonSlowQueryMs = 10_000;
+
+  const ac = new AbortController();
+  const pending = client.search("client disconnects", "memories", 3, undefined, { signal: ac.signal });
+  await sleep(20);
+  ac.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  await client.search("unrelated query", "memories", 3);
+  assert.deepEqual(legTypes(calls[1]!), ["lex", "vec", "hyde"]);
+});
+
 test("the hedge's lex-only plan reuses the caller's explicit lex entries", async () => {
   const calls: CapturedCall[] = [];
   const { client, internals } = makeClient((name, args, _timeout, signal) => {
@@ -550,4 +590,85 @@ test("vector search serves the lex leg while the congestion window is open", asy
   assert.deepEqual(legTypes(calls[0]!), ["lex"]);
   assert.deepEqual(calls[0]!.args.collections, ["memories"]);
   assert.equal(calls[0]!.args.rerank, false); // no options passed — still no rerank
+});
+
+/** Rejects as the real session does: before dispatch when the signal is spent, else when it fires. */
+function cancellableDaemon(calls: CapturedCall[]): CallToolFn {
+  return async (name, args, _timeout, signal) => {
+    if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    calls.push({ name, args });
+    if (calls.length === 1) await sleep(10_000, undefined, { signal });
+    return mcpOk([{ path: `r${calls.length}.md` }]);
+  };
+}
+
+async function expiredDeadline(): Promise<AbortSignal> {
+  const signal = AbortSignal.timeout(1);
+  while (!signal.aborted) await sleep(2);
+  return signal;
+}
+
+for (const [name, run] of [
+  ["vector search", (c: QmdClient, signal: AbortSignal) => c.vectorSearch("late", "memories", 3, { signal })],
+  ["global search", (c: QmdClient, signal: AbortSignal) => c.searchGlobal("late", 3, { signal })],
+] as const) {
+  test(`a deadline that expired before ${name} starts opens no congestion window`, async () => {
+    const { client, internals } = makeClient(cancellableDaemon([]));
+    internals.daemonSlowQueryMs = 10_000;
+    await assert.rejects(run(client, await expiredDeadline()), { name: "AbortError" });
+    assert.equal(daemonCongestionForTest.get(internals.daemonSession), 0);
+  });
+
+  test(`a deadline that kills a running ${name} still opens the congestion window`, async () => {
+    const { client, internals } = makeClient(cancellableDaemon([]));
+    internals.daemonSlowQueryMs = 10_000;
+    await assert.rejects(run(client, AbortSignal.timeout(20)), { name: "AbortError" });
+    assert.ok(daemonCongestionForTest.get(internals.daemonSession) > performance.now());
+  });
+}
+
+test("a deadline on a lex-only plan is no evidence about the models", async () => {
+  const calls: CapturedCall[] = [];
+  const { client, internals } = makeClient(cancellableDaemon(calls));
+  internals.daemonSlowQueryMs = 10_000;
+  const lexOnly = { structuredSearches: [{ type: "lex" as const, query: "ZX-417" }], rerank: false };
+  await assert.rejects(
+    client.search("ZX-417", "memories", 3, lexOnly, { signal: AbortSignal.timeout(20) }),
+    { name: "AbortError" },
+  );
+  await sleep(5);
+  assert.deepEqual(legTypes(calls[0]!), ["lex"]);
+  assert.equal(daemonCongestionForTest.get(internals.daemonSession), 0);
+});
+
+test("a deadline marks the session that ran the query, not its replacement", async () => {
+  const calls: CapturedCall[] = [];
+  const { client, internals } = makeClient(cancellableDaemon(calls));
+  internals.daemonSlowQueryMs = 10_000;
+  const old = internals.daemonSession;
+  const deadline = new AbortController();
+  const pending = client.vectorSearch("in flight", "memories", 3, { signal: deadline.signal });
+  while (calls.length === 0) await sleep(1);
+  // SAFETY: a second fake session, used only as a congestion-map key.
+  internals.daemonSession = { isActive: () => true, callTool: cancellableDaemon([]) } as never;
+  deadline.abort(new DOMException("deadline", "TimeoutError"));
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.ok(daemonCongestionForTest.get(old) > performance.now());
+  assert.equal(daemonCongestionForTest.get(internals.daemonSession), 0);
+});
+
+test("an index update that interrupts a lexical search marks its session and does not throw", async () => {
+  const calls: CapturedCall[] = [];
+  const { client, internals } = makeClient(cancellableDaemon(calls));
+  // The subprocess fallback is not under test; it must not reach a real qmd.
+  internals.available = false;
+  const pending = client.bm25Search("ZX-417", "memories", 3);
+  while (calls.length === 0) await sleep(1);
+  qmdIndexMutationForTest.started();
+  try {
+    assert.deepEqual(await pending, []);
+  } finally {
+    qmdIndexMutationForTest.ended();
+  }
+  assert.ok(daemonCongestionForTest.get(internals.daemonSession) > performance.now());
 });

@@ -1143,3 +1143,116 @@ test("a later COMMENTED review does not overwrite a current-head APPROVED review
   assert.equal(oldHeadApproval.ok, false, "an approval on an old head fails");
   assert.equal(oldHeadApproval.present.length, 0);
 });
+
+test("a skipped reviewer check run does not override a real review, and never passes on its own", () => {
+  const currentHead = "a".repeat(40);
+  const at = "2026-12-22T10:00:00Z";
+  const run = (slug, conclusion) => ({ name: slug, app: { slug }, head_sha: currentHead, conclusion, completed_at: at });
+  const review = (login, state) => ({ user: { login }, state, commit_id: currentHead, submitted_at: "2026-12-22T11:00:00Z" });
+  const skip = run("coderabbitai", "skipped");
+  const evaluate = ({ reviews = [], checkRuns = [skip], issueComments = [] }) =>
+    evaluateAiReviewGate({
+      groups: parseReviewerGroups("cursor[bot]|cursor|coderabbitai[bot]|coderabbitai"),
+      headSha: currentHead,
+      headCommittedAt: at,
+      authorLogin: "wal-fleet-agent[bot]",
+      trustedAgentLogins: ["review-agent"],
+      reviews,
+      checkRuns,
+      issueComments,
+    });
+
+  // Real reviews by someone else: the skip is not a finding.
+  assert.equal(evaluate({ reviews: [review("review-agent", "APPROVED")] }).ok, true);
+  assert.equal(evaluate({ checkRuns: [skip, run("cursor", "success")] }).ok, true);
+  assert.equal(evaluate({ reviews: [review("cursor[bot]", "APPROVED")] }).ok, true);
+
+  // No real review: still blocked, including by comment text that merely sounds positive.
+  const notice = { user: { login: "coderabbitai[bot]" }, body: "Review skipped; checks pass.", created_at: "2026-12-22T11:00:00Z" };
+  for (const input of [
+    {},
+    { issueComments: [notice] },
+    { reviews: [review("review-agent", "COMMENTED")] },
+    { reviews: [{ ...review("review-agent", "APPROVED"), commit_id: "b".repeat(40) }] },
+    { reviews: [review("stranger", "APPROVED")] },
+    { checkRuns: [skip, run("cursor", "neutral")] },
+  ]) {
+    const result = evaluate(input);
+    assert.equal(result.ok, false, JSON.stringify(input));
+    assert.deepEqual(result.blockers.map((blocker) => blocker.state), ["skipped"]);
+  }
+
+  // Every other blocker still wins over a real approval.
+  const approved = [review("review-agent", "APPROVED")];
+  assert.equal(evaluate({ reviews: [...approved, review("coderabbitai[bot]", "CHANGES_REQUESTED")] }).ok, false);
+  for (const conclusion of ["failure", "cancelled", "timed_out", "action_required", "stale", "startup_failure"]) {
+    assert.equal(evaluate({ reviews: approved, checkRuns: [run("coderabbitai", conclusion)] }).ok, false, conclusion);
+  }
+});
+
+test("a neutral check run never clears a formal CHANGES_REQUESTED review", () => {
+  const currentHead = "a".repeat(40);
+  const at = "2026-12-22T10:00:00Z";
+  const run = (slug, conclusion, completed_at) => ({ name: slug, app: { slug }, head_sha: currentHead, conclusion, completed_at });
+  const review = (login, state, submitted_at) => ({ user: { login }, state, commit_id: currentHead, submitted_at });
+  const options = {
+    groups: parseReviewerGroups("cursor[bot]|cursor|coderabbitai[bot]|coderabbitai"),
+    headSha: currentHead,
+    headCommittedAt: at,
+    authorLogin: "wal-fleet-agent[bot]",
+    trustedAgentLogins: ["review-agent"],
+  };
+  const requested = review("cursor", "CHANGES_REQUESTED", "2026-12-22T11:00:00Z");
+  const laterNeutral = run("cursor", "neutral", "2026-12-22T11:05:00Z");
+
+  // All four on one head: CodeRabbit skip, formal rejection, later neutral from
+  // the same reviewer, trusted approval.
+  for (const checkRuns of [
+    [run("coderabbitai", "skipped", at), laterNeutral],
+    [laterNeutral],
+    [run("cursor", "success", "2026-12-22T10:30:00Z"), laterNeutral],
+  ]) {
+    const result = evaluateAiReviewGate({
+      ...options,
+      reviews: [requested, review("review-agent", "APPROVED", "2026-12-22T11:10:00Z")],
+      checkRuns,
+    });
+    assert.equal(result.ok, false, JSON.stringify(checkRuns));
+    assert.ok(result.blockers.some((blocker) => blocker.alias === "cursor" && blocker.state === "CHANGES_REQUESTED"));
+  }
+});
+
+test("only evidence bound to this commit can set a skipped check run aside", () => {
+  const currentHead = "a".repeat(40);
+  const at = "2026-12-22T10:00:00Z";
+  const later = "2026-12-22T11:00:00Z";
+  const run = (slug, conclusion, completed_at = at) => ({ name: slug, app: { slug }, head_sha: currentHead, conclusion, completed_at });
+  const approval = (login, commit_id) => ({ user: { login }, state: "APPROVED", commit_id, submitted_at: later });
+  const evaluate = ({ groups = "cursor[bot]|cursor|coderabbitai[bot]|coderabbitai", trustedAgentLogins = [], reviews = [], checkRuns = [] }) =>
+    evaluateAiReviewGate({
+      groups: parseReviewerGroups(groups),
+      headSha: currentHead,
+      headCommittedAt: at,
+      authorLogin: "wal-fleet-agent[bot]",
+      trustedAgentLogins,
+      reviews,
+      checkRuns: [run("coderabbitai", "skipped"), ...checkRuns],
+    });
+
+  // A configured bot's approval needs the exact commit, not just a later time.
+  for (const commit_id of [null, undefined, "b".repeat(40)]) {
+    assert.equal(evaluate({ reviews: [approval("cursor[bot]", commit_id)] }).ok, false, String(commit_id));
+  }
+  assert.equal(evaluate({ reviews: [approval("cursor[bot]", currentHead)] }).ok, true);
+
+  // A trusted login that matches an app slug gets no formal approval from a check run.
+  const twoGroups = { groups: "cursor,coderabbitai", trustedAgentLogins: ["cursor"] };
+  assert.equal(evaluate({ ...twoGroups, checkRuns: [run("cursor", "success")] }).ok, false);
+  assert.equal(evaluate({ ...twoGroups, reviews: [approval("cursor", currentHead)] }).ok, true);
+
+  // A success run supersedes a rejection only when it is genuinely later.
+  const rejected = { user: { login: "cursor" }, state: "CHANGES_REQUESTED", commit_id: currentHead, submitted_at: later };
+  const trusted = { trustedAgentLogins: ["review-agent"], reviews: [rejected, approval("review-agent", currentHead)] };
+  assert.equal(evaluate({ ...trusted, checkRuns: [run("cursor", "success", later)] }).ok, false);
+  assert.equal(evaluate({ ...trusted, checkRuns: [run("cursor", "success", "2026-12-22T11:00:01Z")] }).ok, true);
+});

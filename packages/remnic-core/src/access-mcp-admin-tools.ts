@@ -51,6 +51,10 @@ export const MCP_ADMIN_OPS_TOOLS: Array<{
       },
       includeTranscripts: { type: "boolean" },
       encrypt: { type: "boolean" },
+      sessionKey: {
+        type: "string",
+        description: "Accepted for MCP client compatibility (client-injected session key); ignored by this tool.",
+      },
       ...MCP_GIT_CONTEXT_SCHEMA_PROPS_IGNORED,
     },
     required: ["name"],
@@ -76,6 +80,10 @@ export const MCP_ADMIN_OPS_TOOLS: Array<{
       passphrase: {
         type: "string",
         description: "Passphrase for encrypted capsule archives.",
+      },
+      sessionKey: {
+        type: "string",
+        description: "Accepted for MCP client compatibility (client-injected session key); ignored by this tool.",
       },
       ...MCP_GIT_CONTEXT_SCHEMA_PROPS_IGNORED,
     },

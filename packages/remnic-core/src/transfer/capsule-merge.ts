@@ -29,6 +29,7 @@ import {
   type ExportMemoryRecordV1,
 } from "./types.js";
 import { gunzipCapsuleArchive } from "./capsule-gunzip.js";
+import { isNodeLocalStatePath } from "./node-local-state.js";
 
 /**
  * Three-way conflict-resolution mode for {@link mergeCapsule}.
@@ -110,8 +111,12 @@ export interface MergeCapsuleSkippedRecord {
    *
    * `"identical"` — the entry's content hash matches what is already on disk;
    * no write is needed.
+   *
+   * `"node-local"` — the entry is runtime state of the node that wrote the
+   * capsule (a version sentinel, a lock file). It is never written, in any
+   * mode, and is not counted as a conflict.
    */
-  reason: "conflict" | "identical";
+  reason: "conflict" | "identical" | "node-local";
 }
 
 export interface MergeCapsuleConflictRecord {
@@ -435,6 +440,10 @@ export async function mergeCapsule(
 
   const applyRecords = async (): Promise<void> => {
   for (const rec of sortedRecords) {
+    if (isNodeLocalStatePath(rec.path)) {
+      skipped.push({ path: rec.path, reason: "node-local" });
+      continue;
+    }
     const targetAbs = path.join(rootReal, fromPosixRelPath(rec.path));
     const entry = manifestIndex.get(rec.path)!; // validated above
 

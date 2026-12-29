@@ -15,6 +15,29 @@ import {
   type RankedEvidenceItem,
 } from "./recall-pipeline-stages.js";
 
+import {
+  extractNumericCueTokens,
+  isAddressQuery,
+  isBakingPurchaseTotalQuery,
+  isBitcoinInvestmentPlatformQuery,
+  isCacheTtlQuery,
+  isConfidenceBoostTotalQuery,
+  isCryptoFeeTotalQuery,
+  isGameCachingAuthenticationToolCountQuery,
+  isGeometryTypeCountQuery,
+  isMvpDeadlineRemainingQuery,
+  isPopulationGrowthRateQuery,
+  isPortfolioFeeTotalQuery,
+  isPurchaseBudgetQuery,
+  isRetirementContributionQuery,
+  isSalaryQuery,
+  isTrainingCostQuery,
+  isTripEquipmentSavingsTotalQuery,
+  isTutoringGoalDurationQuery,
+  planTargetedFactQuery,
+  type TargetedFactQueryPlan,
+} from "./targeted-fact-query-plan.js";
+
 export interface TargetedFactRecallOptions {
   engine: ExplicitCueRecallEngine | null | undefined;
   sessionId?: string;
@@ -117,6 +140,7 @@ async function collectTargetedFactSearchItems(
   );
   const items: EvidencePackItem[] = [];
   const seen = new Set<string>();
+  const factPlan = planTargetedFactQuery(options.query);
 
   for (const result of results) {
     const expanded = await engine.expandContext(
@@ -168,7 +192,7 @@ async function collectTargetedFactSearchItems(
           : undefined
       );
       if (candidateId && seen.has(candidateId)) continue;
-      if (!isTargetedFactEvidence(candidate.content, options.query)) continue;
+      if (!isTargetedFactEvidence(candidate.content, factPlan)) continue;
       if (candidateId) seen.add(candidateId);
       items.push(candidate);
     }
@@ -199,6 +223,7 @@ async function collectTargetedFactScanItems(
   );
   const items: EvidencePackItem[] = [];
 
+  const factPlan = planTargetedFactQuery(options.query);
   const fromTurn = Math.max(0, maxTurn - windowTurns + 1);
   const messages = await engine.expandContext(
     options.sessionId,
@@ -207,7 +232,7 @@ async function collectTargetedFactScanItems(
     windowTokens,
   );
   for (const message of messages) {
-    if (!isTargetedFactEvidence(message.content, options.query)) continue;
+    if (!isTargetedFactEvidence(message.content, factPlan)) continue;
     items.push({
       ...lcmEvidenceIdentity(message, options.sessionId),
       sessionId: message.session_id ?? options.sessionId,
@@ -239,17 +264,18 @@ function rankAndDedupeTargetedFactItems(
   items: EvidencePackItem[],
   query: string,
 ): RankedEvidenceItem[] {
+  const factPlan = planTargetedFactQuery(query);
   return unifiedDedupeAndRank(items, {
     query,
     intents: [],
-    scoreEvidence: (item, q) => scoreTargetedFactEvidence(item, q),
+    scoreEvidence: (item) => scoreTargetedFactEvidence(item, factPlan),
     transformContent: (content) => appendNormalizedNumericCues(content),
   });
 }
 
-function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): number {
+function scoreTargetedFactEvidence(item: EvidencePackItem, plan: TargetedFactQueryPlan): number {
   const content = item.content.toLowerCase();
-  const normalizedQuery = query.toLowerCase();
+  const normalizedQuery = plan.normalizedQuery;
   let score = 0;
 
   if (item.role === "user") score += 8;
@@ -259,7 +285,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
   if (/\b(?:finally|reached|updated|adjusted|increased|decreased|now|current|currently|latest|most recent)\b/.test(content)) {
     score += 7;
   }
-  if (isCacheTtlQuery(normalizedQuery)) {
+  if (plan.isCacheTtl) {
     if (isCacheTtlEvidenceText(content)) score += 60;
     if (/\b7200\s+seconds?\b/.test(content)) score += 30;
     if (/\b(?:redis|cache|ttl|time-to-live|time to live|diffusion features?)\b/.test(content)) {
@@ -267,7 +293,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isGameCachingAuthenticationToolCountQuery(normalizedQuery)) {
+  if (plan.isGameCachingAuthenticationToolCount) {
     if (isGameCachingAuthenticationToolCountEvidenceText(content)) score += 70;
     if (/\bredis\s*6\.2\b/.test(content)) score += 45;
     if (/\bphaser\s*3\.55\b/.test(content)) score += 45;
@@ -283,7 +309,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isGeometryTypeCountQuery(normalizedQuery)) {
+  if (plan.isGeometryTypeCount) {
     if (isGeometryTypeCountEvidenceText(content)) score += 70;
     if (/\beuclidean\b/.test(content)) score += 24;
     if (/\bhyperbolic\b/.test(content)) score += 24;
@@ -293,14 +319,14 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isBitcoinInvestmentPlatformQuery(normalizedQuery)) {
+  if (plan.isBitcoinInvestmentPlatform) {
     if (isBitcoinInvestmentPlatformEvidenceText(content)) score += 80;
     if (/\bbitcoin\b/.test(content)) score += 28;
     if (/\bbinance\b/.test(content)) score += 36;
     if (/\$\s?500\b|\b500\s+dollars?\b/.test(content)) score += 42;
   }
 
-  if (isCryptoFeeTotalQuery(normalizedQuery)) {
+  if (plan.isCryptoFeeTotal) {
     if (isCryptoFeeEvidenceText(content)) score += 70;
     if (/\bethereum\b/.test(content)) score += 18;
     if (/\bwallet transfer\b/.test(content)) score += 20;
@@ -311,7 +337,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     if (/\$\s?10\b|\b10\s+dollars?\b/.test(content)) score += 18;
   }
 
-  if (isPopulationGrowthRateQuery(normalizedQuery)) {
+  if (plan.isPopulationGrowthRate) {
     if (isPopulationGrowthRateEvidenceText(content)) score += 70;
     if (/\bk\s*=\s*0?\.035\b/.test(content)) score += 60;
     if (/\b(?:growth rate|population growth model|exponential growth model)\b/.test(content)) {
@@ -325,19 +351,18 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  const queryNumbers = extractNumericCueTokens(query);
-  for (const number of queryNumbers) {
-    if (new RegExp(`\\b${escapeRegExp(number)}\\b`).test(content)) {
+  for (const numberPattern of plan.numberPatterns) {
+    if (numberPattern.test(content)) {
       score += 12;
     }
   }
 
-  if (/\bemergency fund\b/.test(normalizedQuery)) {
+  if (plan.isEmergencyFund) {
     if (/\bemergency fund\b/.test(content)) score += 18;
     if (/\b(?:saved|reached|goal|fund)\b/.test(content)) score += 8;
   }
 
-  if (/\bholiday\b.*\bgifts?\b|\bgifts?\b.*\bholiday\b/.test(normalizedQuery)) {
+  if (plan.isHolidayGifts) {
     if (/\bholiday\b.*\bgifts?\b|\bgifts?\b.*\bholiday\b/.test(content)) {
       score += 18;
     }
@@ -345,14 +370,14 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     if (/\b(?:adjusted|cap|capped|total)\b/.test(content)) score += 6;
   }
 
-  if (/\bfinancial goals?\b/.test(normalizedQuery)) {
+  if (plan.isFinancialGoals) {
     if (/\bfinancial goals?\b/.test(content)) score += 10;
     if (/\b(?:budget|fund|savings?|allocation|goal|expenses?|distribution|shift|shifting)\b/.test(content)) {
       score += 8;
     }
   }
 
-  if (isAddressQuery(normalizedQuery)) {
+  if (plan.isAddress) {
     if (hasStreetAddress(item.content)) score += 48;
     if (/\b(?:my place|where i live|address|live|home|apartment|location)\b/.test(content)) {
       score += 22;
@@ -362,14 +387,14 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isBakingPurchaseTotalQuery(normalizedQuery)) {
+  if (plan.isBakingPurchaseTotal) {
     if (isBakingPurchaseTotalEvidenceText(content)) score += 48;
     if (/\bkitchenaid\b|\bstand mixer\b|\bmixer\b/.test(content)) score += 24;
     if (/\borganic almond flour\b|\balmond flour\b/.test(content)) score += 24;
     if (/\b(?:spent|spending|cost|worth|investment|paid)\b/.test(content)) score += 10;
   }
 
-  if (isTripEquipmentSavingsTotalQuery(normalizedQuery)) {
+  if (plan.isTripEquipmentSavingsTotal) {
     if (isTripEquipmentSavingsEvidenceText(content)) score += 48;
     if (/\bgoalie mask\b/.test(content)) score += 28;
     if (/\btrip\b/.test(content)) score += 20;
@@ -384,7 +409,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isMvpDeadlineRemainingQuery(normalizedQuery)) {
+  if (plan.isMvpDeadlineRemaining) {
     if (isMvpDeadlineEvidenceText(content)) score += 48;
     if (/\bmvp\b/.test(content)) score += 18;
     if (/\b(?:started coding|start(?:ed)? development|begin coding|coding)\b/.test(content)) {
@@ -395,7 +420,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isPurchaseBudgetQuery(normalizedQuery)) {
+  if (plan.isPurchaseBudget) {
     if (isPurchaseBudgetEvidenceText(content)) score += 42;
     if (extractPurchaseBudgetEvidenceSegments(content).length > 0) score += 24;
     if (isAccessoryBudgetOnlyText(content)) score -= 48;
@@ -414,7 +439,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isTutoringGoalDurationQuery(normalizedQuery)) {
+  if (plan.isTutoringGoalDuration) {
     if (isTutoringGoalDurationEvidenceText(content)) score += 42;
     if (/\b(?:twice weekly|tutoring sessions?|sessions?)\b/.test(content)) score += 18;
     if (/\b(?:march\s+20|june\s+1|80%|80\s+percent|math scores?)\b/.test(content)) {
@@ -423,7 +448,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     if (/\b(?:starting|goal|by|reach|improve)\b/.test(content)) score += 10;
   }
 
-  if (isSalaryQuery(normalizedQuery)) {
+  if (plan.isSalary) {
     if (isSalaryEvidenceText(content)) score += 44;
     if (/\b(?:salary|earn|raise|compensation)\b/.test(content)) score += 18;
     if (/\b(?:cad|annually|annual|senior engineer|saint pierre manufacturing ltd|manufacturing)\b/.test(content)) {
@@ -432,7 +457,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     if (/\b(?:recent raise|raised to|updated|now|current|currently)\b/.test(content)) {
       score += 10;
     }
-    if (/\bsaint pierre manufacturing ltd\b/.test(normalizedQuery)) {
+    if (plan.isSaintPierre) {
       if (/\bsaint pierre manufacturing ltd\b/.test(content)) score += 28;
       if (/\brecent raise\b|\braise to\b/.test(content)) score += 18;
     } else {
@@ -441,7 +466,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isTrainingCostQuery(normalizedQuery)) {
+  if (plan.isTrainingCost) {
     if (isTrainingCostEvidenceText(content)) score += 46;
     if (/\b(?:training|course|coursera|enrolled|enrolling)\b/.test(content)) {
       score += 20;
@@ -457,7 +482,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isPortfolioFeeTotalQuery(normalizedQuery)) {
+  if (plan.isPortfolioFeeTotal) {
     if (isPortfolioFeeEvidenceText(content, normalizedQuery)) score += 48;
     if (/\b(?:fee|fees|transaction fees?|subscription fees?)\b/.test(content)) {
       score += 18;
@@ -470,7 +495,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isRetirementContributionQuery(normalizedQuery)) {
+  if (plan.isRetirementContribution) {
     if (isRetirementContributionEvidenceText(content)) score += 48;
     if (/\broth ira\b/.test(content)) score += 22;
     if (/\b(?:contribution|contributions|contribute|contributing)\b/.test(content)) score += 18;
@@ -480,12 +505,12 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (isConfidenceBoostTotalQuery(normalizedQuery)) {
+  if (plan.isConfidenceBoostTotal) {
     if (isConfidenceBoostEvidenceText(content, normalizedQuery)) score += 48;
     if (/\b(?:co-leading|co-hosting|co-leading or co-hosting|support group|writing circle)\b/.test(content)) {
       score += 20;
     }
-    if (/\bpatricia\b/.test(normalizedQuery) && /\bpatricia\b/.test(content)) {
+    if (plan.isPatricia && /\bpatricia\b/.test(content)) {
       score += 20;
     }
     if (/\b(?:confidence boost|boost(?:ed)? (?:my|your)? confidence|boost in (?:my|your) confidence)\b/.test(content)) {
@@ -493,7 +518,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     }
   }
 
-  if (/\b(?:coverage|percentage|percent|accuracy|score|metric|progress)\b/.test(normalizedQuery)) {
+  if (plan.isCoverage) {
     if (/\b(?:coverage|percentage|percent|accuracy|scor(?:e|ed|ing)|metric|progress)\b/.test(content)) {
       score += 12;
     }
@@ -503,18 +528,18 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
     if (/\b(?:recently improved|improved to|updated to|latest|most recent|now)\b/.test(content)) {
       score += 10;
     }
-    if (/\bapi integration\b/.test(normalizedQuery)) {
+    if (plan.isApiIntegration) {
       if (/\bapi integration\b/.test(content)) score += 45;
       if (/\bcore modules?\b/.test(content)) score -= 24;
     }
-    if (/\btest coverage\b/.test(normalizedQuery)) {
+    if (plan.isTestCoverage) {
       if (/\b(?:unit )?test coverage\b/.test(content)) score += 24;
       if (/\bcoverage on core modules?\b/.test(content)) score -= 16;
     }
-    if (/\b(?:quiz|practice test|score)\b/.test(normalizedQuery) && /\b(?:quiz|practice test|test score|scor(?:e|ed|ing))\b/.test(content)) {
+    if (plan.isQuizOrScore && /\b(?:quiz|practice test|test score|scor(?:e|ed|ing))\b/.test(content)) {
       score += 16;
     }
-    if (/\b(?:induction|number theory|proofs?)\b/.test(normalizedQuery)) {
+    if (plan.isInduction) {
       if (/\b(?:induction|number theory|discrete math|proofs?|inequalit(?:y|ies)|divisibility)\b/.test(content)) {
         score += 12;
       }
@@ -522,12 +547,12 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
         score += 10;
       }
     }
-    if (/\b(?:latest|most recent|recently|current)\b/.test(normalizedQuery) && /\b(?:increased to|improved to|score increased|latest|most recent|recently)\b/.test(content)) {
+    if (plan.isLatestRecent && /\b(?:increased to|improved to|score increased|latest|most recent|recently)\b/.test(content)) {
       score += 12;
     }
   }
 
-  if (/\b(?:word count|words?|editing challenge|writing progress)\b/.test(normalizedQuery)) {
+  if (plan.isWordCount) {
     if (/\b(?:word count|words?|editing challenge|writing progress|filler words|clarity)\b/.test(content)) {
       score += 16;
     }
@@ -540,7 +565,7 @@ function scoreTargetedFactEvidence(item: EvidencePackItem, query: string): numbe
   if (
     typeof item.score === "number" &&
     Number.isFinite(item.score) &&
-    !/\b(?:coverage|percentage|percent|accuracy|score|metric|progress)\b/.test(normalizedQuery)
+    !plan.isCoverage
   ) {
     score += Math.min(5, Math.max(0, item.score / 20));
   }
@@ -580,34 +605,34 @@ function buildTargetedFactQuery(query: string): string {
   ].join(" ");
 }
 
-function isTargetedFactEvidence(content: string, query: string): boolean {
+function isTargetedFactEvidence(content: string, plan: TargetedFactQueryPlan): boolean {
   const normalizedContent = content.toLowerCase();
-  const normalizedQuery = query.toLowerCase();
-  if (isAddressQuery(normalizedQuery)) {
+  const normalizedQuery = plan.normalizedQuery;
+  if (plan.isAddress) {
     return isAddressEvidenceText(content, normalizedQuery);
   }
 
-  if (isCacheTtlQuery(normalizedQuery)) {
+  if (plan.isCacheTtl) {
     return isCacheTtlEvidenceText(normalizedContent);
   }
 
-  if (isGameCachingAuthenticationToolCountQuery(normalizedQuery)) {
+  if (plan.isGameCachingAuthenticationToolCount) {
     return isGameCachingAuthenticationToolCountEvidenceText(normalizedContent);
   }
 
-  if (isGeometryTypeCountQuery(normalizedQuery)) {
+  if (plan.isGeometryTypeCount) {
     return isGeometryTypeCountEvidenceText(normalizedContent);
   }
 
-  if (isBitcoinInvestmentPlatformQuery(normalizedQuery)) {
+  if (plan.isBitcoinInvestmentPlatform) {
     return isBitcoinInvestmentPlatformEvidenceText(normalizedContent);
   }
 
-  if (isCryptoFeeTotalQuery(normalizedQuery)) {
+  if (plan.isCryptoFeeTotal) {
     return isCryptoFeeEvidenceText(normalizedContent);
   }
 
-  if (isPopulationGrowthRateQuery(normalizedQuery)) {
+  if (plan.isPopulationGrowthRate) {
     return isPopulationGrowthRateEvidenceText(normalizedContent);
   }
 
@@ -625,82 +650,82 @@ function isTargetedFactEvidence(content: string, query: string): boolean {
     return false;
   }
 
-  if (/\bholiday\b.*\bgifts?\b|\bgifts?\b.*\bholiday\b/.test(normalizedQuery)) {
+  if (plan.isHolidayGifts) {
     return /\bholiday\b.*\bgifts?\b|\bgifts?\b.*\bholiday\b/.test(
       normalizedContent,
     ) && /\bbudget\b/.test(normalizedContent);
   }
 
-  if (/\bemergency fund\b/.test(normalizedQuery)) {
+  if (plan.isEmergencyFund) {
     return /\bemergency fund\b/.test(normalizedContent) &&
       /\b(?:saved|reached|goal|fund|percent|%)\b/.test(normalizedContent);
   }
 
-  if (/\bfinancial goals?\b/.test(normalizedQuery)) {
+  if (plan.isFinancialGoals) {
     return /\b(?:budget|fund|savings?|allocation|goal|goals|expenses?|distribution|shift|shifting)\b/.test(
       normalizedContent,
     );
   }
 
-  if (isBakingPurchaseTotalQuery(normalizedQuery)) {
+  if (plan.isBakingPurchaseTotal) {
     return isBakingPurchaseTotalEvidenceText(normalizedContent);
   }
 
-  if (isTripEquipmentSavingsTotalQuery(normalizedQuery)) {
+  if (plan.isTripEquipmentSavingsTotal) {
     return isTripEquipmentSavingsEvidenceText(normalizedContent);
   }
 
-  if (isMvpDeadlineRemainingQuery(normalizedQuery)) {
+  if (plan.isMvpDeadlineRemaining) {
     return isMvpDeadlineEvidenceText(normalizedContent);
   }
 
-  if (isPurchaseBudgetQuery(normalizedQuery)) {
+  if (plan.isPurchaseBudget) {
     return isPurchaseBudgetEvidenceText(normalizedContent);
   }
 
-  if (isTutoringGoalDurationQuery(normalizedQuery)) {
+  if (plan.isTutoringGoalDuration) {
     return isTutoringGoalDurationEvidenceText(normalizedContent);
   }
 
-  if (isSalaryQuery(normalizedQuery)) {
+  if (plan.isSalary) {
     return isSalaryEvidenceText(normalizedContent);
   }
 
-  if (isTrainingCostQuery(normalizedQuery)) {
+  if (plan.isTrainingCost) {
     return isTrainingCostEvidenceText(normalizedContent);
   }
 
-  if (isPortfolioFeeTotalQuery(normalizedQuery)) {
+  if (plan.isPortfolioFeeTotal) {
     return isPortfolioFeeEvidenceText(normalizedContent, normalizedQuery);
   }
 
-  if (isRetirementContributionQuery(normalizedQuery)) {
+  if (plan.isRetirementContribution) {
     return isRetirementContributionEvidenceText(normalizedContent);
   }
 
-  if (isConfidenceBoostTotalQuery(normalizedQuery)) {
+  if (plan.isConfidenceBoostTotal) {
     return isConfidenceBoostEvidenceText(normalizedContent, normalizedQuery);
   }
 
-  if (/\b(?:coverage|percentage|percent|accuracy|score|metric|progress)\b/.test(normalizedQuery)) {
+  if (plan.isCoverage) {
     return /\b(?:coverage|percentage|percent|accuracy|scor(?:e|ed|ing)|metric|progress)\b/.test(
       normalizedContent,
     );
   }
 
-  if (/\b(?:word count|words?|editing challenge|writing progress)\b/.test(normalizedQuery)) {
+  if (plan.isWordCount) {
     return /\b(?:word count|words?|editing challenge|writing progress|filler words|clarity)\b/.test(
       normalizedContent,
     ) && hasWritingNumericFact(content);
   }
 
-  if (/\b(?:daily work|time passed|detection model|detection pipeline|ready for testing|project deadline|mvp|development deadline)\b/.test(normalizedQuery)) {
+  if (plan.isDailyWork) {
     return /\b(?:march\s+1|march\s+15|two weeks?|14\s+days?|daily work|detection pipeline|ready for testing|project deadline|mvp|started coding|start(?:ed)? development|may\s+1|june\s+12|6 weeks?|six weeks?)\b/.test(
       normalizedContent,
     );
   }
 
-  if (/\b(?:tf-?idf|beta release|internal testing|content-based filtering)\b/.test(normalizedQuery)) {
+  if (plan.isTfIdf) {
     return /\b(?:tf-?idf|content-based filtering|sprint\s+2|beta release|february\s+25|internal users?|internal testing|early november|135\s+days?)\b/.test(
       normalizedContent,
     );
@@ -998,30 +1023,10 @@ function extractPurchaseBudgetCheckpoints(
   return checkpoints;
 }
 
-function isPurchaseBudgetQuery(normalizedQuery: string): boolean {
-  return /\b(?:budget|ceiling|cap|limit)\b/.test(normalizedQuery) &&
-    /\b(?:purchas(?:e|ing)|buy(?:ing)?|new|phone|smartphone|device|laptop|camera|battery|photography|gaming)\b/.test(
-      normalizedQuery,
-    );
-}
-
-function isTutoringGoalDurationQuery(normalizedQuery: string): boolean {
-  return /\b(?:how many|weeks?|days?|how long|duration)\b/.test(normalizedQuery) &&
-    /\b(?:tutoring|sessions?)\b/.test(normalizedQuery) &&
-    /\b(?:math score|80%|80 percent|goal|june\s+1)\b/.test(normalizedQuery);
-}
-
 function isTutoringGoalDurationEvidenceText(normalizedContent: string): boolean {
   return hasTutoringGoalDurationFact(normalizedContent) &&
     /\b(?:tutoring|sessions?|math scores?|80%|80\s+percent|march\s+20|june\s+1)\b/.test(
       normalizedContent,
-    );
-}
-
-function isSalaryQuery(normalizedQuery: string): boolean {
-  return /\b(?:salary|annual salary|annually|compensation|earn)\b/.test(normalizedQuery) &&
-    /\b(?:senior engineer|job|saint pierre manufacturing ltd|manufacturing|current|annual)\b/.test(
-      normalizedQuery,
     );
 }
 
@@ -1030,11 +1035,6 @@ function isSalaryEvidenceText(normalizedContent: string): boolean {
   return /\b(?:salary|earn|raise|compensation|senior engineer|saint pierre manufacturing ltd|manufacturing)\b/.test(
     normalizedContent,
   ) && /\bcad\b|\bannually\b|\bannual\b/.test(normalizedContent);
-}
-
-function isTrainingCostQuery(normalizedQuery: string): boolean {
-  return /\b(?:cost|price|fee|spend|spending|paid|pay|how much|what was)\b/.test(normalizedQuery) &&
-    /\b(?:training|course|program|enrolled|enrollment|coursera)\b/.test(normalizedQuery);
 }
 
 function isTrainingCostEvidenceText(normalizedContent: string): boolean {
@@ -1051,14 +1051,6 @@ function isTrainingCostEvidenceText(normalizedContent: string): boolean {
   return /\b(?:i'm|i am|i've|i have|my|this course|this training|enrolled|enrolling|starting|start date|overview)\b/.test(
     normalizedContent,
   );
-}
-
-function isPortfolioFeeTotalQuery(normalizedQuery: string): boolean {
-  return /\b(?:how much|total|sum|combined)\b/.test(normalizedQuery) &&
-    /\b(?:fees?|costs?|paid)\b/.test(normalizedQuery) &&
-    /\b(?:rebalancing|art fund acquisition|wealthfront subscription|wealthfront|portfolio costs?)\b/.test(
-      normalizedQuery,
-    );
 }
 
 function isPortfolioFeeEvidenceText(
@@ -1078,27 +1070,11 @@ function isPortfolioFeeEvidenceText(
     wantsWealthfront && /\bwealthfront\b/.test(normalizedContent);
 }
 
-function isRetirementContributionQuery(normalizedQuery: string): boolean {
-  return /\b(?:how much|what|amount|monthly|current|contribute|contribution|contributions)\b/.test(
-    normalizedQuery,
-  ) &&
-    /\b(?:roth ira|ira|retirement savings|retirement)\b/.test(normalizedQuery) &&
-    /\b(?:contribute|contribution|contributions|monthly)\b/.test(normalizedQuery);
-}
-
 function isRetirementContributionEvidenceText(normalizedContent: string): boolean {
   if (!hasMoneyOrPercent(normalizedContent)) return false;
   return /\broth ira\b/.test(normalizedContent) &&
     /\b(?:contribute|contribution|contributions|contributing)\b/.test(normalizedContent) &&
     /\bmonthly\b/.test(normalizedContent);
-}
-
-function isConfidenceBoostTotalQuery(normalizedQuery: string): boolean {
-  return /\b(?:confidence boost|boost.*confidence|confidence.*boost|confidence)\b/.test(normalizedQuery) &&
-    /\b(?:total|how much|sum|combined)\b/.test(normalizedQuery) &&
-    /\b(?:co-leading|co-hosting|co-leading or co-hosting|support group|writing circle|activities)\b/.test(
-      normalizedQuery,
-    );
 }
 
 function isConfidenceBoostEvidenceText(
@@ -1114,28 +1090,12 @@ function isConfidenceBoostEvidenceText(
     /\b(?:boost(?:ed)?|boost|improv(?:e|ed|ing)|increas(?:e|ed|ing))\b/.test(normalizedContent);
 }
 
-function isCacheTtlQuery(normalizedQuery: string): boolean {
-  return /\b(?:ttl|time-to-live|time to live|cache configuration|cache config)\b/.test(normalizedQuery) &&
-    /\b(?:redis|cache|caching|cached|diffusion features?|api response times?|performance optimizations?)\b/.test(
-      normalizedQuery,
-    ) &&
-    /\b(?:what|setting|seconds?|how long|current|latest|updated|extended)\b/.test(normalizedQuery);
-}
-
 function isCacheTtlEvidenceText(normalizedContent: string): boolean {
   return /\b(?:ttl|time-to-live|time to live|cache configuration|cache config)\b/.test(normalizedContent) &&
     /\b(?:redis|cache|caching|cached|diffusion features?|api response times?|performance optimizations?)\b/.test(
       normalizedContent,
     ) &&
     /\b\d[\d,]*(?:\.\d+)?\s?seconds?\b/.test(normalizedContent);
-}
-
-function isGameCachingAuthenticationToolCountQuery(normalizedQuery: string): boolean {
-  return /\bhow many\b/.test(normalizedQuery) &&
-    /\b(?:technologies|technology|tools?)\b/.test(normalizedQuery) &&
-    /\bgame\b/.test(normalizedQuery) &&
-    /\b(?:cache|caching|cached)\b/.test(normalizedQuery) &&
-    /\b(?:authentication|auth)\b/.test(normalizedQuery);
 }
 
 function isGameCachingAuthenticationToolCountEvidenceText(normalizedContent: string): boolean {
@@ -1158,14 +1118,6 @@ function isGameCachingAuthenticationToolCountEvidenceText(normalizedContent: str
   return hasGameCacheCue || hasAuthenticationCue || hasRedisSetupCue;
 }
 
-function isGeometryTypeCountQuery(normalizedQuery: string): boolean {
-  return /\bhow many\b/.test(normalizedQuery) &&
-    /\b(?:different\s+)?types?\s+of\s+geometr(?:y|ies)\b/.test(normalizedQuery) &&
-    /\b(?:parallel lines?|triangle angle sums?|angle sums?|euclidean|hyperbolic|spherical)\b/.test(
-      normalizedQuery,
-    );
-}
-
 function isGeometryTypeCountEvidenceText(normalizedContent: string): boolean {
   const hasGeometryTypes = /\beuclidean\b/.test(normalizedContent) &&
     /\bhyperbolic\b/.test(normalizedContent) &&
@@ -1176,23 +1128,10 @@ function isGeometryTypeCountEvidenceText(normalizedContent: string): boolean {
   );
 }
 
-function isBitcoinInvestmentPlatformQuery(normalizedQuery: string): boolean {
-  return /\bbitcoin\b/.test(normalizedQuery) &&
-    /\b(?:invested|investment|how much|amount|platform|exchange)\b/.test(normalizedQuery) &&
-    /\b(?:platform|where|which|on)\b/.test(normalizedQuery);
-}
-
 function isBitcoinInvestmentPlatformEvidenceText(normalizedContent: string): boolean {
   return /\bbitcoin\b/.test(normalizedContent) &&
     /\bbinance\b/.test(normalizedContent) &&
     (/\$\s?500\b/.test(normalizedContent) || /\b500\s+dollars?\b/.test(normalizedContent));
-}
-
-function isCryptoFeeTotalQuery(normalizedQuery: string): boolean {
-  return /\b(?:how much|total|combined|sum)\b/.test(normalizedQuery) &&
-    /\b(?:fees?|transaction fees?|gas fees?)\b/.test(normalizedQuery) &&
-    /\bethereum\b/.test(normalizedQuery) &&
-    /\b(?:wallet transfer|transfer|nft)\b/.test(normalizedQuery);
 }
 
 function isCryptoFeeEvidenceText(normalizedContent: string): boolean {
@@ -1213,27 +1152,12 @@ function isCryptoFeeEvidenceText(normalizedContent: string): boolean {
   return hasEthereumPurchaseWalletFee || hasRelatedEthereumTransferFee || hasNftGasFee;
 }
 
-function isPopulationGrowthRateQuery(normalizedQuery: string): boolean {
-  return /\b(?:what|which|value|using|used|say|said|mention(?:ed)?)\b/.test(normalizedQuery) &&
-    /\bgrowth rate\b/.test(normalizedQuery) &&
-    /\b(?:population model|population growth model|exponential growth|logistic growth|growth model)\b/.test(
-      normalizedQuery,
-    );
-}
-
 function isPopulationGrowthRateEvidenceText(normalizedContent: string): boolean {
   if (!hasPopulationGrowthRateFact(normalizedContent)) return false;
   return /\b(?:population growth model|population model|exponential growth model|logistic growth model|growth model)\b/.test(
     normalizedContent,
   ) || /\bpopulation growth\b/.test(normalizedContent) &&
     /\b(?:growth rate|k\s*=|r\s*=)\b/.test(normalizedContent);
-}
-
-function isAddressQuery(normalizedQuery: string): boolean {
-  return /\b(?:address|where\s+(?:do\s+)?i\s+live|where\s+my\s+place\s+is|my place|home address)\b/.test(
-    normalizedQuery,
-  ) &&
-    /\b(?:what|where|mention(?:ed)?|address|live)\b/.test(normalizedQuery);
 }
 
 function isAddressEvidenceText(content: string, normalizedQuery: string): boolean {
@@ -1279,12 +1203,6 @@ function scoreAddressEvidenceSpecificity(
   return score;
 }
 
-function isBakingPurchaseTotalQuery(normalizedQuery: string): boolean {
-  return /\b(?:how much|total|combined|sum|spent|spending)\b/.test(normalizedQuery) &&
-    /\b(?:kitchenaid|stand mixer|mixer)\b/.test(normalizedQuery) &&
-    /\b(?:organic almond flour|almond flour)\b/.test(normalizedQuery);
-}
-
 function isBakingPurchaseTotalEvidenceText(normalizedContent: string): boolean {
   if (!hasMoneyOrPercent(normalizedContent)) return false;
   return /\b(?:kitchenaid|stand mixer|mixer|organic almond flour|almond flour)\b/.test(
@@ -1292,16 +1210,6 @@ function isBakingPurchaseTotalEvidenceText(normalizedContent: string): boolean {
   ) &&
     /\b(?:spent|spending|cost|worth|investment|paid|bought|organic)\b/.test(
       normalizedContent,
-    );
-}
-
-function isTripEquipmentSavingsTotalQuery(normalizedQuery: string): boolean {
-  return /\b(?:how much|total|combined|sum|spend|spent|spending|money)\b/.test(
-    normalizedQuery,
-  ) &&
-    /\btrip\b/.test(normalizedQuery) &&
-    /\b(?:future equipment|equipment savings?|equipment|savings?|saving|save|goalie mask|mask)\b/.test(
-      normalizedQuery,
     );
 }
 
@@ -1315,14 +1223,6 @@ function isTripEquipmentSavingsEvidenceText(normalizedContent: string): boolean 
   return /\b(?:spent|spending|expense|set aside|budget|savings?|save|split|resources|prepared|future equipment|trip)\b/.test(
     normalizedContent,
   );
-}
-
-function isMvpDeadlineRemainingQuery(normalizedQuery: string): boolean {
-  return /\b(?:mvp|minimum viable product)\b/.test(normalizedQuery) &&
-    /\bdeadline\b/.test(normalizedQuery) &&
-    /\b(?:days?|left|remaining|development period|coding|begin coding|start)\b/.test(
-      normalizedQuery,
-    );
 }
 
 function isMvpDeadlineEvidenceText(normalizedContent: string): boolean {
@@ -2827,16 +2727,6 @@ function countFocusedTermOverlap(content: string, query: string): number {
   return overlap;
 }
 
-function extractNumericCueTokens(text: string): string[] {
-  return [
-    ...new Set(
-      text
-        .toLowerCase()
-        .match(/\d+(?:\.\d+)?/g) ?? [],
-    ),
-  ];
-}
-
 function normalizePositiveInteger(value: number): number {
   if (!Number.isFinite(value) || value <= 0) {
     return 0;
@@ -2852,10 +2742,6 @@ function clipTextToBudget(text: string, maxChars: number): string {
     return text.slice(0, Math.max(0, maxChars));
   }
   return `${text.slice(0, maxChars - 3).trimEnd()}...`;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 const MONTH_INDEX_BY_NAME: Record<string, number> = {

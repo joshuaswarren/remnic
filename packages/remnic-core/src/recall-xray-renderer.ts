@@ -23,6 +23,7 @@ import type {
   RecallXrayServedBy,
 } from "./recall-xray.js";
 import { summarizeDisclosureTokens } from "./recall-xray.js";
+import type { MemoryVerdict } from "./recall-xray-verdict.js";
 import { renderTierExplainTextLines } from "./recall-explain-renderer.js";
 import { summarizeRetrievedMemoryProvenance } from "./memory-provenance.js";
 
@@ -119,6 +120,7 @@ export function renderXrayText(snapshot: RecallXraySnapshot | null): string {
       `attribution: ${cf.mode} scorer=${cf.scorer} target=${cf.target} ` +
       `baseline=${formatScore(cf.baseline)} scored=${cf.scored} ${cf.latencyMs}ms`,
     );
+    if (cf.answerCheck) lines.push(`answer check: ${renderAnswerCheck(cf.answerCheck)}`);
   }
 
   lines.push("");
@@ -230,6 +232,7 @@ function renderResultTextLines(
     const cf = result.counterfactualAttribution;
     const share = cf.share === null ? "n/a" : formatScore(cf.share);
     lines.push(`    attribution: drop=${formatScore(cf.scoreDrop)} share=${share}`);
+    if (cf.verdict) lines.push(`    answer check: ${renderVerdict(cf.verdict)}`);
   }
   return lines;
 }
@@ -276,6 +279,7 @@ export function renderXrayMarkdown(
       `| Attribution | ${cf.mode} scorer=${cf.scorer} target=${cf.target} ` +
       `baseline=${formatScore(cf.baseline)} scored=${cf.scored} ${cf.latencyMs}ms |`,
     );
+    if (cf.answerCheck) lines.push(`| Answer check | ${mdEscape(renderAnswerCheck(cf.answerCheck))} |`);
   }
 
   lines.push("");
@@ -484,6 +488,7 @@ function renderResultMarkdownLines(
     const cf = result.counterfactualAttribution;
     const shareLine = cf.share === null ? "share=n/a" : `share=${formatScore(cf.share)}`;
     lines.push(`- **Attribution (counterfactual):** drop=${formatScore(cf.scoreDrop)} ${shareLine}`);
+    if (cf.verdict) lines.push(`- **Answer check:** ${mdEscape(renderVerdict(cf.verdict))}`);
   }
   return lines;
 }
@@ -512,6 +517,29 @@ function renderScoreDecomposition(result: RecallXrayResult): string {
     parts.push(`reinforcement_boost=${formatScore(s.reinforcementBoost)}`);
   }
   return parts.join(" ");
+}
+
+/** Model text and memory ids are quoted and cut, so an answer cannot break out of its line. */
+function renderAnswerCheck(
+  check: NonNullable<NonNullable<RecallXraySnapshot["counterfactualAttribution"]>["answerCheck"]>,
+): string {
+  const answer = check.answer === null ? "" : ` answer=${JSON.stringify(truncateForXray(check.answer, 120))}`;
+  return `${check.status}${answer} model-calls=${check.modelCalls}`;
+}
+
+function renderVerdict(verdict: MemoryVerdict): string {
+  const without =
+    verdict.answerWithout === null
+      ? "no other memory answers this"
+      : `without it: ${JSON.stringify(truncateForXray(verdict.answerWithout, 120))}`;
+  switch (verdict.outcome) {
+    case "outdated":
+      return `FLAGGED outdated: contradicted by the newer ${verdict.conflictsWith}; ${without}`;
+    case "conflict":
+      return `the answer hangs on this memory; ${verdict.conflictsWith} contradicts it and is not newer; ${without}`;
+    case "source":
+      return `the answer hangs on this memory; ${without}`;
+  }
 }
 
 function formatScore(value: number): string {

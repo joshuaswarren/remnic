@@ -31,8 +31,10 @@ function call(name: string, args: Record<string, unknown>) {
 }
 
 test("support passport MCP tools are hidden until the feature is enabled", async () => {
-  const disabled = new EngramMcpServer({ supportPassportEnabled: false } as EngramAccessService);
-  const enabled = new EngramMcpServer({ supportPassportEnabled: true } as EngramAccessService);
+  // SAFETY: the tools/list gate reads only supportPassportEnabled, so a flag-only stub is sufficient.
+  const disabled = new EngramMcpServer({ supportPassportEnabled: false } as EngramAccessService, { toolProfile: "full" });
+  // SAFETY: same flag-only stub; tools/list does not touch other service members.
+  const enabled = new EngramMcpServer({ supportPassportEnabled: true } as EngramAccessService, { toolProfile: "full" });
   const disabledNames = toolNames(await disabled.handleRequest(LIST_REQUEST));
   const enabledTools = listedTools(await enabled.handleRequest(LIST_REQUEST));
   const enabledNames = enabledTools.map((tool) => tool.name);

@@ -30,18 +30,55 @@ function parseFrontmatter(raw: string): Record<string, unknown> {
   return parsed;
 }
 
+/**
+ * A section value is free text and may hold markdown of its own. A value line
+ * that starts with `## ` would end the section when the file is read back, or
+ * be read as another section. Such lines are stored with one extra leading
+ * backslash, which markdown renders as the literal `## `, and the backslash is
+ * dropped on read. Lines that already start with backslashes before `## ` get
+ * one more, so every value reads back unchanged.
+ */
+function isHeadingAfterBackslashes(line: string): boolean {
+  let index = 0;
+  while (line.charCodeAt(index) === 92) index += 1;
+  return line.startsWith("## ", index);
+}
+
+function escapeSectionValue(value: string): string {
+  return value
+    .split("\n")
+    .map((line) => (isHeadingAfterBackslashes(line) ? `\\${line}` : line))
+    .join("\n");
+}
+
+function unescapeSectionValue(value: string): string {
+  return value
+    .split("\n")
+    .map((line) => (line.startsWith("\\") && isHeadingAfterBackslashes(line) ? line.slice(1) : line))
+    .join("\n");
+}
+
 function emitSection(lines: string[], title: string, value?: string): void {
   if (!value || value.trim().length === 0) return;
-  lines.push(`## ${title}`, "", value.trim(), "");
+  lines.push(`## ${title}`, "", escapeSectionValue(value.trim()), "");
 }
 
 function parseSection(body: string, title: string): string | undefined {
-  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`## ${escaped}\\n\\n([\\s\\S]*?)(?=\\n## |$)`);
-  const match = body.match(re);
-  if (!match) return undefined;
-  const value = match[1].trim();
-  return value.length > 0 ? value : undefined;
+  // A section starts at a line that is exactly its heading, followed by a
+  // blank line. Matching whole lines keeps an escaped heading inside another
+  // section's value from being read as this section.
+  const lines = body.split("\n");
+  const heading = `## ${title}`;
+  for (let start = 0; start + 1 < lines.length; start += 1) {
+    if (lines[start] !== heading || lines[start + 1] !== "") continue;
+    // The first value line belongs to the section even when it looks like a
+    // heading: files written before heading escapes existed rely on that.
+    let end = start + 3;
+    while (end < lines.length && !lines[end].startsWith("## ")) end += 1;
+    const value = unescapeSectionValue(lines.slice(start + 2, end).join("\n").trim());
+    return value.length > 0 ? value : undefined;
+  }
+  return undefined;
 }
 
 export function serializeContinuityIncident(incident: ContinuityIncidentRecord): string {
@@ -128,8 +165,10 @@ export function closeContinuityIncidentRecord(
 }
 
 const LOOP_HEADER = "# Continuity Improvement Loops";
-const LOOP_CADENCES = new Set<ContinuityLoopCadence>(["daily", "weekly", "monthly", "quarterly"]);
-const LOOP_STATUSES = new Set<ContinuityLoopStatus>(["active", "paused", "retired"]);
+export const CONTINUITY_LOOP_CADENCES = ["daily", "weekly", "monthly", "quarterly"] as const satisfies readonly ContinuityLoopCadence[];
+export const CONTINUITY_LOOP_STATUSES = ["active", "paused", "retired"] as const satisfies readonly ContinuityLoopStatus[];
+const LOOP_CADENCES = new Set<ContinuityLoopCadence>(CONTINUITY_LOOP_CADENCES);
+const LOOP_STATUSES = new Set<ContinuityLoopStatus>(CONTINUITY_LOOP_STATUSES);
 const STALE_LAST_REVIEWED_FALLBACK = "1970-01-01T00:00:00.000Z";
 
 function normalizeLoopField(value: string | undefined): string | undefined {

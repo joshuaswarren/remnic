@@ -31,6 +31,12 @@ export function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
+/** True when a deadline fired, as opposed to a caller that walked away. */
+export function isDeadlineAbort(signal: AbortSignal | undefined): boolean {
+  const reason: unknown = signal?.reason;
+  return reason instanceof Error && reason.name === "TimeoutError";
+}
+
 const PREEMPTED_EXTRACTION = "extraction preempted for force-flush";
 
 export function preemptedExtractionError(): Error {
@@ -74,5 +80,34 @@ export function raceAbort<T>(
   });
   return Promise.race([promise, aborted]).finally(() => {
     if (onAbort) signal.removeEventListener("abort", onAbort);
-  });
+   });
+ }
+
+/**
+ * Races `promise` against `signal` like `raceAbort`, but resolves `false`
+ * instead of throwing when the caller aborted: callers that only need to stop
+ * waiting pass their own cancellation through without failing the operation.
+ * Every other rejection propagates unchanged.
+ */
+export async function stopWaitingOnAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  message: string,
+): Promise<T | false> {
+  try {
+    return await raceAbort(promise, signal, message);
+  } catch (error) {
+    if (!signal?.aborted || !isAbortError(error)) throw error;
+    return false;
+  }
+}
+
+export function raceTimeout<T, F>(
+  promise: Promise<T>,
+  ms: number,
+  fallback: F,
+): Promise<T | F> {
+  const deadline = Promise.withResolvers<F>();
+  const timer = setTimeout(deadline.resolve, ms, fallback);
+  return Promise.race([promise, deadline.promise]).finally(() => clearTimeout(timer));
 }

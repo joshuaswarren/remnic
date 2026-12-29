@@ -413,6 +413,7 @@ export {
   rougeL,
   recallAtK,
   precisionAtK,
+  expectedCalibrationError,
   containsAnswer,
   llmJudgeScore,
   llmJudgeScoreDetailed,

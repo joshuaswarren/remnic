@@ -23,6 +23,7 @@ export const DEEP_RECALL_MCP_TOOLS: McpTool[] = [
           minimum: 0,
           description: "Optional policy-step ceiling; cannot exceed the configured deepRecall.maxSteps.",
         },
+        qcq: { type: "boolean", description: "Opt in to QCQ framing: the query is stated before and after the recalled context (Workbooks #273)." },
         namespace: { type: "string", description: "Caller namespace to scope this operation to." },
         sessionKey: { type: "string", description: "Session key for principal/namespace resolution." },
       },

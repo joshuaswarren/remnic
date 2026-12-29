@@ -31,12 +31,22 @@ export function sha256String(content: string): { sha256: string; bytes: number }
   return sha256Bytes(Buffer.from(content, "utf-8"));
 }
 
+/**
+ * Decode bytes as UTF-8 text, or return `null` when they are not valid UTF-8.
+ * A leading BOM is kept, so encoding the result gives back the same bytes.
+ */
+export function decodeUtf8Strict(content: Uint8Array): string | null {
+  try {
+    return fatalUtf8Decoder.decode(content);
+  } catch {
+    return null;
+  }
+}
+
 export async function readUtf8FileStrict(filePath: string): Promise<{ content: string; sha256: string; bytes: number }> {
   const buf = await readFile(filePath);
-  let content: string;
-  try {
-    content = fatalUtf8Decoder.decode(buf);
-  } catch {
+  const content = decodeUtf8Strict(buf);
+  if (content === null) {
     throw new Error(`transfer export requires UTF-8 text files: ${filePath}`);
   }
   return { content, ...sha256Bytes(buf) };
@@ -71,6 +81,15 @@ export async function listFilesRecursive(rootDir: string): Promise<string[]> {
 
 export async function ensureDirExists(dirPath: string): Promise<void> {
   await mkdir(dirPath, { recursive: true });
+}
+
+/**
+ * Permission bits of a file that is about to be replaced by a rename, or
+ * undefined when there is none. Without them a private file would come back
+ * with the default permissions.
+ */
+export async function existingFileMode(filePath: string): Promise<number | undefined> {
+  return (await fileExists(filePath)) ? (await stat(filePath)).mode & 0o777 : undefined;
 }
 
 export async function fileExists(filePath: string): Promise<boolean> {

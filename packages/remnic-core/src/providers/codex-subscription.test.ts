@@ -1361,37 +1361,92 @@ test(
 );
 
 test(
-  "typed provider timeout still wins when the provider settles just past the outer deadline",
-  { concurrency: false },
+  "typed timeout survives when the caller deadline aborts a child that started late",
+  { concurrency: false, skip: process.platform === "win32" },
   async () => {
     clearModelsJsonCache();
     clearSecretCache();
     __codexSubscriptionTestHooks.resetLoginStatusCache();
     __codexSubscriptionTestHooks.resetCoreRunnerRegistered();
+    const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-codex-fakebin-"));
+    const script = path.join(dir, "codex-fake");
+    await writeFile(
+      script,
+      "#!/bin/sh\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n",
+      { mode: 0o755 }
+    );
     const runner = createCodexSubscriptionRunner({
       env: { HOME: "/home/alice", PATH: "/usr/bin:/bin" },
       now: () => 0,
       runLoginStatus: async () => ({ status: 0, stdout: "Logged in using ChatGPT\n", stderr: "" }),
-      // Real timer by design: the deadline race is wall-clock behavior. The
-      // exec "child" ignores the abort signal (like one already mid-close)
-      // and settles 35ms after its own 475ms budget — past the caller's
-      // 500ms deadline but inside the 25ms settle grace (T=500 -> 25 headroom).
+      // Block past the 25ms headroom before the child starts, as a loaded host
+      // does. The child's own timer then always fires after the caller deadline.
+      tmpdir: () => {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+        return dir;
+      },
+    });
+    const restore = setCodexCliFallbackRunnerForProcess(runner);
+    try {
+      const llm = new FallbackLlmClient({
+        agents: { defaults: { model: { primary: `${CODEX_SUBSCRIPTION_PROVIDER_ID}/gpt-5.6-luna` } } },
+        models: {
+          providers: {
+            [CODEX_SUBSCRIPTION_PROVIDER_ID]: {
+              baseUrl: "codex-cli://subscription",
+              api: "codex-cli",
+              models: [],
+              executable: script,
+            },
+          },
+        },
+      });
+      await assert.rejects(
+        llm.chatCompletion([{ role: "user", content: "hi" }], { timeoutMs: 250 }),
+        CodexSubscriptionTimeoutError,
+      );
+    } finally {
+      restore();
+      terminateActiveCodexSubscriptionChildren("SIGKILL", runner);
+      clearModelsJsonCache();
+      clearSecretCache();
+      await rm(dir, { force: true, recursive: true }).catch(() => {});
+    }
+  }
+);
+
+test(
+  "typed provider timeout still wins when the provider settles just past the outer deadline",
+  { concurrency: false },
+  async (t) => {
+    clearModelsJsonCache();
+    clearSecretCache();
+    __codexSubscriptionTestHooks.resetLoginStatusCache();
+    __codexSubscriptionTestHooks.resetCoreRunnerRegistered();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const started = Promise.withResolvers<void>();
+    const runner = createCodexSubscriptionRunner({
+      env: { HOME: "/home/alice", PATH: "/usr/bin:/bin" },
+      now: () => 0,
+      runLoginStatus: async () => ({ status: 0, stdout: "Logged in using ChatGPT\n", stderr: "" }),
+      // The exec "child" is already closing when the caller's 500ms deadline
+      // fires, and settles 1ms later: past the deadline but inside the 25ms
+      // settle grace.
       runCodexExec: (request) => {
-        const execTimeoutMs = request.timeoutMs;
-        if (execTimeoutMs === undefined) {
-          throw new Error("expected timeoutMs");
+        const { timeoutMs: execTimeoutMs, signal } = request;
+        if (execTimeoutMs === undefined || signal === undefined) {
+          throw new Error("expected timeoutMs and signal");
         }
         const { promise, resolve } = Promise.withResolvers<CodexSubscriptionExecResult>();
-        setTimeout(
-          () =>
-            resolve({
-              status: 124,
-              stdout: "",
-              stderr: `codex-subscription: exec timed out after ${execTimeoutMs}ms.\n`,
-              outputText: "",
-            }),
-          execTimeoutMs + 35,
-        );
+        const settle = () =>
+          resolve({
+            status: 124,
+            stdout: "",
+            stderr: `codex-subscription: exec timed out after ${execTimeoutMs}ms.\n`,
+            outputText: "",
+          });
+        signal.addEventListener("abort", () => setTimeout(settle, 1), { once: true });
+        started.resolve();
         return promise;
       },
     });
@@ -1409,8 +1464,7 @@ test(
           },
         },
       });
-      const startedAt = Date.now();
-      await assert.rejects(
+      const rejected = assert.rejects(
         llm.chatCompletion([{ role: "user", content: "hi" }], { timeoutMs: 500 }),
         (error: unknown) => {
           assert.ok(error instanceof CodexSubscriptionTimeoutError, `expected timeout, got: ${error}`);
@@ -1418,10 +1472,15 @@ test(
           return true;
         }
       );
-      assert.ok(
-        Date.now() - startedAt < 1_400,
-        "typed timeout must surface within the settle grace, not wait for the provider forever"
-      );
+      await started.promise;
+      t.mock.timers.tick(500);
+      await flushLoop();
+      t.mock.timers.tick(1);
+      // Two loop turns are enough to report the error, but not to delete the
+      // temp folder. Ending the grace here fails if the error waits for it.
+      await flushLoop();
+      t.mock.timers.tick(25);
+      await rejected;
     } finally {
       restore();
       clearModelsJsonCache();

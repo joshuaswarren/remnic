@@ -302,10 +302,88 @@ function isProfileProjectionPath(
   });
 }
 
+/** How many paths are remembered for one combination of policy, source and working directory. */
+const EXCLUDED_ANSWERS_PER_POLICY = 16_384;
+/** How many such combinations are remembered. `requestedCollection` comes from the caller. */
+const EXCLUDED_ANSWER_POLICIES = 8;
+const excludedAnswers = new Map<string, Map<string, boolean>>();
+
+/**
+ * The working directory, or "" when it cannot be read because it was removed.
+ * An answer that could be worked out then did not need it, so it holds for
+ * every working directory. The check throws for a path that does need it, as
+ * it did before the answers were remembered.
+ */
+function readableWorkingDirectory(): string {
+  try {
+    return process.cwd();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The remembered answers of `isGenericRecallExcludedPath` for one policy and
+ * source. The answer for a path depends on nothing else, except the working
+ * directory that relative paths are resolved against. An empty and a missing
+ * policy value behave the same in every check, so they share one entry.
+ */
+function excludedAnswersFor(
+  policy: GenericRecallPathPolicy,
+  source: GenericRecallPathSource,
+): Map<string, boolean> {
+  const key = [
+    source,
+    readableWorkingDirectory(),
+    policy.memoryDir ?? "",
+    policy.qmdCollection ?? "",
+    policy.qmdColdCollection ?? "",
+    policy.requestedCollection ?? "",
+  ].join("\u0000");
+  let answers = excludedAnswers.get(key);
+  if (answers === undefined) {
+    if (excludedAnswers.size >= EXCLUDED_ANSWER_POLICIES) {
+      for (const oldest of excludedAnswers.keys()) {
+        excludedAnswers.delete(oldest);
+        break;
+      }
+    }
+    answers = new Map();
+    excludedAnswers.set(key, answers);
+  }
+  return answers;
+}
+
+/** How many answers are remembered now. For tests of the bound. */
+export function rememberedGenericRecallExclusions(): number {
+  let count = 0;
+  for (const answers of excludedAnswers.values()) count += answers.size;
+  return count;
+}
+
+/**
+ * A full recall asks this about the same result paths at every filter step,
+ * and one answer costs several `path.resolve` and `path.relative` calls
+ * (#4025). The answers are remembered, within a fixed bound.
+ */
 export function isGenericRecallExcludedPath(
   filePath: string,
   policy: GenericRecallPathPolicy = {},
   source: GenericRecallPathSource = "filesystem",
+): boolean {
+  const answers = excludedAnswersFor(policy, source);
+  const remembered = answers.get(filePath);
+  if (remembered !== undefined) return remembered;
+  const excluded = computeGenericRecallExcludedPath(filePath, policy, source);
+  if (answers.size >= EXCLUDED_ANSWERS_PER_POLICY) answers.clear();
+  answers.set(filePath, excluded);
+  return excluded;
+}
+
+function computeGenericRecallExcludedPath(
+  filePath: string,
+  policy: GenericRecallPathPolicy,
+  source: GenericRecallPathSource,
 ): boolean {
   return (
     isSearchExcludedPath(filePath, policy, source) ||

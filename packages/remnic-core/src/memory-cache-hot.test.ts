@@ -144,7 +144,8 @@ test("hot cache: stat snapshot round-trips and promotes a patched entry", () => 
   assert.ok(entry, "entry is visible for validation");
   assert.deepEqual(entry.stats.get("a.md"), { mtimeMs: 100, size: 5 });
 
-  const promoted = promoteHotCacheVersion(dir, 6, "");
+  assert.equal(promoteHotCacheVersion(dir, 6, "", { memories: new Map(entry.memories) }), null, "only the checked entry");
+  const promoted = promoteHotCacheVersion(dir, 6, "", entry);
   assert.ok(promoted, "a patched entry promotes to the current version");
   assert.deepEqual(promoted.map((m) => m.path), ["a.md"]);
   assert.ok(getCachedMemories(dir, 6), "after promotion the current version hits");

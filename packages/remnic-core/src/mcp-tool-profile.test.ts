@@ -19,6 +19,8 @@ import {
   filterMcpToolsForProfile,
   isMcpCoreProfileToolName,
   resolveMcpToolProfile,
+  resolveMcpToolProfileConfig,
+  resolveMcpToolProfileOption,
   type McpToolsDiscoverResult,
 } from "./mcp-tool-profile.js";
 
@@ -26,21 +28,27 @@ const CORE_VERBS = [
   "recall",
   "memory_store",
   "memory_search",
+  "memory_get",
+  "memory_expand",
+  "memory_find",
+  "memory_ls",
   "observe",
   "entity_get",
   "memory_timeline",
   "memory_feedback",
   "work_board",
+  "work_project",
+  "work_task",
   "briefing",
   "status",
 ];
 
 // ── resolveMcpToolProfile ──────────────────────────────────────────────────
 
-test("resolveMcpToolProfile defaults to full and accepts core case-insensitively", () => {
-  assert.equal(resolveMcpToolProfile(undefined), "full");
-  assert.equal(resolveMcpToolProfile(null), "full");
-  assert.equal(resolveMcpToolProfile(""), "full");
+test("resolveMcpToolProfile defaults to core and accepts full case-insensitively", () => {
+  assert.equal(resolveMcpToolProfile(undefined), "core");
+  assert.equal(resolveMcpToolProfile(null), "core");
+  assert.equal(resolveMcpToolProfile(""), "core");
   assert.equal(resolveMcpToolProfile("core"), "core");
   assert.equal(resolveMcpToolProfile(" CORE "), "core");
   assert.equal(resolveMcpToolProfile("Full"), "full");
@@ -60,14 +68,29 @@ test("isMcpCoreProfileToolName covers every naming form", () => {
     assert.equal(isMcpCoreProfileToolName(`engram.${verb}`), true, `engram.${verb}`);
     assert.equal(isMcpCoreProfileToolName(`remnic.${verb}`), true, `remnic.${verb}`);
   }
-  for (const hidden of ["memory_get", "console_state", "dreams_status", "memory_correct_plan"]) {
+  for (const hidden of ["memory_tree", "console_state", "dreams_status", "memory_correct_plan"]) {
     assert.equal(isMcpCoreProfileToolName(`remnic_${hidden}`), false, `remnic_${hidden}`);
     assert.equal(isMcpCoreProfileToolName(`engram.${hidden}`), false, `engram.${hidden}`);
   }
 });
 
-test("core profile advertises exactly the ten verbs plus tools_discover", () => {
+test("core profile advertises exactly 16 high-frequency verbs plus tools_discover", () => {
   assert.deepEqual([...MCP_CORE_TOOL_SUFFIXES].sort(), [...CORE_VERBS, "tools_discover"].sort());
+  assert.equal(MCP_CORE_TOOL_SUFFIXES.size, 17);
+});
+
+test("profile config and CLI overrides preserve precedence", () => {
+  assert.equal(resolveMcpToolProfileConfig(undefined, undefined, undefined), "core");
+  assert.equal(resolveMcpToolProfileConfig(undefined, undefined, "full"), "full");
+  assert.equal(resolveMcpToolProfileConfig("core", undefined, "full"), "core");
+  assert.equal(resolveMcpToolProfileConfig("core", {}, "full"), "full", "schema default does not mask env");
+  assert.equal(
+    resolveMcpToolProfileConfig("core", { mcpToolProfile: "core" }, "full"),
+    "core",
+    "explicit raw config wins over env",
+  );
+  assert.equal(resolveMcpToolProfileOption(undefined, "full"), "full");
+  assert.equal(resolveMcpToolProfileOption("full", "core"), "full");
 });
 
 // ── pure filter/builder helpers ────────────────────────────────────────────
@@ -75,8 +98,8 @@ test("core profile advertises exactly the ten verbs plus tools_discover", () => 
 const FAKE_TOOLS = [
   { name: "remnic_recall", description: "Recall memories", inputSchema: { type: "object" } },
   { name: "engram.recall", description: "Recall memories", inputSchema: { type: "object" } },
-  { name: "remnic_memory_get", description: "Get one memory", inputSchema: { type: "object" } },
-  { name: "engram.memory_get", description: "Get one memory", inputSchema: { type: "object" } },
+  { name: "remnic_memory_tree", description: "Show the memory tree", inputSchema: { type: "object" } },
+  { name: "engram.memory_tree", description: "Show the memory tree", inputSchema: { type: "object" } },
   { name: "remnic_status", description: "Service state", inputSchema: { type: "object" } },
 ];
 
@@ -88,7 +111,7 @@ test("filterMcpToolsForProfile keeps core-suffix tools in both naming forms", ()
 });
 
 test("capabilityFilteredMcpTools mirrors the tools/list ops gate", () => {
-  const migrated = { "engram.recall": "recall", "engram.memory_get": "memory_get" };
+  const migrated = { "engram.recall": "recall", "engram.memory_tree": "memory_tree" };
   const unrestricted = capabilityFilteredMcpTools(FAKE_TOOLS, undefined, migrated);
   assert.equal(unrestricted.length, FAKE_TOOLS.length);
   const scoped = capabilityFilteredMcpTools(FAKE_TOOLS, { version: 1, ops: ["recall"] }, migrated);
@@ -105,7 +128,7 @@ test("buildMcpToolsDiscoverResult lists hidden callable tools once, canonical na
   });
   const tools = result.tools;
   assert.equal(result.hiddenToolCount, 1);
-  assert.equal(tools[0]?.name, "remnic_memory_get", "canonical form only, no engram.* duplicate");
+  assert.equal(tools[0]?.name, "remnic_memory_tree", "canonical form only, no engram.* duplicate");
   assert.ok(Object.keys(tools[0]?.inputSchema ?? {}).length > 0, "input schema carried through");
 });
 
@@ -115,7 +138,7 @@ test("buildMcpToolsDiscoverResult honors the query filter and empty case", () =>
     profile: "core",
     callableTools: FAKE_TOOLS,
     advertisedTools,
-    query: "MEMORY_GET",
+    query: "MEMORY_TREE",
   });
   assert.equal(filtered.hiddenToolCount, 1);
   const missed = buildMcpToolsDiscoverResult({
@@ -129,18 +152,18 @@ test("buildMcpToolsDiscoverResult honors the query filter and empty case", () =>
 });
 
 test("discoverMcpTools never reveals capability-denied tools", () => {
-  const migrated = { "engram.recall": "recall", "engram.memory_get": "memory_get" };
+  const migrated = { "engram.recall": "recall", "engram.memory_tree": "memory_tree" };
   const result = discoverMcpTools(FAKE_TOOLS, { version: 1, ops: ["recall"] }, migrated, "core");
-  assert.equal(result.hiddenToolCount, 0, "memory_get is callable-filtered out, not discoverable");
-  const wider = discoverMcpTools(FAKE_TOOLS, { version: 1, ops: ["recall", "memory_get"] }, migrated, "core");
-  assert.equal(wider.hiddenToolCount, 1, "a token allowed memory_get can discover it under core");
+  assert.equal(result.hiddenToolCount, 0, "memory_tree is callable-filtered out, not discoverable");
+  const wider = discoverMcpTools(FAKE_TOOLS, { version: 1, ops: ["recall", "memory_tree"] }, migrated, "core");
+  assert.equal(wider.hiddenToolCount, 1, "a token allowed memory_tree can discover it under core");
 });
 
 // ── advertisedMcpTools composition ─────────────────────────────────────────
 
 test("advertisedMcpTools applies capability filter before profile filter", () => {
-  const migrated = { "engram.recall": "recall", "engram.memory_get": "memory_get" };
-  const names = advertisedMcpTools(FAKE_TOOLS, { version: 1, ops: ["recall", "memory_get"] }, migrated, "core").map(
+  const migrated = { "engram.recall": "recall", "engram.memory_tree": "memory_tree" };
+  const names = advertisedMcpTools(FAKE_TOOLS, { version: 1, ops: ["recall", "memory_tree"] }, migrated, "core").map(
     (t) => t.name
   );
   assert.deepEqual(names.sort(), ["engram.recall", "remnic_recall"]);
@@ -202,25 +225,27 @@ test("tools/list under profile=core advertises only the core verbs (canonical on
   const names = toolNames(await server.handleRequest(TOOLS_LIST));
   const expected = new Set([...CORE_VERBS, "tools_discover"].map((v) => `remnic_${v}`));
   assert.deepEqual(new Set(names), expected);
-  assert.ok(!names.includes("remnic_memory_get"), "admin/rare tools hidden");
+  assert.equal(names.length, 17, "canonical core surface contains exactly 17 tools");
+  assert.ok(!names.includes("remnic_memory_tree"), "admin/rare tools hidden");
   assert.ok(!names.includes("remnic_console_state"), "console_state stays hidden behind status");
 });
 
-test("tools/list under default profile is unchanged (full surface, backward compat)", async () => {
-  const full = new EngramMcpServer(makeService(), { emitLegacyTools: false });
-  const core = new EngramMcpServer(makeService(), { emitLegacyTools: false, toolProfile: "core" });
+test("tools/list defaults to core and full remains an explicit opt-in", async () => {
+  const defaultServer = new EngramMcpServer(makeService(), { emitLegacyTools: false });
+  const full = new EngramMcpServer(makeService(), { emitLegacyTools: false, toolProfile: "full" });
+  const defaultNames = toolNames(await defaultServer.handleRequest(TOOLS_LIST));
   const fullNames = toolNames(await full.handleRequest(TOOLS_LIST));
-  const coreNames = toolNames(await core.handleRequest(TOOLS_LIST));
-  assert.ok(fullNames.length > coreNames.length + 50, "full surface is much larger than core");
-  assert.ok(fullNames.includes("remnic_memory_get"));
+  assert.equal(defaultNames.length, 17);
+  assert.ok(fullNames.length > defaultNames.length + 50, "full surface is much larger than core");
+  assert.ok(fullNames.includes("remnic_memory_tree"));
   assert.ok(fullNames.includes("remnic_console_state"));
 });
 
 test("core profile: hidden tools stay callable by name (advertising-only profile)", async () => {
   const server = new EngramMcpServer(makeService(), { emitLegacyTools: false, toolProfile: "core" });
-  const res = await server.handleRequest(toolCall("remnic_memory_get", { memoryId: "m-1" }));
+  const res = await server.handleRequest(toolCall("remnic_console_state"));
   assert.notEqual(isError(res), true, "profile-hidden tool still dispatches");
-  const legacy = await server.handleRequest(toolCall("engram.memory_get", { memoryId: "m-1" }));
+  const legacy = await server.handleRequest(toolCall("engram.console_state"));
   assert.notEqual(isError(legacy), true, "legacy alias of hidden tool also dispatches");
 });
 
@@ -239,17 +264,17 @@ test("tools_discover returns profile-hidden tools with schemas; query filters", 
     payload.tools.every((t) => Object.keys(t.inputSchema).length > 0),
     "schemas included"
   );
-  assert.ok(payload.tools.some((t) => t.name === "remnic_memory_get"));
+  assert.ok(payload.tools.some((t) => t.name === "remnic_console_state"));
   assert.ok(!payload.tools.some((t) => t.name === "remnic_recall"), "advertised tools are not 'hidden'");
 
-  const filtered = await server.handleRequest(toolCall("remnic_tools_discover", { query: "memory_get" }));
+  const filtered = await server.handleRequest(toolCall("remnic_tools_discover", { query: "console_state" }));
   const fp = parseToolPayload<McpToolsDiscoverResult>(filtered);
   assert.equal(fp.hiddenToolCount, 1);
-  assert.equal(fp.tools[0]?.name, "remnic_memory_get");
+  assert.equal(fp.tools[0]?.name, "remnic_console_state");
 });
 
 test("tools_discover under full profile reports nothing hidden", async () => {
-  const server = new EngramMcpServer(makeService(), { emitLegacyTools: false });
+  const server = new EngramMcpServer(makeService(), { emitLegacyTools: false, toolProfile: "full" });
   const res = await server.handleRequest(toolCall("remnic_tools_discover"));
   const payload = parseToolPayload<McpToolsDiscoverResult>(res);
   assert.equal(payload.profile, "full");
@@ -269,12 +294,12 @@ test("tools_discover respects token ops scope — denied ops are not discoverabl
   assert.equal(isError(denied), true, "ops-scoped token without tools_discover is refused (SEP-1303)");
 
   const scoped = await tokenCapabilityStore.run(
-    { version: 1, ops: ["recall", "tools_discover", "memory_get"] },
+    { version: 1, ops: ["recall", "tools_discover", "console_state"] },
     async () => parseToolPayload<McpToolsDiscoverResult>(await server.handleRequest(toolCall("remnic_tools_discover")))
   );
   assert.deepEqual(
     scoped.tools.map((t) => t.name),
-    ["remnic_memory_get"],
+    ["remnic_console_state"],
     "only the ops-permitted hidden tool is discoverable"
   );
 });
@@ -309,4 +334,76 @@ test("CORE_SURFACE_MCP_TOOLS defines status + tools_discover with closed schemas
   for (const tool of CORE_SURFACE_MCP_TOOLS) {
     assert.equal(tool.inputSchema.additionalProperties, false);
   }
+});
+
+// ── TF-IDF ranked lookup (mcp-tool-search-index.ts) ───────────────────────
+
+const DISCOVERY_TOOLS = [
+  { name: "remnic_memory_get", description: "Fetch one memory by id.", inputSchema: { type: "object" } },
+  { name: "remnic_memory_search", description: "Get memories via search.", inputSchema: { type: "object" } },
+  { name: "remnic_dreams_status", description: "Dreams pipeline telemetry.", inputSchema: { type: "object" } },
+  { name: "remnic_dreams_run", description: "Run a Dreams pipeline phase.", inputSchema: { type: "object" } },
+  { name: "remnic_wearables_status", description: "Wearable device status.", inputSchema: { type: "object" } },
+];
+
+test("tools_discover keeps the substring filter when a substring matches", () => {
+  // `memory_search` carries both tokens (memory, get) but not the substring:
+  // the substring filter wins, so the token fallback cannot widen it.
+  const result = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "memory_get",
+  });
+  assert.deepEqual(
+    result.tools.map((t) => t.name),
+    ["remnic_memory_get"]
+  );
+});
+
+test("tools_discover falls back to AND token matches when the substring misses", () => {
+  const result = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "dreams status",
+  });
+  assert.deepEqual(
+    result.tools.map((t) => t.name),
+    ["remnic_dreams_status"]
+  );
+});
+
+test("tools_discover returns no match when a query token is absent everywhere", () => {
+  const result = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "dreams nonexistent",
+  });
+  assert.equal(result.hiddenToolCount, 0);
+});
+
+test("tools_discover ranks substring matches by TF-IDF relevance deterministically", () => {
+  const first = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "status",
+  });
+  const second = buildMcpToolsDiscoverResult({
+    profile: "core",
+    callableTools: DISCOVERY_TOOLS,
+    advertisedTools: [],
+    query: "status",
+  });
+  assert.deepEqual(
+    first.tools.map((t) => t.name),
+    second.tools.map((t) => t.name)
+  );
+  assert.deepEqual(
+    new Set(first.tools.map((t) => t.name)),
+    new Set(["remnic_dreams_status", "remnic_wearables_status"])
+  );
+  assert.equal(first.hiddenToolCount, 2);
 });

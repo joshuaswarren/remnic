@@ -151,3 +151,70 @@ test("an in-flight session survives a 512-session flood arriving mid-await", asy
     await cleanup();
   }
 });
+
+function turnAt(sessionKey: string, content: string, timestamp: string): BufferTurn {
+  return { role: "user", content, timestamp, sessionKey };
+}
+
+test("an unparseable turn timestamp starts a new thread instead of joining the current one", async () => {
+  const { threading, cleanup } = await makeThreading();
+  try {
+    const idA = await threading.processTurn(turn("sess", "a1"), []);
+
+    // The timestamp cannot establish temporal adjacency to the previous
+    // turn; failing closed into a fresh thread keeps an unrelated turn out
+    // of the live conversation thread.
+    const idB = await threading.processTurn(
+      turnAt("sess", "bad-ts", "not-a-timestamp"),
+      [],
+    );
+    assert.notEqual(idB, idA);
+    assert.equal((await threading.loadThread(idB))?.sessionKey, "sess");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a malformed timestamp does not poison the next turn's gap check", async () => {
+  const { threading, cleanup } = await makeThreading();
+  try {
+    const idA = await threading.processTurn(
+      turnAt("sess", "a1", "2026-11-04T10:00:00.000Z"),
+      [],
+    );
+
+    // A NaN written into lastTurnTimestamp is falsy, which used to disable
+    // the gap check entirely for the following turn.
+    await threading.processTurn(turnAt("sess", "bad-ts", "not-a-timestamp"), []);
+
+    // Two hours after the last well-formed turn exceeds the 30-minute gap:
+    // this must fork a new thread rather than stick to the stale one.
+    const idLate = await threading.processTurn(
+      turnAt("sess", "a2", "2026-11-04T12:00:00.000Z"),
+      [],
+    );
+    assert.notEqual(idLate, idA);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a turn exactly at the epoch still seeds the gap check", async () => {
+  const { threading, cleanup } = await makeThreading();
+  try {
+    const idA = await threading.processTurn(
+      turnAt("sess", "a1", "1970-01-01T00:00:00.000Z"),
+      [],
+    );
+
+    // lastTurnTimestamp === 0 is falsy; a truthiness check treated it as
+    // "no previous turn" and skipped the gap check for the next turn.
+    const idB = await threading.processTurn(
+      turnAt("sess", "a2", "1970-01-01T02:00:00.000Z"),
+      [],
+    );
+    assert.notEqual(idB, idA);
+  } finally {
+    await cleanup();
+  }
+});

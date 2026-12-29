@@ -12,6 +12,7 @@ import {
   type HostEmbeddingProvider,
   normalizeHostEmbeddingVector,
 } from "./host-embedding-provider.js";
+import { prepareEmbeddingCosine } from "./embedding-cosine.js";
 import {
   EmbeddingIndexFileStore,
   EmbeddingIndexStorageError,
@@ -184,6 +185,8 @@ export class EmbeddingFallback {
    */
   private readonly annIndexByLoadedIndex = new WeakMap<EmbeddingIndexFile, HnswIndex>();
   private readonly annIndexDimsByLoadedIndex = new WeakMap<EmbeddingIndexFile, ReadonlySet<number>>();
+  // Updates replace vector arrays; weak keys leave evicted generations collectible.
+  private readonly indexNorms = new WeakMap<readonly number[], number>();
   /** True when the cached index came from a published generation. */
   private loadedFromDisk = false;
   private identityProbe: { stamp: string; identity: EmbeddingIndexIdentity | null } | null = null;
@@ -208,6 +211,30 @@ export class EmbeddingFallback {
 
   async isAvailable(): Promise<boolean> {
     return (await this.resolveProvider()) !== null;
+  }
+
+  /**
+   * Why the configured provider cannot use the index on disk, or null when it
+   * can. Vectors from different models are not comparable, so such an index
+   * gives no results and takes no new entries until it is removed or the
+   * configured model matches it again.
+   */
+  async indexMismatch(): Promise<string | null> {
+    const provider = await this.resolveProvider();
+    if (!provider) return null;
+    const existing = await this.incompatibleIndex(provider);
+    if (!existing || canReplaceIndexIdentity(existing, provider)) return null;
+    return `the index was built with ${existing.provider}/${existing.model}, the configured model is ${provider.type}/${provider.model}`;
+  }
+
+  /**
+   * The index on disk when no configured provider matches it, else null. Needs
+   * no network call, so callers ask before they embed anything.
+   */
+  private async incompatibleIndex(provider: ProviderConfig): Promise<EmbeddingIndexIdentity | null> {
+    const existing = await this.readIndexIdentityFromDisk();
+    if (!existing || sameIndexIdentity(existing, provider)) return null;
+    return (await this.resolveFallbackProviderForIndexIdentity(existing)) ? null : existing;
   }
 
   /**
@@ -296,17 +323,24 @@ export class EmbeddingFallback {
     const provider = await this.resolveProvider();
     if (!provider) return [];
 
-    let queryResult = await this.embedForSearch(query, provider, options);
-    if (!queryResult) return [];
-    // Effective query embedding: swapped to the disk index's provider
-    // below when the on-disk generation has a different identity. `let` so
-    // the swap reassigns; TS narrowing bound for control flow.
-    let active = queryResult;
-
     // Recall fails OPEN on index read failures (corrupt/oversized/mixed
     // generations, unreadable shard dirs): return [] without caching so a
     // later mutation still revalidates and fails closed (issue #3146).
     try {
+      const incompatible = await this.incompatibleIndex(provider);
+      if (incompatible) {
+        log.debug(
+          `embedding fallback search skipped: query provider ${provider.type}/${provider.model} does not match existing ${incompatible.provider}/${incompatible.model} index`,
+        );
+        return [];
+      }
+
+      const queryResult = await this.embedForSearch(query, provider, options);
+      if (!queryResult) return [];
+      // Effective query embedding: swapped to the disk index's provider
+      // below when the on-disk generation has a different identity. `let` so
+      // the swap reassigns; TS narrowing bound for control flow.
+      let active = queryResult;
       const diskIdentity = await this.readIndexIdentityFromDisk();
       if (diskIdentity && !sameIndexIdentity(diskIdentity, queryResult.provider)) {
         // The provider swap needs a NETWORK embed: run it OUTSIDE the
@@ -372,13 +406,14 @@ export class EmbeddingFallback {
         if (annScored !== null) return annScored;
       }
 
+      const scoreVector = prepareEmbeddingCosine(active.vector, this.indexNorms);
       const scored = ids
         .map((id) => {
           const entry = index.entries[id];
           return {
             id,
             path: entry.path,
-            score: cosineSimilarity(active.vector, entry.vector),
+            score: scoreVector(entry.vector),
           };
         })
         .filter((r) => {
@@ -414,7 +449,7 @@ export class EmbeddingFallback {
    * lazily on the first ANN-enabled query. Candidates come back oversampled
    * (ef = max(64, limit*8)), are restored to `entries` key order so score
    * ties resolve exactly like the exact scan, then rescored with the same
-   * cosineSimilarity + prefix filters. Returns null when the post-filter
+   * cosine scores and prefix filters. Returns null when the post-filter
    * candidate set is smaller than `limit` — an ANN miss may have dropped a
    * true top-k hit, so the caller falls back to the exact scan for that
    * query.
@@ -454,11 +489,12 @@ export class EmbeddingFallback {
     const candidates = ann.search(queryVector, Math.min(ids.length, ef), ef);
     // Restore index order so score ties resolve exactly like the exact scan.
     candidates.sort((a, b) => a.order - b.order);
+    const scoreVector = prepareEmbeddingCosine(queryVector, this.indexNorms);
     const scored: Array<{ id: string; path: string; score: number }> = [];
     for (const c of candidates) {
       const entry = index.entries[c.id];
       if (entry === undefined) continue;
-      const score = cosineSimilarity(queryVector, entry.vector);
+      const score = scoreVector(entry.vector);
       if (!Number.isFinite(score)) continue;
       const normalized = normalizeEntryPath(entry.path);
       if (includePrefix !== undefined && !normalized.startsWith(includePrefix)) continue;
@@ -480,6 +516,15 @@ export class EmbeddingFallback {
   async indexFile(memoryId: string, content: string, filePath: string): Promise<void> {
     const provider = await this.resolveProvider();
     if (!provider) return;
+    // An unreadable index is left to the mutation below, which records the
+    // failure and fails closed.
+    const incompatible = await this.incompatibleIndex(provider).catch(() => null);
+    if (incompatible && !canReplaceIndexIdentity(incompatible, provider)) {
+      log.debug(
+        `embedding fallback index update skipped: ${provider.type}/${provider.model} would replace existing ${incompatible.provider}/${incompatible.model} index`,
+      );
+      return;
+    }
     // Indexing is not on the write-critical path: a newly persisted memory
     // has already been written to disk by the time we reach this call. Use
     // the long "index" timeout so slow local embedding backends can still
@@ -1116,22 +1161,4 @@ function hasVectorNorm(v: readonly number[]): boolean {
     if (x !== 0) return true;
   }
   return false;
-}
-
-function cosineSimilarity(a: number[], b: number[]): number {
-  const n = Math.min(a.length, b.length);
-  if (n === 0) return 0;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < n; i++) {
-    const av = a[i] ?? 0;
-    const bv = b[i] ?? 0;
-    dot += av * bv;
-    normA += av * av;
-    normB += bv * bv;
-  }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  if (denom === 0) return 0;
-  return dot / denom;
 }

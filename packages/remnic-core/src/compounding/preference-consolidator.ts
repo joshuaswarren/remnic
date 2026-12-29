@@ -185,6 +185,52 @@ export interface PreferenceConsolidationOptions {
 }
 
 /**
+ * Whether a memory can support a preference: a preference, a correction where those are included, or a
+ * fact in preference language. {@link consolidatePreferences} uses these memories and ignores the rest.
+ */
+export function isPreferenceEvidence(
+  { content, frontmatter }: MemoryFile,
+  opts?: PreferenceConsolidationOptions,
+): boolean {
+  const { category, status, confidence } = frontmatter;
+  const isFact = category === "fact";
+  const isStated = category === "preference" || (category === "correction" && (opts?.includeCorrections ?? true));
+  if (!isFact && !isStated) return false;
+  if (status && status !== "active") return false;
+  // (confidence ?? 0) does not catch NaN - ?? only traps null/undefined - so a
+  // NaN-confidence entry passed this gate and then degraded every confidence
+  // comparison it reached (NaN is falsy, so confDiff fell through to recency
+  // and the strongest-source ordering silently became recency-only).
+  // storage.ts derives the field as parseFloat(fm.confidence ?? "0.8"), so a
+  // stored `confidence: high` arrives here as NaN while a missing line
+  // arrives as 0.8; per that file's rule ("a non-finite confidence derives
+  // the default tier, as an absent one does"), a non-finite value takes the
+  // same 0.8 default instead of dropping the memory from recall.
+  const effectiveConfidence =
+    confidence === undefined || !Number.isFinite(confidence) ? 0.8 : confidence;
+  if (effectiveConfidence < (opts?.minConfidence ?? 0.3)) return false;
+  if (isFact) return FACT_PREFERENCE_LANGUAGE_PATTERN.test(content) || FACT_USE_CONTEXT_PATTERN.test(content);
+  return Boolean(content) && content.trim().length >= 10;
+}
+
+function compareConfidenceAndRecency(a: MemoryFile, b: MemoryFile): number {
+  // Same derivation rule as storage.ts: non-finite behaves as the 0.8 default.
+  const confOf = (c: number | undefined) =>
+    c === undefined || !Number.isFinite(c) ? 0.8 : c;
+  const confDiff = confOf(b.frontmatter.confidence) - confOf(a.frontmatter.confidence);
+  if (confDiff) return confDiff;
+  const aTime = Date.parse(a.frontmatter.created);
+  const bTime = Date.parse(b.frontmatter.created);
+  const aValid = Number.isFinite(aTime);
+  const bValid = Number.isFinite(bTime);
+  return aValid && bValid ? bTime - aTime : Number(bValid) - Number(aValid);
+}
+
+function compareEvidenceKind(a: MemoryFile, b: MemoryFile): number {
+  return Number(a.frontmatter.category === "fact") - Number(b.frontmatter.category === "fact");
+}
+
+/**
  * Consolidate preference and correction memories into explicit preference statements.
  *
  * @param memories - All memories from storage
@@ -195,60 +241,27 @@ export function consolidatePreferences(
   memories: MemoryFile[],
   opts?: PreferenceConsolidationOptions,
 ): PreferenceConsolidationResult {
-  const maxPreferences = opts?.maxPreferences ?? 20;
-  const includeCorrections = opts?.includeCorrections ?? true;
-  const minConfidence = opts?.minConfidence ?? 0.3;
-
-  // Filter to preference and correction memories
-  const relevantCategories: MemoryCategory[] = includeCorrections
-    ? ["preference", "correction"]
-    : ["preference"];
-
-  const relevant = memories.filter((m) => {
-    if (!relevantCategories.includes(m.frontmatter.category)) return false;
-    if (m.frontmatter.status && m.frontmatter.status !== "active") return false;
-    if ((m.frontmatter.confidence ?? 0) < minConfidence) return false;
-    if (!m.content || m.content.trim().length < 10) return false;
-    return true;
-  });
-
-  // Also include fact memories that contain preference-like language
-  const preferenceFactMemories = memories.filter((m) => {
-    if (m.frontmatter.category !== "fact") return false;
-    if (m.frontmatter.status && m.frontmatter.status !== "active") return false;
-    if ((m.frontmatter.confidence ?? 0) < minConfidence) return false;
-    return (
-      FACT_PREFERENCE_LANGUAGE_PATTERN.test(m.content) ||
-      FACT_USE_CONTEXT_PATTERN.test(m.content)
-    );
-  });
-
-  const allRelevant = [...relevant, ...preferenceFactMemories];
-
-  if (allRelevant.length === 0) {
-    return { preferences: [], recallSection: null };
+  const maxPreferences = Math.trunc(opts?.maxPreferences ?? 20);
+  if (!(maxPreferences > 0)) return { preferences: [], recallSection: null };
+  const bestByText = new Map<string, MemoryFile>();
+  for (const memory of memories) {
+    if (!isPreferenceEvidence(memory, opts)) continue;
+    // The end of a preference can name a different subject or context.
+    const key = memory.content.trim().toLowerCase();
+    const incumbent = bestByText.get(key);
+    if (incumbent &&
+      (compareEvidenceKind(memory, incumbent) || compareConfidenceAndRecency(memory, incumbent)) >= 0) continue;
+    bestByText.set(key, memory);
   }
 
-  // Deduplicate by content similarity
-  const seen = new Set<string>();
-  const deduped = allRelevant.filter((m) => {
-    const key = m.content.trim().toLowerCase().slice(0, 80);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  // Sort by confidence (descending), then recency
-  deduped.sort((a, b) => {
-    const confDiff = (b.frontmatter.confidence ?? 0) - (a.frontmatter.confidence ?? 0);
-    if (confDiff !== 0) return confDiff;
-    return b.frontmatter.created.localeCompare(a.frontmatter.created);
-  });
+  const deduped = [...bestByText.values()].sort(
+    (a, b) => compareConfidenceAndRecency(a, b) || compareEvidenceKind(a, b),
+  );
 
   // Synthesize preference statements
   const preferences: ConsolidatedPreference[] = [];
 
-  for (const mem of deduped.slice(0, maxPreferences * 2)) {
+  for (const mem of deduped) {
     const content = mem.content.trim();
     const hasDoubleNegatedAversion = DOUBLE_NEGATED_AVERSION_PATTERN.test(content);
     const hasWithdrawnPreference = WITHDRAWN_PREFERENCE_PATTERN.test(content);
@@ -288,22 +301,17 @@ export function consolidatePreferences(
       statement,
       sourceIds: [mem.frontmatter.id],
       category: mem.frontmatter.category,
-      confidence: mem.frontmatter.confidence ?? 0.7,
+      confidence:
+        mem.frontmatter.confidence !== undefined && Number.isFinite(mem.frontmatter.confidence)
+          ? mem.frontmatter.confidence
+          : 0.7,
       keywords,
     });
+    if (preferences.length === maxPreferences) break;
   }
 
-  // Limit to maxPreferences
-  const finalPreferences = preferences.slice(0, maxPreferences);
-
-  if (finalPreferences.length === 0) {
-    return { preferences: [], recallSection: null };
-  }
-
-  // Build recall section
-  const recallSection = buildPreferenceRecallSection(finalPreferences);
-
-  return { preferences: finalPreferences, recallSection };
+  if (preferences.length === 0) return { preferences, recallSection: null };
+  return { preferences, recallSection: buildPreferenceRecallSection(preferences) };
 }
 
 /**

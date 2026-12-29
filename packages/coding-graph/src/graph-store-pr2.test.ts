@@ -20,12 +20,14 @@
  * dead-code exclusion fails the corresponding test.
  */
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { openBetterSqlite3 } from "@remnic/core/runtime/better-sqlite";
+import type BetterSqlite3 from "better-sqlite3";
 
 import {
   DEAD_CODE_EXCLUSION,
@@ -551,6 +553,72 @@ test("traverse: malformed edgeTypes (non-array or non-string element) rejected w
   }
 });
 
+// A wide trace finds many nodes, but the per-node lookup is one statement:
+// SQLite must compile it once, not once per node (issue #4046). The patch
+// counts prepare() calls carrying the node+file JOIN on the shared ctor the
+// store also resolves — the same .pnpm module instance reaches both.
+test("traverse: node lookup is compiled once however many nodes a trace finds (issue #4046)", async () => {
+  const fanFile: StoreFileIR = {
+    path: "src/fan.ts",
+    language: "typescript",
+    contentHash: "h-fan",
+    symbols: [
+      sym("fan.root", "root", 0, 10),
+      sym("fan.n1", "n1", 10, 20),
+      sym("fan.n2", "n2", 20, 30),
+      sym("fan.n3", "n3", 30, 40),
+      sym("fan.n4", "n4", 40, 50),
+      sym("fan.n5", "n5", 50, 60),
+    ],
+    edges: [
+      edge("fan.root", "fan.n1"),
+      edge("fan.root", "fan.n2"),
+      edge("fan.root", "fan.n3"),
+      edge("fan.root", "fan.n4"),
+      edge("fan.n1", "fan.n5"),
+    ],
+  };
+  const { store, dir } = await tempStore();
+  const require = createRequire(import.meta.url);
+  // SAFETY: better-sqlite3 is CJS and exports its Database constructor as the
+  // whole module; createRequire returns `any`, so the assertion only names the
+  // module's documented export shape — no narrowing of untrusted input.
+  const Database = require("better-sqlite3") as typeof BetterSqlite3;
+  const originalPrepare = Database.prototype.prepare;
+  let nodeLookups = 0;
+  try {
+    const r = await store.upsertFileBatch([fanFile]);
+    assert.equal(r.ok, true);
+
+    nodeLookups = 0;
+    // SAFETY: prepare is generic over bind parameters and result, which the
+    // non-generic counting wrapper cannot name; the assertion restores the
+    // documented signature the wrapper already honors — no narrowing.
+    const countingPrepare = function (this: BetterSqlite3.Database, sql: string) {
+      if (sql.includes("JOIN files")) {
+        nodeLookups += 1;
+      }
+      return originalPrepare.call(this, sql);
+    } as typeof originalPrepare;
+    Database.prototype.prepare = countingPrepare;
+    try {
+      const out = store.traverse({ start: "fan.root", maxDepth: 3 });
+      assert.equal(out.ok, true);
+      if (!out.ok) throw new Error("expected ok");
+      assert.deepEqual(
+        out.hits.map((h) => h.qualifiedName).sort(),
+        ["fan.n1", "fan.n2", "fan.n3", "fan.n4", "fan.n5", "fan.root"],
+      );
+    } finally {
+      Database.prototype.prepare = originalPrepare;
+    }
+    assert.equal(nodeLookups, 1);
+  } finally {
+    Database.prototype.prepare = originalPrepare;
+    await dispose(store, dir);
+  }
+});
+
 // ──────────────────────────────────────────────────────────────────────────
 // traversePaths(): path-enumerating traversal (issue #1650). Unlike
 // traverse()'s BFS (one hit per node at shortest depth), this primitive
@@ -820,6 +888,37 @@ test("traversePaths: malformed minHops rejected with 'invalid_query'", async () 
       if (out.ok) throw new Error("expected failure");
       assert.equal(out.code, "invalid_query");
     }
+  } finally {
+    await dispose(store, dir);
+  }
+});
+
+test("traversePaths: minHops above maxHops is rejected, not an empty result", async () => {
+  const { store, dir } = await tempStore();
+  try {
+    const r = await store.upsertFileBatch([multiPathFile]);
+    assert.equal(r.ok, true);
+    // `*4..3` can match no path; the Cypher parser refuses it at parse time,
+    // and the store must refuse it too instead of answering ok + no hits.
+    const out = store.traversePaths({ start: "mp.a", minHops: 4, maxHops: 3 });
+    assert.equal(out.ok, false, "minHops > maxHops should fail");
+    if (out.ok) throw new Error("expected failure");
+    assert.equal(out.code, "invalid_query");
+    // The boundary itself stays valid: equal bounds mean an exact hop count.
+    const exact = store.traversePaths({ start: "mp.a", minHops: 2, maxHops: 2 });
+    assert.equal(exact.ok, true, "minHops === maxHops is the *N form");
+    // Only an EXPLICIT minHops contradicts: the implicit default 1 keeps
+    // `maxHops: 0` on its documented ok-with-no-hits contract.
+    const zeroImplicit = store.traversePaths({ start: "mp.a", maxHops: 0 });
+    assert.equal(zeroImplicit.ok, true, "implicit min 1 vs maxHops 0 is not contradictory");
+    if (!zeroImplicit.ok) throw new Error("expected ok");
+    assert.deepEqual(zeroImplicit.hits, []);
+    const zeroExplicit = store.traversePaths({
+      start: "mp.a", minHops: 1, maxHops: 0,
+    });
+    assert.equal(zeroExplicit.ok, false, "explicit 1..0 is contradictory");
+    if (zeroExplicit.ok) throw new Error("expected failure");
+    assert.equal(zeroExplicit.code, "invalid_query");
   } finally {
     await dispose(store, dir);
   }

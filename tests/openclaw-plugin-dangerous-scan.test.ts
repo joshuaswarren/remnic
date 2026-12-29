@@ -128,8 +128,8 @@ function scanOpenClawCriticalFindings(rootDir: string): Finding[] {
 
 test("@remnic/plugin-openclaw package has no OpenClaw dangerous-code critical findings", () => {
   const build = spawnSync(
-    process.platform === "win32" ? "pnpm.cmd" : "pnpm",
-    ["--filter", "@remnic/plugin-openclaw", "build"],
+    process.execPath,
+    [path.join(ROOT, "scripts", "pnpm.mjs"), "--filter", "@remnic/plugin-openclaw", "build"],
     {
       cwd: ROOT,
       encoding: "utf8",

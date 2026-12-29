@@ -122,6 +122,24 @@ export interface ContentHashPathEntry {
 }
 
 /**
+ * The changes other callers made to a {@link ContentHashIndex} while a scan of
+ * the corpus was paused. For each hash only its latest change is kept: a hash
+ * is in at most one of `added` and `removed`, and in at most one of
+ * `factAdded` and `factRemoved`. Changes the scan itself makes through
+ * `addFromCorpusScan` are not recorded.
+ */
+export class ContentHashDeltaWatch {
+  /** Shared-index hashes whose latest change is an add. */
+  readonly added = new Set<string>();
+  /** Shared-index hashes whose latest change is a removal. */
+  readonly removed = new Set<string>();
+  /** Fact-only hashes whose latest change is an add. */
+  readonly factAdded = new Set<string>();
+  /** Fact-only hashes whose latest change is a removal. */
+  readonly factRemoved = new Set<string>();
+}
+
+/**
  * Content-hash dedup index for facts.
  * Normalizes content (lowercase, strip punctuation, collapse whitespace),
  * computes SHA-256, and stores hashes in a line-delimited file.
@@ -143,6 +161,12 @@ export class ContentHashIndex {
    * must not evict an active fact's fact-only membership).
    */
   private factHashes: Set<string> = new Set();
+  /** Scans that are running now and want to know what changes under them. */
+  private readonly deltaWatches = new Set<ContentHashDeltaWatch>();
+  /** How often `clear()` ran, which is once per rebuild from the corpus. */
+  private rebuilds = 0;
+  /** How many hashes callers added or removed. What a rebuild reads from the corpus does not count. */
+  private changes = 0;
   private dirty = false;
   /** True when load() found the pre-Unicode, markerless on-disk format. */
   private formatMigrationRequired = false;
@@ -229,6 +253,21 @@ export class ContentHashIndex {
     // The loaded set now reflects the on-disk file — baseline the fingerprint so
     // a later peer write is detectable (PR #2016 review).
     await this.captureSyncedFingerprint();
+  }
+
+  /**
+   * Fill this new index with what `other`, an index of the same file, holds, as if both had read it from
+   * the same corpus. False, and nothing is copied, when `other` has changes that are not on disk yet.
+   *
+   * @internal Only called from fact-hash-index-handover.ts, which checks that `other` is current.
+   */
+  copyFrom(other: ContentHashIndex): boolean {
+    if (other.filePath !== this.filePath || other.dirty) return false;
+    this.hashes = new Set(other.hashes);
+    this.factHashes = new Set(other.factHashes);
+    this.formatMigrationRequired = other.formatMigrationRequired;
+    this.lastSyncedFingerprint = other.lastSyncedFingerprint;
+    return true;
   }
 
   /** Cheap `stat` of the durable index file; null when it does not exist yet. */
@@ -318,6 +357,7 @@ export class ContentHashIndex {
   /** Add content hash to the index. */
   add(content: string): void {
     const hash = ContentHashIndex.computeHash(content);
+    this.noteSharedChange(hash, true);
     // A re-add supersedes a pending removal of the same hash (round 8 thread 3).
     this.removed.delete(hash);
     // Record OUR durable delta even when the local snapshot already holds the
@@ -337,8 +377,26 @@ export class ContentHashIndex {
     return this.hashes.size;
   }
 
+  /**
+   * Changes when a rebuild from the corpus starts. A scan that pauses compares
+   * it before and after: a rebuild in between worked from a newer list of
+   * memories than the scan did.
+   */
+  get rebuildGeneration(): number {
+    return this.rebuilds;
+  }
+
+  /**
+   * Moves with every hash that a caller adds or removes, saved or not. While it stands still, the index
+   * holds what its last rebuild read from the corpus and nothing else.
+   */
+  get changeCount(): number {
+    return this.changes;
+  }
+
   /** Clear all loaded hashes so the next save rewrites the index from scratch. */
   clear(): void {
+    this.rebuilds += 1;
     if (this.hashes.size > 0) {
       this.hashes.clear();
     }
@@ -702,9 +760,63 @@ export class ContentHashIndex {
     resolve?.();
   }
 
+  /**
+   * Start recording what other callers change. A scan of the corpus that
+   * pauses between memories works from a list read earlier, so a change that
+   * lands in a pause is newer than that list. The scan reads the watch to let
+   * such a change win, as it did when the scan ran without a pause and the
+   * change could only land after it. Pass the watch to `unwatchDeltas` when
+   * the scan ends, also when it throws.
+   */
+  watchDeltas(): ContentHashDeltaWatch {
+    const watch = new ContentHashDeltaWatch();
+    this.deltaWatches.add(watch);
+    return watch;
+  }
+
+  /** Stop recording into `watch`. */
+  unwatchDeltas(watch: ContentHashDeltaWatch): void {
+    this.deltaWatches.delete(watch);
+  }
+
+  private noteSharedChange(hash: string, added: boolean): void {
+    this.changes += 1;
+    for (const watch of this.deltaWatches) {
+      (added ? watch.removed : watch.added).delete(hash);
+      (added ? watch.added : watch.removed).add(hash);
+    }
+  }
+
+  private noteFactChange(hash: string, added: boolean): void {
+    this.changes += 1;
+    for (const watch of this.deltaWatches) {
+      (added ? watch.factRemoved : watch.factAdded).delete(hash);
+      (added ? watch.factAdded : watch.factRemoved).add(hash);
+    }
+  }
+
+  /**
+   * Register a hash found by a corpus rebuild that pauses between memories.
+   * `fact` also registers it in the fact-only partition. A hash that another
+   * caller removed since `watch` began stays removed, in the shared index and
+   * in the fact-only partition separately.
+   *
+   * @internal Only called from `addCorpusHashesToIndex` in fact-hash-corpus-scan.ts.
+   */
+  addFromCorpusScan(hash: string, fact: boolean, watch: ContentHashDeltaWatch): void {
+    if (!watch.removed.has(hash)) {
+      this.removed.delete(hash);
+      this.hashes.add(hash);
+      this.added.add(hash);
+      this.dirty = true;
+    }
+    if (fact && !watch.factRemoved.has(hash)) this.factHashes.add(hash);
+  }
+
   /** Remove a hash from the index (used when archiving/deleting). */
   remove(content: string): void {
     const hash = ContentHashIndex.computeHash(content);
+    this.noteSharedChange(hash, false);
     // Record the removal (round 8 thread 3) even when the hash is not in our
     // in-memory set — a reconciling save must still drop it from the latest
     // on-disk state. A removal supersedes a pending add. Always mark dirty.
@@ -722,6 +834,7 @@ export class ContentHashIndex {
    * entry.
    */
   removeByHash(hash: string): void {
+    this.noteSharedChange(hash, false);
     this.added.delete(hash);
     this.removed.add(hash);
     this.hashes.delete(hash);
@@ -738,6 +851,7 @@ export class ContentHashIndex {
    * Not part of the public API — prefer `add(content)` for external callers.
    */
   addByHash(hash: string): void {
+    this.noteSharedChange(hash, true);
     // A re-add supersedes a pending removal of the same hash.
     this.removed.delete(hash);
     // Record OUR durable delta even when the local snapshot already holds the
@@ -768,6 +882,7 @@ export class ContentHashIndex {
   /** Register a pre-computed fact hash in both the shared index and the fact-only partition. */
   addFactByHash(hash: string): void {
     this.addByHash(hash);
+    this.noteFactChange(hash, true);
     this.factHashes.add(hash);
   }
 
@@ -788,6 +903,7 @@ export class ContentHashIndex {
    * fact's own lifecycle (supersede/archive/promotion).
    */
   removeFactByHash(hash: string): void {
+    this.noteFactChange(hash, false);
     this.factHashes.delete(hash);
   }
 

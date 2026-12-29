@@ -4266,7 +4266,8 @@ test("active rewrites serialize the target path across their read and write", as
     let pauseRead = true;
     storageWithOverrides.readMemoryByPath = async (filePath) => {
       const current = await originalRead(filePath);
-      if (pauseRead && filePath === targetMemory.path) {
+      // Pause the read under the lock, not the lookup by id before it.
+      if (pauseRead && storageIdentities.length > 0 && filePath === targetMemory.path) {
         pauseRead = false;
         readPaused.resolve();
         await releaseRead.promise;

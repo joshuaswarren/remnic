@@ -2,9 +2,14 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { log } from "./logger.js";
+import { writeJsonFileAtomic } from "./json-store.js";
+import { mapInBatches } from "./map-in-batches.js";
+import { isRecord, optionalString } from "./store-contract.js";
+import { compileGlobs, listMarkdownFiles, matchesCompiledGlobs, readWorkspaceFileRevision, resolveFileCandidates } from "./native-knowledge-file-walk.js";
 import type {
   NativeKnowledgeConfig,
   NativeKnowledgeObsidianVaultConfig,
+  NativeKnowledgeOpenClawWorkspaceConfig,
 } from "./types.js";
 
 export type NativeKnowledgeChunk = {
@@ -95,6 +100,7 @@ interface OpenClawWorkspaceFileState {
   agent?: string;
   sourceHash: string;
   syncConfigHash: string;
+  fileStamp?: string;
   mtimeMs: number;
   deleted: boolean;
   deletedAt?: string;
@@ -104,6 +110,7 @@ interface OpenClawWorkspaceFileState {
 interface OpenClawWorkspaceSyncState {
   version: 1;
   updatedAt: string;
+  configKey?: string;
   files: Record<string, OpenClawWorkspaceFileState>;
 }
 
@@ -145,10 +152,6 @@ const PERSISTED_NATIVE_KNOWLEDGE_STATE_FILES = new Set([
 
 function normalizeText(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-}
-
-function tokenize(value: string): string[] {
-  return normalizeText(value).split(/\s+/).filter((token) => token.length >= 2);
 }
 
 function uniqueSorted(values: string[]): string[] {
@@ -538,121 +541,6 @@ function parseFrontmatterList(value: string | string[] | undefined): string[] {
   return [];
 }
 
-function toPosixRelative(rootDir: string, filePath: string): string {
-  return path.relative(rootDir, filePath).split(path.sep).join("/");
-}
-
-function globToRegExp(glob: string): RegExp {
-  let regex = "^";
-  for (let index = 0; index < glob.length; index += 1) {
-    const char = glob[index]!;
-    const next = glob[index + 1];
-    if (char === "*") {
-      if (next === "*") {
-        if (glob[index + 2] === "/") {
-          regex += "(?:.*/)?";
-          index += 2;
-        } else {
-          regex += ".*";
-          index += 1;
-        }
-      } else {
-        regex += "[^/]*";
-      }
-      continue;
-    }
-    if (char === "?") {
-      regex += ".";
-      continue;
-    }
-    if (char === "/") {
-      regex += "/";
-      continue;
-    }
-    regex += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  }
-  regex += "$";
-  return new RegExp(regex);
-}
-
-function compileGlobs(patterns: string[]): RegExp[] {
-  return patterns.map((pattern) => globToRegExp(pattern));
-}
-
-function matchesCompiledGlobs(notePath: string, patterns: RegExp[]): boolean {
-  if (patterns.length === 0) return false;
-  return patterns.some((pattern) => pattern.test(notePath));
-}
-
-async function listMarkdownFiles(rootDir: string): Promise<string[] | null> {
-  const results: string[] = [];
-  async function walk(currentDir: string): Promise<void> {
-    const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      const fullPath = path.join(currentDir, entry.name);
-      if (entry.isDirectory()) {
-        await walk(fullPath);
-        continue;
-      }
-      if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
-      results.push(toPosixRelative(rootDir, fullPath));
-    }
-  }
-  const rootInfo = await stat(rootDir).catch(() => null);
-  if (!rootInfo?.isDirectory()) return null;
-  await walk(rootDir);
-  return results.sort();
-}
-
-function resolveFileCandidates(options: {
-  listedFiles: string[];
-  bootstrapFiles: string[];
-  handoffGlobs: string[];
-  dailySummaryGlobs: string[];
-  automationNoteGlobs: string[];
-  workspaceDocGlobs: string[];
-  excludeGlobs: string[];
-}): Array<{
-  sourcePath: string;
-  sourceKind: "bootstrap_doc" | "handoff" | "daily_summary" | "automation_note" | "workspace_doc";
-}> {
-  const out = new Map<string, "bootstrap_doc" | "handoff" | "daily_summary" | "automation_note" | "workspace_doc">();
-  const excludes = compileGlobs(options.excludeGlobs);
-  const handoff = compileGlobs(options.handoffGlobs);
-  const dailySummary = compileGlobs(options.dailySummaryGlobs);
-  const automation = compileGlobs(options.automationNoteGlobs);
-  const workspaceDocs = compileGlobs(options.workspaceDocGlobs);
-  const listedFiles = new Set(options.listedFiles.map((value) => value.replace(/\\/g, "/")));
-
-  for (const file of options.bootstrapFiles.map((value) => value.replace(/\\/g, "/"))) {
-    if (listedFiles.has(file) && !matchesCompiledGlobs(file, excludes)) out.set(file, "bootstrap_doc");
-  }
-
-  for (const sourcePath of listedFiles) {
-    if (matchesCompiledGlobs(sourcePath, excludes)) continue;
-    if (out.has(sourcePath)) continue;
-    if (matchesCompiledGlobs(sourcePath, handoff)) {
-      out.set(sourcePath, "handoff");
-      continue;
-    }
-    if (matchesCompiledGlobs(sourcePath, dailySummary)) {
-      out.set(sourcePath, "daily_summary");
-      continue;
-    }
-    if (matchesCompiledGlobs(sourcePath, automation)) {
-      out.set(sourcePath, "automation_note");
-      continue;
-    }
-    if (matchesCompiledGlobs(sourcePath, workspaceDocs)) {
-      out.set(sourcePath, "workspace_doc");
-    }
-  }
-
-  return [...out.entries()]
-    .map(([sourcePath, sourceKind]) => ({ sourcePath, sourceKind }))
-    .sort((left, right) => left.sourcePath.localeCompare(right.sourcePath));
-}
-
 export function resolveNativeKnowledgeStatePath(memoryDir: string, config: NativeKnowledgeConfig): string {
   return path.join(memoryDir, config.stateDir, "obsidian-sync.json");
 }
@@ -686,27 +574,18 @@ async function loadSyncState(memoryDir: string, config: NativeKnowledgeConfig): 
   }
 }
 
-async function loadOpenClawWorkspaceState(
-  memoryDir: string,
-  config: NativeKnowledgeConfig,
-): Promise<OpenClawWorkspaceSyncState> {
-  const statePath = resolveOpenClawWorkspaceStatePath(memoryDir, config);
+async function loadOpenClawWorkspaceState(statePath: string): Promise<OpenClawWorkspaceSyncState | null> {
   try {
     const raw = JSON.parse(await readFile(statePath, "utf-8")) as Partial<OpenClawWorkspaceSyncState>;
-    if (raw.version !== 1 || typeof raw.files !== "object" || !raw.files) {
-      throw new Error("invalid openclaw workspace native knowledge state");
-    }
+    if (raw.version !== 1 || !isRecord(raw.files)) return null;
     return {
       version: 1,
       updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date(0).toISOString(),
-      files: raw.files as Record<string, OpenClawWorkspaceFileState>,
+      configKey: raw.configKey,
+      files: raw.files,
     };
   } catch {
-    return {
-      version: 1,
-      updatedAt: new Date(0).toISOString(),
-      files: {},
-    };
+    return null;
   }
 }
 
@@ -1314,40 +1193,103 @@ export async function loadPersistedNativeKnowledgeChunks(options: {
   return dedupeNativeKnowledgeChunks(chunks);
 }
 
-export async function syncOpenClawWorkspaceArtifacts(options: {
-  workspaceDir: string;
-  memoryDir: string;
-  config: NativeKnowledgeConfig;
-}): Promise<{
+interface OpenClawWorkspaceSyncResult {
   statePath: string;
   touchedFiles: number;
   deletedFiles: number;
   chunkCount: number;
   activeChunks: NativeKnowledgeChunk[];
-}> {
+}
+
+const openclawBackgroundSync = new Map<string, {
+  configKey: string;
+  result: Promise<OpenClawWorkspaceSyncResult>;
+}>();
+
+function workspaceSnapshotResult(statePath: string, activeChunks: NativeKnowledgeChunk[] = []): OpenClawWorkspaceSyncResult {
+  return { statePath, touchedFiles: 0, deletedFiles: 0, chunkCount: activeChunks.length, activeChunks };
+}
+
+export async function syncOpenClawWorkspaceArtifacts(options: {
+  workspaceDir: string;
+  memoryDir: string;
+  config: NativeKnowledgeConfig;
+  /** Recall waits for the initial sync, then serves snapshots and refreshes stale ones in the background. */
+  mode?: "sync" | "recall";
+  recallNamespaces?: string[];
+  defaultNamespace?: string;
+}): Promise<OpenClawWorkspaceSyncResult> {
   const adapter = options.config.openclawWorkspace;
   const statePath = resolveOpenClawWorkspaceStatePath(options.memoryDir, options.config);
-  if (!adapter?.enabled) {
-    return { statePath, touchedFiles: 0, deletedFiles: 0, chunkCount: 0, activeChunks: [] };
+  if (!adapter?.enabled) return workspaceSnapshotResult(statePath);
+
+  // A snapshot made under different exclusions or sharing rules must not serve recall.
+  const { refreshAfterMs, ...indexConfig } = adapter;
+  const configKey = createHash("sha256")
+    .update(JSON.stringify([path.resolve(options.workspaceDir), options.config.maxChunkChars, indexConfig]))
+    .digest("hex");
+  const state = await loadOpenClawWorkspaceState(statePath);
+  const snapshot = options.mode === "recall" && state?.configKey === configKey ? state : undefined;
+  if (snapshot) {
+    const maxAge = refreshAfterMs !== undefined && Number.isFinite(refreshAfterMs) && refreshAfterMs >= 0
+      ? refreshAfterMs
+      : 60_000;
+    const visible = Object.values(snapshot.files).filter((file) => !file.deleted &&
+      isChunkAllowedForRecall(file, options.recallNamespaces, options.defaultNamespace ?? "default"));
+    const revisions = await mapInBatches(visible, (file) =>
+      readWorkspaceFileRevision(path.join(options.workspaceDir, file.sourcePath)));
+    const activeChunks: NativeKnowledgeChunk[] = [];
+    let changed = false;
+    for (const [i, file] of visible.entries()) {
+      const revision = revisions[i];
+      // Content and its grant must come from the same revision. Do not attach
+      // a new namespace/privacy class to bytes saved under an older policy.
+      if (!revision || revision.stamp !== file.fileStamp) changed = true;
+      else activeChunks.push(...file.chunks);
+    }
+    const isFresh = Date.now() - Date.parse(snapshot.updatedAt) < maxAge;
+    if (changed || !isFresh) {
+      void runOpenClawWorkspaceSync(statePath, configKey, () =>
+        refreshOpenClawWorkspaceArtifacts(options, statePath, adapter, configKey, state))
+        .catch((error) => log.warn(`native knowledge: openclaw workspace background refresh failed: ${String(error)}`));
+    }
+    return workspaceSnapshotResult(statePath, activeChunks);
   }
 
-  const previousState = await loadOpenClawWorkspaceState(options.memoryDir, options.config);
-  const listedFiles = await listMarkdownFiles(options.workspaceDir);
-  if (listedFiles === null) {
-    return {
-      statePath,
-      touchedFiles: 0,
-      deletedFiles: 0,
-      chunkCount: Object.values(previousState.files)
-        .filter((file) => !file.deleted)
-        .reduce((total, file) => total + file.chunks.length, 0),
-      activeChunks: loadActiveOpenClawWorkspaceChunks({
-        state: previousState,
-        defaultNamespace: "default",
-      }),
-    };
-  }
+  return runOpenClawWorkspaceSync(statePath, configKey, () =>
+    refreshOpenClawWorkspaceArtifacts(options, statePath, adapter, configKey, state));
+}
 
+function runOpenClawWorkspaceSync(
+  statePath: string,
+  configKey: string,
+  refresh: () => Promise<OpenClawWorkspaceSyncResult>,
+): Promise<OpenClawWorkspaceSyncResult> {
+  const key = path.resolve(statePath);
+  const pending = openclawBackgroundSync.get(key);
+  if (pending?.configKey === configKey) return pending.result;
+
+  // Different configs sharing the same output file must not race or reuse each other's chunks.
+  const result: Promise<OpenClawWorkspaceSyncResult> =
+    (pending ? pending.result.then(refresh, refresh) : refresh()).finally(() => {
+      if (openclawBackgroundSync.get(key)?.result === result) openclawBackgroundSync.delete(key);
+    });
+  openclawBackgroundSync.set(key, { configKey, result });
+  return result;
+}
+
+async function refreshOpenClawWorkspaceArtifacts(
+  options: { workspaceDir: string; config: NativeKnowledgeConfig },
+  statePath: string,
+  adapter: NativeKnowledgeOpenClawWorkspaceConfig,
+  configKey: string,
+  previousState: OpenClawWorkspaceSyncState | null,
+): Promise<OpenClawWorkspaceSyncResult> {
+  const allExcludes = compileGlobs(adapter.excludeGlobs);
+  const listedFiles = await listMarkdownFiles(options.workspaceDir, adapter);
+  if (listedFiles === null) return workspaceSnapshotResult(statePath);
+
+  const previousFiles = previousState?.files ?? {};
   const candidates = resolveFileCandidates({
     listedFiles,
     bootstrapFiles: adapter.bootstrapFiles,
@@ -1355,7 +1297,7 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
     dailySummaryGlobs: adapter.dailySummaryGlobs,
     automationNoteGlobs: adapter.automationNoteGlobs,
     workspaceDocGlobs: adapter.workspaceDocGlobs,
-    excludeGlobs: adapter.excludeGlobs,
+    excludes: allExcludes,
   });
   const nextFiles: Record<string, OpenClawWorkspaceFileState> = {};
   const seen = new Set<string>();
@@ -1364,10 +1306,10 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
 
   for (const candidate of candidates) {
     const absPath = path.join(options.workspaceDir, candidate.sourcePath);
+    const info = await readWorkspaceFileRevision(absPath);
+    if (!info) continue;
     const content = await readFile(absPath, "utf-8").catch(() => null);
-    if (content === null) continue;
-    const info = await stat(absPath).catch(() => null);
-    if (!info?.isFile()) continue;
+    if (content === null || (await readWorkspaceFileRevision(absPath))?.stamp !== info.stamp) continue;
 
     const sourceHash = createHash("sha256").update(content).digest("hex");
     const parsed = parseFrontmatter(content);
@@ -1384,7 +1326,7 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
         metadata,
       }))
       .digest("hex");
-    const previous = previousState.files[candidate.sourcePath];
+    const previous = previousFiles[candidate.sourcePath];
     if (
       previous &&
       previous.deleted !== true &&
@@ -1394,6 +1336,7 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
     ) {
       nextFiles[candidate.sourcePath] = {
         ...previous,
+        fileStamp: info.stamp,
         deleted: false,
         deletedAt: undefined,
       };
@@ -1425,6 +1368,7 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
       agent: metadata.agent,
       sourceHash,
       syncConfigHash,
+      fileStamp: info.stamp,
       mtimeMs: info.mtimeMs,
       deleted: false,
       chunks,
@@ -1433,7 +1377,7 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
     seen.add(candidate.sourcePath);
   }
 
-  for (const [sourcePath, previous] of Object.entries(previousState.files)) {
+  for (const [sourcePath, previous] of Object.entries(previousFiles)) {
     if (seen.has(sourcePath)) continue;
     nextFiles[sourcePath] = {
       ...previous,
@@ -1447,6 +1391,7 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
   const nextState: OpenClawWorkspaceSyncState = {
     version: 1,
     updatedAt: new Date().toISOString(),
+    configKey,
     files: nextFiles,
   };
   const activeChunks = loadActiveOpenClawWorkspaceChunks({
@@ -1455,8 +1400,7 @@ export async function syncOpenClawWorkspaceArtifacts(options: {
   });
   const chunkCount = activeChunks.length;
   try {
-    await mkdir(path.dirname(statePath), { recursive: true });
-    await writeFile(statePath, `${JSON.stringify(nextState, null, 2)}\n`, "utf-8");
+    await writeJsonFileAtomic(statePath, nextState);
   } catch (error) {
     log.warn(`native knowledge: failed to persist openclaw workspace sync state (fail-open): ${String(error)}`);
   }
@@ -1693,10 +1637,14 @@ export async function collectNativeKnowledgeChunks(options: {
 
   if (options.memoryDir && options.config.openclawWorkspace?.enabled) {
     throwIfNativeKnowledgeAborted(options.abortSignal);
+    // Serve only unchanged documents from the snapshot while refresh runs.
     const syncResult = await syncOpenClawWorkspaceArtifacts({
       workspaceDir: options.workspaceDir,
       memoryDir: options.memoryDir,
       config: options.config,
+      mode: "recall",
+      recallNamespaces: options.recallNamespaces,
+      defaultNamespace: options.defaultNamespace,
     });
     chunks.push(
       ...syncResult.activeChunks.filter((chunk) =>
@@ -1734,35 +1682,53 @@ export function searchNativeKnowledge(options: {
   maxResults: number;
 }): NativeKnowledgeSearchResult[] {
   const normalizedQuery = normalizeText(options.query);
-  const queryTokens = new Set(tokenize(options.query));
+  // `normalizeText` output is space-separated with no whitespace runs, so
+  // splitting on " " yields the same tokens as the previous `split(/\s+/)`.
+  const queryTokens = new Set(normalizedQuery.split(" ").filter((token) => token.length >= 2));
   if (!normalizedQuery || queryTokens.size === 0 || options.maxResults <= 0) return [];
+  // Space-delimited needles: a query token is present in a chunk when the
+  // padded chunk text contains " <token> ", which is the same test the
+  // previous per-chunk token set answered — without splitting and hashing
+  // every token of every chunk.
+  const queryNeedles = Array.from(queryTokens, (token) => ` ${token} `);
   const temporalQuery = /\b(today|yesterday|recent|latest|current|next|handoff|summary)\b/i.test(options.query);
   const now = Date.now();
 
   return options.chunks
     .map((chunk) => {
-      const metadataText = [
-        chunk.title,
-        chunk.content,
-        chunk.sourcePath,
-        chunk.notePath,
-        chunk.derivedDate,
-        chunk.sessionKey,
-        chunk.workflowKey,
-        chunk.author,
-        chunk.agent,
-        ...(chunk.tags ?? []),
-        ...(chunk.aliases ?? []),
-        ...(chunk.wikilinks ?? []),
-        ...(chunk.backlinks ?? []),
-      ]
-        .filter((value): value is string => typeof value === "string" && value.length > 0)
-        .join("\n");
-      const normalizedContent = normalizeText(metadataText);
-      const contentTokens = new Set(tokenize(normalizedContent));
+      // One normalization pass per field. The previous code joined the raw
+      // fields, normalized the joined text, normalized it a second time inside
+      // `tokenize`, then normalized seven metadata fields a third time for the
+      // boost. `normalizeText` is idempotent and its output is space-separated
+      // with no whitespace runs, so the joined normalized fields reproduce the
+      // previous normalized text exactly.
+      const normalizedFields: string[] = [];
+      const normalizeField = (value: string | undefined): string => {
+        const decoded = optionalString(value);
+        if (decoded === undefined) return "";
+        const normalized = normalizeText(decoded);
+        if (normalized.length > 0) normalizedFields.push(normalized);
+        return normalized;
+      };
+      normalizeField(chunk.title);
+      normalizeField(chunk.content);
+      normalizeField(chunk.sourcePath);
+      normalizeField(chunk.notePath);
+      const normalizedDerivedDate = normalizeField(chunk.derivedDate);
+      const normalizedSessionKey = normalizeField(chunk.sessionKey);
+      const normalizedWorkflowKey = normalizeField(chunk.workflowKey);
+      const normalizedAuthor = normalizeField(chunk.author);
+      const normalizedAgent = normalizeField(chunk.agent);
+      const normalizedTags = (chunk.tags ?? []).map(normalizeField);
+      const normalizedAliases = (chunk.aliases ?? []).map(normalizeField);
+      for (const wikilink of chunk.wikilinks ?? []) normalizeField(wikilink);
+      for (const backlink of chunk.backlinks ?? []) normalizeField(backlink);
+
+      const normalizedContent = normalizedFields.join(" ");
+      const paddedContent = ` ${normalizedContent} `;
       let overlap = 0;
-      for (const token of queryTokens) {
-        if (contentTokens.has(token)) overlap += 1;
+      for (const needle of queryNeedles) {
+        if (paddedContent.includes(needle)) overlap += 1;
       }
       if (overlap === 0 && !normalizedContent.includes(normalizedQuery)) return null;
       const kindBoost =
@@ -1781,13 +1747,13 @@ export function searchNativeKnowledge(options: {
                     : 0.05;
       const phraseBoost = normalizedContent.includes(normalizedQuery) ? 0.35 : 0;
       const metadataBoost =
-        (chunk.aliases?.some((alias) => normalizeText(alias).includes(normalizedQuery)) ? 0.12 : 0) +
-        (chunk.tags?.some((tag) => normalizeText(tag).includes(normalizedQuery)) ? 0.08 : 0) +
-        (chunk.derivedDate && normalizeText(chunk.derivedDate).includes(normalizedQuery) ? 0.08 : 0) +
-        (chunk.sessionKey && normalizeText(chunk.sessionKey).includes(normalizedQuery) ? 0.1 : 0) +
-        (chunk.workflowKey && normalizeText(chunk.workflowKey).includes(normalizedQuery) ? 0.08 : 0) +
-        (chunk.agent && normalizeText(chunk.agent).includes(normalizedQuery) ? 0.06 : 0) +
-        (chunk.author && normalizeText(chunk.author).includes(normalizedQuery) ? 0.05 : 0);
+        (normalizedAliases.some((alias) => alias.includes(normalizedQuery)) ? 0.12 : 0) +
+        (normalizedTags.some((tag) => tag.includes(normalizedQuery)) ? 0.08 : 0) +
+        (normalizedDerivedDate && normalizedDerivedDate.includes(normalizedQuery) ? 0.08 : 0) +
+        (normalizedSessionKey && normalizedSessionKey.includes(normalizedQuery) ? 0.1 : 0) +
+        (normalizedWorkflowKey && normalizedWorkflowKey.includes(normalizedQuery) ? 0.08 : 0) +
+        (normalizedAgent && normalizedAgent.includes(normalizedQuery) ? 0.06 : 0) +
+        (normalizedAuthor && normalizedAuthor.includes(normalizedQuery) ? 0.05 : 0);
       let temporalBoost = 0;
       if (chunk.derivedDate) {
         const parsed = Date.parse(`${chunk.derivedDate}T00:00:00Z`);

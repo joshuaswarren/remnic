@@ -19,6 +19,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { abortError, isPreemptedExtraction } from "../abort-error.js";
 import { SmartBuffer, type AddTurnOutcome } from "../buffer.js";
+import type { AsrTurnProvenance } from "../buffer-turn-helpers.js";
 import type { ImportTurn } from "../bulk-import/types.js";
 import { resolveNamespaceCapabilities, resolvePipelineProcessingCapabilities, resolveRecallAuxiliaryCapabilities } from "../capabilities.js";
 import type { CorrectionService } from "../correction/correction-service.js";
@@ -41,7 +42,7 @@ import { CODEX_THREAD_KEY_PREFIX } from "../thread-key.js";
 import { TranscriptManager } from "../transcript.js";
 import type { BufferTurn, PluginConfig, SourceConnectorProvenance } from "../types.js";
 
-import { groupTurnsByExtractionScope, bufferTurnsEqual } from "../buffer-turn-helpers.js";
+import { groupTurnsByExtractionScope, bufferTurnsEqual, isAbortedAsrTurn } from "../buffer-turn-helpers.js";
 import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 import { ExtractionDrain } from "./extraction-drain.js";
 import { skipClaimedSession } from "./buffer-drain-gate.js";
@@ -130,7 +131,7 @@ export interface TurnIngestionDeps {
  * Options for {@link TurnIngestionCoordinator.processTurn}.
  * Extends {@link SourceConnectorProvenance} to thread trusted connector identity.
  */
-export interface TurnIngestionOptions extends SourceConnectorProvenance {
+export interface TurnIngestionOptions extends SourceConnectorProvenance, AsrTurnProvenance {
   bufferKey?: string;
   logicalSessionKey?: string;
   providerThreadId?: string | null;
@@ -218,6 +219,10 @@ export class TurnIngestionCoordinator {
       turnFingerprint: options.turnFingerprint,
       ...(options.sourceConnector ? { sourceConnector: options.sourceConnector } : {}),
     };
+    // Server-set ASR provenance (Workbooks #272): the ingesting speech
+    // subsystem marks partial / interrupted turns here; never a tool argument.
+    if (options.asrPartial !== undefined) turn.asrPartial = options.asrPartial;
+    if (options.asrInterrupted !== undefined) turn.asrInterrupted = options.asrInterrupted;
 
     if (role === "user") await promoteInstantRulesForLiveTurns({ turns: [turn], config: this.deps.config, getStorage: (ns) => this.deps.getStorage(ns), dedup: this.deps.passiveCorrectionDedup, sessionKey: sessionKey ?? bufferKey, isLiveSession: true });
 
@@ -1075,12 +1080,16 @@ export class TurnIngestionCoordinator {
     const mode = this.deps.config.correctionCaptureMode;
     if (mode === "off") return;
     if (!resolveRecallAuxiliaryCapabilities(this.deps.config).correction) return;
+    // Aborted speech-to-text turns (Workbooks #272) are not committed speech:
+    // neither an instant rule nor a passive correction may come from one.
+    const committedTurns = turns.filter((turn) => !isAbortedAsrTurn(turn));
+    if (committedTurns.length === 0) return;
 
     try {
-      await promoteInstantRulesForLiveTurns({ turns, config: this.deps.config, getStorage: (ns) => this.deps.getStorage(ns), dedup: this.deps.passiveCorrectionDedup, sessionKey: opts.sessionKey, principal: opts.principal, namespace: opts.namespace, isLiveSession: opts.isLiveSession });
+      await promoteInstantRulesForLiveTurns({ turns: committedTurns, config: this.deps.config, getStorage: (ns) => this.deps.getStorage(ns), dedup: this.deps.passiveCorrectionDedup, sessionKey: opts.sessionKey, principal: opts.principal, namespace: opts.namespace, isLiveSession: opts.isLiveSession });
 
       const corrections = detectPassiveCorrections(
-        turns.map((t) => ({ role: t.role, content: t.content })),
+        committedTurns.map((t) => ({ role: t.role, content: t.content })),
       );
       if (corrections.length === 0) return;
 

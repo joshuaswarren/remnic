@@ -9,7 +9,8 @@
  *
  * Design:
  *   - Pure function: `detectPassiveCorrections(turns)` → `PassiveCorrection[]`.
- *   - Only USER turns are scanned (assistants don't correct their own memory).
+ *   - Only USER turns are scanned (assistants don't correct their own memory),
+ *     and only the text the person wrote: relayed agent messages arrive as user turns too.
  *   - Morphology-aware: matches conjugations/variants per AGENTS.md intent
  *     guardrail ("heuristics must be morphology-aware and precedence-tested").
  *   - Anti-fixture guards reject: hypotheticals, third-party corrections,
@@ -20,6 +21,8 @@
  * The nightly contradiction scan and the interactive correction chat (#1583)
  * catch what passive detection misses.
  */
+
+import { humanAuthoredText } from "../source-tier.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -279,7 +282,7 @@ export function detectPassiveCorrections(
   for (let i = 0; i < turns.length; i++) {
     const turn = turns[i];
     if (turn.role !== "user") continue;
-    const content = turn.content?.trim();
+    const content = humanAuthoredText(turn.content ?? "").trim();
     if (!content) continue;
 
     // Anti-fixture guards take precedence — one guard kills ALL corrections

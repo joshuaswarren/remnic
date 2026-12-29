@@ -21,6 +21,7 @@ import type { Orchestrator } from "../orchestrator.js";
 import { resolveCapabilities, resolveSecurityCapabilities, resolveUtilityLearningCapabilities, resolveObjectiveStateCapabilities, resolveConsolidationCapabilities } from "../capabilities.js";
 import type { CliCommand } from "../cli.js";
 import { runHarmonicSearchCliCommand } from "./harmonic-search.js";
+import { parseIntegerOption, parseFloatOption } from "./strict-numeric-option.js";
 import type { UtilityTelemetryEvent } from "../utility-telemetry.js";
 import { resolveRecallEnhancementCapabilities } from "../capabilities.js";
 import {
@@ -146,9 +147,14 @@ cmd
   .action(async (...args: unknown[]) => {
     const query = typeof args[0] === "string" ? args[0] : "";
     const options = (args[1] ?? {}) as Record<string, unknown>;
-    const maxResults = typeof options.maxResults === "string"
-      ? Number.parseInt(options.maxResults, 10)
-      : 3;
+    let maxResults: number | undefined;
+    try {
+      maxResults = parseIntegerOption(options.maxResults, "--max-results", { min: 1 });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+      return;
+    }
     const results = await runHarmonicSearchCliCommand({
       memoryDir: orchestrator.config.memoryDir,
       abstractionNodeStoreDir: orchestrator.config.abstractionNodeStoreDir,
@@ -156,7 +162,7 @@ cmd
       abstractionAnchorsEnabled: resolveConsolidationCapabilities(orchestrator.config).abstractionAnchors,
       temporalExpiredInInjection: orchestrator.config.temporalExpiredInInjection,
       query,
-      maxResults: Number.isFinite(maxResults) ? maxResults : 3,
+      maxResults: maxResults ?? 3,
       sessionKey: typeof options.sessionKey === "string" ? options.sessionKey : undefined,
     });
     console.log(JSON.stringify(results, null, 2));
@@ -193,9 +199,16 @@ cmd
   .option("--tag <tag...>", "Tags to attach to the utility event")
   .action(async (...args: unknown[]) => {
     const options = (args[0] ?? {}) as Record<string, unknown>;
-    const utilityScore = typeof options.utilityScore === "string"
-      ? Number.parseFloat(options.utilityScore)
-      : Number.NaN;
+    let utilityScore: number;
+    try {
+      // parseFloat silently truncates ("0.9junk" -> 0.9 written to telemetry);
+      // NaN reaches the run helper's validator as a mid-run crash
+      utilityScore = parseFloatOption(options.utilityScore, "--utility-score", { min: -1, max: 1 }) ?? Number.NaN;
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+      return;
+    }
     const filePath = await runUtilityTelemetryRecordCliCommand({
       memoryDir: orchestrator.config.memoryDir,
       memoryUtilityLearningEnabled: resolveUtilityLearningCapabilities(orchestrator.config).memoryUtilityLearning,
@@ -240,21 +253,27 @@ cmd
   .option("--max-weight-magnitude <value>", "Maximum absolute learned weight magnitude", "0.35")
   .action(async (...args: unknown[]) => {
     const options = (args[0] ?? {}) as Record<string, unknown>;
-    const learningWindowDays = typeof options.windowDays === "string"
-      ? Number.parseInt(options.windowDays, 10)
-      : 14;
-    const minEventCount = typeof options.minEventCount === "string"
-      ? Number.parseInt(options.minEventCount, 10)
-      : 3;
-    const maxWeightMagnitude = typeof options.maxWeightMagnitude === "string"
-      ? Number.parseFloat(options.maxWeightMagnitude)
-      : 0.35;
+    let learningWindowDays: number | undefined;
+    let minEventCount: number | undefined;
+    let maxWeightMagnitude: number | undefined;
+    try {
+      // parseInt/parseFloat truncate ("3junk" -> 3), and a NaN was silently
+      // coerced back to the defaults inside the learner — garbage input
+      // produced a full learn run nobody asked for
+      learningWindowDays = parseIntegerOption(options.windowDays, "--window-days", { min: 0 });
+      minEventCount = parseIntegerOption(options.minEventCount, "--min-event-count", { min: 1 });
+      maxWeightMagnitude = parseFloatOption(options.maxWeightMagnitude, "--max-weight-magnitude", { min: 0 });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+      return;
+    }
     const result = await runUtilityLearningCliCommand({
       memoryDir: orchestrator.config.memoryDir,
       memoryUtilityLearningEnabled: resolveUtilityLearningCapabilities(orchestrator.config).memoryUtilityLearning,
-      learningWindowDays,
-      minEventCount,
-      maxWeightMagnitude,
+      learningWindowDays: learningWindowDays ?? 14,
+      minEventCount: minEventCount ?? 3,
+      maxWeightMagnitude: maxWeightMagnitude ?? 0.35,
     });
     console.log(JSON.stringify(result, null, 2));
     console.log("OK");

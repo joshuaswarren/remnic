@@ -208,7 +208,7 @@ export function evaluateAiReviewGate({
   }
 
   const positiveByAlias = new Map();
-  const positiveCheckRunTimesByAlias = new Map();
+  const successCheckRunTimesByAlias = new Map();
   const blockers = [];
   const configuredAliases = new Set(groups.flat());
   const author = normalizeLogin(authorLogin);
@@ -292,9 +292,11 @@ export function evaluateAiReviewGate({
     if (BAD_CHECK_CONCLUSIONS.has(conclusion)) {
       blockers.push({ alias, kind: "check_run", state: conclusion || "unknown" });
     } else if (POSITIVE_CHECK_CONCLUSIONS.has(conclusion)) {
-      const previousPositiveTime = positiveCheckRunTimesByAlias.get(alias);
-      if (previousPositiveTime === undefined || checkTime > previousPositiveTime) {
-        positiveCheckRunTimesByAlias.set(alias, checkTime);
+      // Only `success` may later supersede a formal CHANGES_REQUESTED. A
+      // `neutral` run can satisfy a group, but it never clears a review.
+      const previousSuccessTime = successCheckRunTimesByAlias.get(alias);
+      if (conclusion === "success" && (previousSuccessTime === undefined || checkTime > previousSuccessTime)) {
+        successCheckRunTimesByAlias.set(alias, checkTime);
       }
       positiveByAlias.set(alias, { alias, kind: "check_run", state: conclusion });
     }
@@ -312,11 +314,34 @@ export function evaluateAiReviewGate({
     }
   }
 
+  // A `skipped` check run means that reviewer did not review; it is not a
+  // finding against the change. Set it aside only once every required group has
+  // evidence bound to this exact commit: a formal APPROVED review, or a
+  // `success` check run (not `neutral`). Comment text and review timestamps are
+  // too weak for this, and every other blocker still counts. An independent
+  // trusted agent's approval covers every group; a check run never stands in
+  // for it, even when an app slug matches a trusted login.
+  const approvedAtHead = new Set(
+    [...latestReviews]
+      .filter(([, review]) => review.state === "APPROVED" && headSha && review.commit_id === headSha)
+      .map(([login]) => login),
+  );
+  const succeededAtHead = new Set(
+    [...latestCheckRuns.values()]
+      .filter((checkRun) => normalizeLogin(checkRun.conclusion) === "success" &&
+        headSha && (checkRun.head_sha ?? checkRun.headSha) === headSha)
+      .map((checkRun) => checkRun.alias),
+  );
+  const everyGroupReviewed =
+    [...trustedAgents].some((alias) => approvedAtHead.has(alias)) ||
+    groups.every((group) => group.some((alias) => approvedAtHead.has(alias) || succeededAtHead.has(alias)));
+
   const effectiveBlockers = blockers.filter((blocker) => {
+    if (blocker.kind === "check_run" && blocker.state === "skipped") return !everyGroupReviewed;
     if (blocker.kind !== "review") return true;
     if (blocker.state === "DISMISSED") return true;
-    const positiveCheckRunTime = positiveCheckRunTimesByAlias.get(blocker.alias);
-    return positiveCheckRunTime === undefined || positiveCheckRunTime < (blocker.time ?? 0);
+    const successCheckRunTime = successCheckRunTimesByAlias.get(blocker.alias);
+    return successCheckRunTime === undefined || successCheckRunTime <= (blocker.time ?? 0);
   });
 
   if (effectiveBlockers.length > 0) {

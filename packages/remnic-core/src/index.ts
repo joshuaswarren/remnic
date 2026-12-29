@@ -51,6 +51,7 @@ export * from "./model-registry.js";
 export * from "./contradiction/index.js";
 export * from "./recall-state-view.js";
 export * from "./standing-memory-block.js";
+export * from "./key-before-value-layout.js";
 export * from "./recall-recognition-tier.js";
 
 export {
@@ -1061,7 +1062,7 @@ export {
 
 export {
   buildTokenEntry,
-  commitTokenEntry,
+  commitTokenEntry, defaultTokensPath, rollbackTokenEntry, rotateRefreshToken,
   generateToken,
   listTokens,
   revokeToken,
@@ -1457,8 +1458,9 @@ export * from "./maintenance/atomic-file.js";
 
 // Privacy-safe action-to-outcome trajectory eval (issue #2345)
 export * from "./eval-trajectory.js";
-export { MemoryControllerCoordinator, chooseAction, computeEvidenceReportHash, controllerConfigHash, evaluateActiveGates, hashControllerState, verifyEvidenceReport } from "./memory-controller.js";
-export type { ActiveContextAdapter, ActiveContextMessage, ActiveContextPlan, MemoryControllerActionFamily, MemoryControllerChoice, MemoryControllerConfig, MemoryControllerDeps, MemoryControllerEvent, MemoryControllerEvidence, MemoryControllerEvidenceReport, MemoryControllerExecutors, MemoryControllerMode, MemoryControllerPairedSeedEvidence, MemoryControllerReceipt, MemoryControllerRecorder, MemoryControllerReportReader, MemoryControllerRunResult, MemoryControllerState } from "./memory-controller.js"; export * from "./recall-navigate.js"; export * from "./recall-navigation.js"; export * from "./recall-navigation-config.js";
+export * from "./memorax-eval-framework.js";
+export * from "./active-memory-exports.js";
+export type { ActiveContextMessage } from "./active-memory-exports.js";
 
 // RustScrapling (`rscr ledger`) SHA-256 web-provenance ingestion bridge
 export * from "./rustscrapling-ledger.js";

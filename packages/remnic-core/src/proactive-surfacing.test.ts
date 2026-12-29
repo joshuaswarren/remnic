@@ -804,6 +804,8 @@ test("readRuleMemoriesFast deduplicates concurrent cold-cache scans and preserve
 
     // Now simulate an I/O error on a new corpus version: recall caller (throwOnIoError=false)
     // gets [] while concurrent promotion caller (throwOnIoError=true) receives the thrown error.
+    // The rule file changes too: an unchanged file is not read again.
+    await writeFile(ruleFile, "---\nid: rule-1\ncategory: rule\nstatus: active\n---\nAlways verify before a merge.\n", "utf8");
     corpusVersion = 2;
     failRead = true;
     const [recallRes, promoOutcome] = await Promise.all([

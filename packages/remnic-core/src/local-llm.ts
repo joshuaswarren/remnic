@@ -10,7 +10,7 @@ import { launchProcessSync } from "./runtime/child-process.js";
 import { mergeEnv, readEnvVar } from "./runtime/env.js";
 import { resolveLocalLlmCapabilities, resolvePipelineProcessingCapabilities } from "./capabilities.js";
 import { ChatTransport, routeBudgets, type ChatWireResponse } from "./local-llm-transport.js";
-import { LocalLlmRateLimitSession, resolveRateLimitSettings, isTerminalLocalLlmProxyPoolError } from "./local-llm-rate-limit.js";
+import { LocalLlmRateLimitSession, resolveRateLimitSettings, isMemoryGuardRefusal, isTerminalLocalLlmProxyPoolError } from "./local-llm-rate-limit.js";
 import {
   extractNonRecoverableBackendReason,
   extractNonRecoverableBackendReasonFromErrorText,
@@ -33,11 +33,8 @@ import {
   type LocalLlmChatCompletionResult,
 } from "./local-llm-helpers.js";
 import { NativeSchemaGate, type LocalLlmChatRequestBody } from "./local-llm-native-schema.js";
-import {
-  isObjectRecord,
-  orderedLocalServers,
-  type LocalLlmType,
-} from "./local-llm-servers.js";
+import { ExtractionLaneRoute } from "./local-llm-extraction-lane.js";
+import { isObjectRecord, orderedLocalServers, type LocalLlmType } from "./local-llm-servers.js";
 export type { LocalLlmType } from "./local-llm-servers.js";
 
 /** Trim trailing slash characters without backtracking regex. */
@@ -207,6 +204,8 @@ export class LocalLlmClient {
   /** Orchestrator-owned stop signal: aborts every in-flight and queued
    *  request (and their retry backoffs) the moment teardown begins. */
   private readonly shutdownSignal: AbortSignal | undefined;
+  /** Dedicated extraction lane: a client of its own for the extraction operation. */
+  private readonly extractionLane = new ExtractionLaneRoute((laneConfig) => new LocalLlmClient(laneConfig, this.modelRegistry, this.shutdownSignal));
 
   constructor(config: PluginConfig, modelRegistry?: ModelRegistry, shutdownSignal?: AbortSignal) {
     this.config = config;
@@ -252,7 +251,6 @@ export class LocalLlmClient {
     return headers;
   }
 
-
   /**
    * Set the ModelRegistry for caching detected capabilities
    */
@@ -281,7 +279,6 @@ export class LocalLlmClient {
       `local LLM backend unavailable for ${durationMs}ms: model=${this.config.localLlmModel} reason=${normalizeBackendTripReason(reason)} op=${operation}`,
     );
   }
-
 
   /**
    * Fetch with timeout for health checks. Body lives in the sibling helper so
@@ -1041,7 +1038,7 @@ export class LocalLlmClient {
           break;
         }
         // A transient attempt stays evidence even when a later attempt fails terminally (#3757).
-        if (options.failureDiag && (response.status === 408 || response.status === 429 || response.status >= 500))
+        if (options.failureDiag && (response.status === 408 || response.status === 429 || response.status >= 500 || isMemoryGuardRefusal(response.status, responseBody)))
           options.failureDiag.sawTransientAttempt = true;
         if (response.status >= 500 && attempt < maxAttempts) {
           const nonRecoverableReason = extractNonRecoverableBackendReasonFromErrorText(responseBody);
@@ -1123,7 +1120,7 @@ export class LocalLlmClient {
           this.consecutive400s = 0;
           return null;
         }
-        if (response.status === 400) {
+        if (response.status === 400 && !isMemoryGuardRefusal(response.status, responseBody)) {
           this.consecutive400s += 1;
           if (this.consecutive400s >= this.config.localLlm400TripThreshold) {
             this.cooldownUntilMs = Date.now() + this.config.localLlm400CooldownMs;
@@ -1394,6 +1391,9 @@ export class LocalLlmClient {
       log.debug("local LLM: disabled, returning null");
       return null;
     }
+    // Before the cooldown check: this client's 400 cooldown is not the lane's.
+    const lane = this.extractionLane.clientFor(this.config, options.operation, this._disableThinking);
+    if (lane) return await lane.chatCompletion(messages, options);
 
     const remainingMs = this.remainingCooldownMs();
     if (remainingMs > 0) {

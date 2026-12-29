@@ -17,7 +17,7 @@ import { EngramAccessInputError } from "./access-errors.js";
 import { normalizeProjectionPreview } from "./memory-projection-format.js";
 import { renderHandle } from "./recall-handles.js";
 import { estimateRecallTokens, summarizeDisclosureTokens } from "./recall-xray.js";
-import { runRecallNavigation, type RecallNavigationDeps } from "./recall-navigation.js";
+import { runRecallNavigation, type NavigationStorage, type RecallNavigationDeps } from "./recall-navigation.js";
 import { RECALL_NAVIGATION_CONFIG_DEFAULTS } from "./recall-navigation-config.js";
 import { RecallHandleHistoryStore } from "./recall-state.js";
 import { StorageManager } from "./storage.js";
@@ -221,6 +221,77 @@ test("traverse filters by relation, clamps limits, and skips foreign-namespace t
     });
     assert.ok(foreignTraverse.ok);
     assert.equal(foreignTraverse.items.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("traverse resolves all neighbors through one batched id read", async () => {
+  const f = await fixture();
+  try {
+    const storage = f.storages.default!;
+    const supported = await writeMemory(storage, "Supporting evidence memory.");
+    const related = await writeMemory(storage, "Related evidence memory.");
+    const source = await writeMemory(storage, "Source decision memory.", {
+      links: [
+        { targetId: supported, linkType: "supports", strength: 0.9 },
+        { targetId: related, linkType: "related", strength: 0.7 },
+        { targetId: "memory-missing", linkType: "references", strength: 0.5 },
+      ],
+    });
+    await f.history.record(SESSION, [source]);
+
+    let batchCalls = 0;
+    let singleCalls = 0;
+    const wrapped: NavigationStorage = {
+      dir: storage.dir,
+      getMemoryById: async (id) => {
+        singleCalls += 1;
+        return storage.getMemoryById(id);
+      },
+      getMemoriesByIds: async (ids) => {
+        batchCalls += 1;
+        return storage.getMemoriesByIds(ids);
+      },
+      readMemoriesWindow: (options) => storage.readMemoriesWindow(options),
+    };
+    const res = await runRecallNavigation(
+      f.depsFor({ getStorage: async () => wrapped }),
+      { action: "traverse", memoryId: source, sessionKey: SESSION },
+    );
+    assert.ok(res.ok);
+    assert.equal(batchCalls, 1, "neighbors are fetched in one batch");
+    assert.equal(singleCalls, 1, "only the root memory reads by a single id");
+    assert.deepEqual(
+      res.items.map((item) => item.memoryId).sort(),
+      [supported, related].sort(),
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("traverse falls back to per-id reads on a storage without getMemoriesByIds", async () => {
+  const f = await fixture();
+  try {
+    const storage = f.storages.default!;
+    const supported = await writeMemory(storage, "Supporting evidence memory.");
+    const source = await writeMemory(storage, "Source decision memory.", {
+      links: [{ targetId: supported, linkType: "supports", strength: 0.9 }],
+    });
+    await f.history.record(SESSION, [source]);
+
+    const wrapped: NavigationStorage = {
+      dir: storage.dir,
+      getMemoryById: (id) => storage.getMemoryById(id),
+      readMemoriesWindow: (options) => storage.readMemoriesWindow(options),
+    };
+    const res = await runRecallNavigation(
+      f.depsFor({ getStorage: async () => wrapped }),
+      { action: "traverse", memoryId: source, sessionKey: SESSION },
+    );
+    assert.ok(res.ok);
+    assert.deepEqual(res.items.map((item) => item.memoryId), [supported]);
   } finally {
     await f.cleanup();
   }

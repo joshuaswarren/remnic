@@ -36,12 +36,13 @@ import { parseCorrectionConfig } from "./correction/correction-config.js";
 import { parseConvergeConfig } from "./converge-config.js";
 import { parseExternalWikiRecallGuard } from "./external-wiki-guard.js";
 import { log } from "./logger.js";
+import { isRecord } from "./store-contract.js";
 import { cloneDefaultSessionObserverBands } from "./session-observer-bands.js";
 import { FALLBACK_MAX_TURNS_PER_SESSION } from "./buffer-session-cap.js";
 import { readEnvVar, resolveHomeDir } from "./runtime/env.js";
 import { normalizeEntitySchemas } from "./entity-schema.js";
 import { expandTildePath } from "./utils/path.js";
-import { coerceBool, coerceBooleanLike, coerceInstallExtension, coerceNumber } from "./connectors/coerce.js";
+import { coerceBool, coerceBooleanLike, coerceInstallExtension, coerceNumber, isFiniteNumber } from "./connectors/coerce.js";
 import { parseSubjectRuntimeConfig } from "./subject-config.js";
 import { parseRecallStateViews } from "./recall-state-view.js";
 import {
@@ -85,7 +86,7 @@ import {
   resolveEmitLegacyTools,
   resolveNamespaceCatalogEnabled,
 } from "./emit-legacy-tools.js";
-import { resolveMcpToolProfile, type McpToolProfileInput } from "./mcp-tool-profile.js";
+import { resolveMcpToolProfileConfig, type McpToolProfileInput } from "./mcp-tool-profile.js";
 import { parseWearablesConfig } from "./wearables/config.js";
 import { parseCaptureCompanionConfigs } from "./location/parse-companions.js";
 import { parseLocationConfig } from "./location/config.js";
@@ -871,7 +872,7 @@ export function parseConfig(
         ? rawDreaming.journalPath.trim()
         : "DREAMS.md",
     maxEntries:
-      typeof rawDreaming.maxEntries === "number"
+      isFiniteNumber(rawDreaming.maxEntries)
         ? rawDreaming.maxEntries === 0
           ? 0
           : rawDreaming.maxEntries < 0
@@ -881,11 +882,11 @@ export function parseConfig(
             : Math.min(10000, Math.floor(rawDreaming.maxEntries))
         : 500,
     injectRecentCount:
-      typeof rawDreaming.injectRecentCount === "number"
+      isFiniteNumber(rawDreaming.injectRecentCount)
         ? Math.min(20, Math.max(0, Math.floor(rawDreaming.injectRecentCount)))
         : 3,
     minIntervalMinutes:
-      typeof rawDreaming.minIntervalMinutes === "number"
+      isFiniteNumber(rawDreaming.minIntervalMinutes)
         ? Math.max(1, Math.floor(rawDreaming.minIntervalMinutes))
         : 120,
     narrativeModel:
@@ -940,37 +941,37 @@ export function parseConfig(
   // without duplicating the clamping logic.
   const legacyLifecyclePolicyEnabled = coerceBooleanLike(cfg.lifecyclePolicyEnabled) ?? true;
   const legacyLifecyclePromoteHeatThreshold =
-    typeof cfg.lifecyclePromoteHeatThreshold === "number"
+    isFiniteNumber(cfg.lifecyclePromoteHeatThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecyclePromoteHeatThreshold))
       : 0.55;
   const legacyLifecycleStaleDecayThreshold =
-    typeof cfg.lifecycleStaleDecayThreshold === "number"
+    isFiniteNumber(cfg.lifecycleStaleDecayThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecycleStaleDecayThreshold))
       : 0.65;
   const legacyLifecycleArchiveDecayThreshold =
-    typeof cfg.lifecycleArchiveDecayThreshold === "number"
+    isFiniteNumber(cfg.lifecycleArchiveDecayThreshold)
       ? Math.min(1, Math.max(0, cfg.lifecycleArchiveDecayThreshold))
       : 0.85;
   const legacySemanticConsolidationEnabled = cfg.semanticConsolidationEnabled === true;
   const legacySemanticConsolidationIntervalHours =
-    typeof cfg.semanticConsolidationIntervalHours === "number"
+    isFiniteNumber(cfg.semanticConsolidationIntervalHours)
       ? Math.max(1, Math.floor(cfg.semanticConsolidationIntervalHours))
       : 168;
   const legacySemanticConsolidationThreshold =
-    typeof cfg.semanticConsolidationThreshold === "number" ? cfg.semanticConsolidationThreshold : 0.8;
+    isFiniteNumber(cfg.semanticConsolidationThreshold) ? cfg.semanticConsolidationThreshold : 0.8;
   const legacySemanticConsolidationMinClusterSize =
-    typeof cfg.semanticConsolidationMinClusterSize === "number"
+    isFiniteNumber(cfg.semanticConsolidationMinClusterSize)
       ? Math.max(2, Math.floor(cfg.semanticConsolidationMinClusterSize))
       : 3;
   const legacySemanticConsolidationMaxPerRun =
-    typeof cfg.semanticConsolidationMaxPerRun === "number"
+    isFiniteNumber(cfg.semanticConsolidationMaxPerRun)
       ? Math.max(0, Math.floor(cfg.semanticConsolidationMaxPerRun))
       : 100;
   const legacyConsolidationMinIntervalMs =
-    typeof cfg.consolidationMinIntervalMs === "number" ? cfg.consolidationMinIntervalMs : 10 * 60_000;
+    isFiniteNumber(cfg.consolidationMinIntervalMs) ? cfg.consolidationMinIntervalMs : 10 * 60_000;
   const legacyVersioningEnabled = cfg.versioningEnabled === true;
   const legacyVersioningMaxPerPage =
-    typeof cfg.versioningMaxPerPage === "number"
+    isFiniteNumber(cfg.versioningMaxPerPage)
       ? Math.max(0, Math.floor(cfg.versioningMaxPerPage))
       : 50;
   const legacyDeepSleepEnabled =
@@ -984,19 +985,19 @@ export function parseConfig(
     // new key wins; fall back to resolved legacy default
     enabled: dreamsLightSleepEnabledRaw !== undefined ? dreamsLightSleepEnabledRaw : legacyLifecyclePolicyEnabled,
     cadenceMs:
-      typeof rawDreamsLightSleep.cadenceMs === "number"
+      isFiniteNumber(rawDreamsLightSleep.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsLightSleep.cadenceMs))
         : 0, // 0 = no override; orchestrator uses its own internal cadence
     promoteHeatThreshold:
-      typeof rawDreamsLightSleep.promoteHeatThreshold === "number"
+      isFiniteNumber(rawDreamsLightSleep.promoteHeatThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.promoteHeatThreshold))
         : legacyLifecyclePromoteHeatThreshold,
     staleDecayThreshold:
-      typeof rawDreamsLightSleep.staleDecayThreshold === "number"
+      isFiniteNumber(rawDreamsLightSleep.staleDecayThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.staleDecayThreshold))
         : legacyLifecycleStaleDecayThreshold,
     archiveDecayThreshold:
-      typeof rawDreamsLightSleep.archiveDecayThreshold === "number"
+      isFiniteNumber(rawDreamsLightSleep.archiveDecayThreshold)
         ? Math.min(1, Math.max(0, rawDreamsLightSleep.archiveDecayThreshold))
         : legacyLifecycleArchiveDecayThreshold,
     filterStaleEnabled:
@@ -1010,23 +1011,23 @@ export function parseConfig(
   const dreamsRem: DreamsRemConfig = {
     enabled: dreamsRemEnabledRaw !== undefined ? dreamsRemEnabledRaw : legacySemanticConsolidationEnabled,
     cadenceMs:
-      typeof rawDreamsRem.cadenceMs === "number"
+      isFiniteNumber(rawDreamsRem.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsRem.cadenceMs))
         : legacySemanticConsolidationIntervalHours * 3_600_000,
     similarityThreshold:
-      typeof rawDreamsRem.similarityThreshold === "number"
+      isFiniteNumber(rawDreamsRem.similarityThreshold)
         ? Math.min(1, Math.max(0, rawDreamsRem.similarityThreshold))
         : legacySemanticConsolidationThreshold,
     minClusterSize:
-      typeof rawDreamsRem.minClusterSize === "number"
+      isFiniteNumber(rawDreamsRem.minClusterSize)
         ? Math.max(2, Math.floor(rawDreamsRem.minClusterSize))
         : legacySemanticConsolidationMinClusterSize,
     maxPerRun:
-      typeof rawDreamsRem.maxPerRun === "number"
+      isFiniteNumber(rawDreamsRem.maxPerRun)
         ? Math.max(0, Math.floor(rawDreamsRem.maxPerRun))
         : legacySemanticConsolidationMaxPerRun,
     minIntervalMs:
-      typeof rawDreamsRem.minIntervalMs === "number"
+      isFiniteNumber(rawDreamsRem.minIntervalMs)
         ? Math.max(0, Math.floor(rawDreamsRem.minIntervalMs))
         : legacyConsolidationMinIntervalMs,
   };
@@ -1040,7 +1041,7 @@ export function parseConfig(
         : legacyDeepSleepEnabled,
     enabledExplicitlySet: dreamsDeepSleepEnabledRaw !== undefined,
     cadenceMs:
-      typeof rawDreamsDeepSleep.cadenceMs === "number"
+      isFiniteNumber(rawDreamsDeepSleep.cadenceMs)
         ? Math.max(0, Math.floor(rawDreamsDeepSleep.cadenceMs))
         : 24 * 3_600_000, // default: 24 h (mirrors nightly governance cron)
     versioningEnabled:
@@ -1048,7 +1049,7 @@ export function parseConfig(
         ? coerceBooleanLike(rawDreamsDeepSleep.versioningEnabled) === true
         : legacyVersioningEnabled,
     versioningMaxPerPage:
-      typeof rawDreamsDeepSleep.versioningMaxPerPage === "number"
+      isFiniteNumber(rawDreamsDeepSleep.versioningMaxPerPage)
         ? Math.max(0, Math.floor(rawDreamsDeepSleep.versioningMaxPerPage))
         : legacyVersioningMaxPerPage,
   };
@@ -1071,7 +1072,7 @@ export function parseConfig(
         ? rawHeartbeat.journalPath.trim()
         : "HEARTBEAT.md",
     maxPreviousRuns:
-      typeof rawHeartbeat.maxPreviousRuns === "number"
+      isFiniteNumber(rawHeartbeat.maxPreviousRuns)
         ? Math.min(20, Math.max(0, Math.floor(rawHeartbeat.maxPreviousRuns)))
         : 5,
     watchFile: rawHeartbeat.watchFile !== false,
@@ -1312,6 +1313,8 @@ export function parseConfig(
     cfg.nativeKnowledge && typeof cfg.nativeKnowledge === "object" && !Array.isArray(cfg.nativeKnowledge)
       ? (cfg.nativeKnowledge as Record<string, unknown>)
       : undefined;
+  const workspace = rawNativeKnowledge?.openclawWorkspace;
+  const rawOpenClawWorkspace = isRecord(workspace) ? workspace : undefined;
   const nativeKnowledge = rawNativeKnowledge?.enabled === true
     ? {
         enabled: true,
@@ -1335,66 +1338,58 @@ export function parseConfig(
             : 2400,
         stateDir:
           normalizeMemoryRelativeDir(rawNativeKnowledge.stateDir, "state/native-knowledge"),
-        openclawWorkspace:
-          rawNativeKnowledge.openclawWorkspace &&
-            typeof rawNativeKnowledge.openclawWorkspace === "object" &&
-            !Array.isArray(rawNativeKnowledge.openclawWorkspace) &&
-            (rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).enabled === true
+        openclawWorkspace: rawOpenClawWorkspace?.enabled === true
             ? {
               enabled: true,
-              bootstrapFiles: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).bootstrapFiles)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).bootstrapFiles as unknown[])
+              bootstrapFiles: Array.isArray(rawOpenClawWorkspace.bootstrapFiles)
+                ? rawOpenClawWorkspace.bootstrapFiles
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : ["IDENTITY.md", "MEMORY.md", "USER.md"],
-              handoffGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).handoffGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).handoffGlobs as unknown[])
+              handoffGlobs: Array.isArray(rawOpenClawWorkspace.handoffGlobs)
+                ? rawOpenClawWorkspace.handoffGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : ["**/*handoff*.md", "handoffs/**/*.md"],
-              dailySummaryGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).dailySummaryGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).dailySummaryGlobs as unknown[])
+              dailySummaryGlobs: Array.isArray(rawOpenClawWorkspace.dailySummaryGlobs)
+                ? rawOpenClawWorkspace.dailySummaryGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : ["**/*daily*summary*.md", "summaries/**/*.md"],
-              automationNoteGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).automationNoteGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).automationNoteGlobs as unknown[])
+              automationNoteGlobs: Array.isArray(rawOpenClawWorkspace.automationNoteGlobs)
+                ? rawOpenClawWorkspace.automationNoteGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : [],
-              workspaceDocGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).workspaceDocGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).workspaceDocGlobs as unknown[])
+              workspaceDocGlobs: Array.isArray(rawOpenClawWorkspace.workspaceDocGlobs)
+                ? rawOpenClawWorkspace.workspaceDocGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : [],
               excludeGlobs: [
-                ".git/**",
-                "node_modules/**",
-                "dist/**",
-                "build/**",
-                "coverage/**",
-                "**/*.log",
-                "**/.env*",
-                "**/*.pem",
-                "**/*.key",
-                ...(Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).excludeGlobs)
-                  ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).excludeGlobs as unknown[])
+                "**/.git/**", "**/node_modules/**", "**/dist/**", "**/build/**", "**/coverage/**",
+                "**/*.log", "**/.env*", "**/*.pem", "**/*.key",
+                ...(Array.isArray(rawOpenClawWorkspace.excludeGlobs)
+                  ? rawOpenClawWorkspace.excludeGlobs
                     .filter((value): value is string => typeof value === "string")
                     .map((value) => value.trim())
                     .filter(Boolean)
                   : []),
               ].filter((value, index, array) => array.indexOf(value) === index),
-              sharedSafeGlobs: Array.isArray((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).sharedSafeGlobs)
-                ? ((rawNativeKnowledge.openclawWorkspace as Record<string, unknown>).sharedSafeGlobs as unknown[])
+              sharedSafeGlobs: Array.isArray(rawOpenClawWorkspace.sharedSafeGlobs)
+                ? rawOpenClawWorkspace.sharedSafeGlobs
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => value.trim())
                   .filter(Boolean)
                 : [],
+              refreshAfterMs: isFiniteNumber(rawOpenClawWorkspace.refreshAfterMs) && rawOpenClawWorkspace.refreshAfterMs >= 0
+                ? rawOpenClawWorkspace.refreshAfterMs
+                : undefined,
             }
             : undefined,
         obsidianVaults: Array.isArray(rawNativeKnowledge.obsidianVaults)
@@ -1811,7 +1806,7 @@ export function parseConfig(
         : 3,
     rerankEnabled: cfg.rerankEnabled === true,
     rerankProvider:
-      cfg.rerankProvider === "cloud" ? "cloud" : "local",
+      cfg.rerankProvider === "cloud" || cfg.rerankProvider === "lexical" ? cfg.rerankProvider : "local",
     rerankMaxCandidates:
       typeof cfg.rerankMaxCandidates === "number" ? cfg.rerankMaxCandidates : 20,
     rerankTimeoutMs:
@@ -2671,7 +2666,7 @@ export function parseConfig(
         ? cfg.profilingStorageDir
         : path.join(memoryDir, "profiling"),
     profilingMaxTraces:
-      typeof cfg.profilingMaxTraces === "number" && Number.isFinite(cfg.profilingMaxTraces)
+      isFiniteNumber(cfg.profilingMaxTraces)
         ? Math.max(0, cfg.profilingMaxTraces)
         : 100,
     // Extraction stability guards (P0/P1)
@@ -2722,7 +2717,7 @@ export function parseConfig(
     extractionJudgeModel:
       typeof cfg.extractionJudgeModel === "string" ? cfg.extractionJudgeModel : "",
     extractionJudgeBatchSize:
-      typeof cfg.extractionJudgeBatchSize === "number" && Number.isFinite(cfg.extractionJudgeBatchSize)
+      isFiniteNumber(cfg.extractionJudgeBatchSize)
         ? Math.max(1, Math.round(cfg.extractionJudgeBatchSize))
         : 20,
     // Judge LLM timeout (issue #376 follow-up, Studio 2026-10-29; tightened in
@@ -2841,7 +2836,7 @@ export function parseConfig(
     extractionRetryScheduleMs:
       Array.isArray(cfg.extractionRetryScheduleMs) &&
       cfg.extractionRetryScheduleMs.length > 0 &&
-      cfg.extractionRetryScheduleMs.every((n) => typeof n === "number" && Number.isFinite(n) && n > 0)
+      cfg.extractionRetryScheduleMs.every((n) => isFiniteNumber(n) && n > 0)
         ? (cfg.extractionRetryScheduleMs as number[])
         : [60_000, 300_000, 1_800_000, 7_200_000],
     extractionRetryMaxBackoffMs:
@@ -3112,11 +3107,11 @@ export function parseConfig(
     recallPipeline: recallPipelineConfig.pipeline,
     recallMmrEnabled: cfg.recallMmrEnabled !== false,
     recallMmrLambda:
-      typeof cfg.recallMmrLambda === "number" && Number.isFinite(cfg.recallMmrLambda)
+      isFiniteNumber(cfg.recallMmrLambda)
         ? Math.min(1, Math.max(0, cfg.recallMmrLambda))
         : 0.7,
     recallMmrTopN:
-      typeof cfg.recallMmrTopN === "number" && Number.isFinite(cfg.recallMmrTopN)
+      isFiniteNumber(cfg.recallMmrTopN)
         ? Math.max(0, Math.floor(cfg.recallMmrTopN))
         : 40,
     // Issue #564 PR 3: off by default; enable explicitly after bench validation.
@@ -3146,7 +3141,7 @@ export function parseConfig(
     entityAliasesEnabled: cfg.entityAliasesEnabled !== false,
     entitySummaryEnabled: cfg.entitySummaryEnabled !== false,
     entitySynthesisMaxTokens:
-      typeof cfg.entitySynthesisMaxTokens === "number" && Number.isFinite(cfg.entitySynthesisMaxTokens)
+      isFiniteNumber(cfg.entitySynthesisMaxTokens)
         ? (() => {
             const tokens = Math.max(0, Math.floor(cfg.entitySynthesisMaxTokens));
             return tokens === 0 ? 0 : Math.max(10, tokens);
@@ -3518,19 +3513,19 @@ export function parseConfig(
     // Boolean coerced via shared helper (gotcha #36: string "false" is truthy).
     graphEdgeDecayEnabled: coerceBooleanLike(cfg.graphEdgeDecayEnabled) ?? false,
     graphEdgeDecayCadenceMs:
-      typeof cfg.graphEdgeDecayCadenceMs === "number" && Number.isFinite(cfg.graphEdgeDecayCadenceMs)
+      isFiniteNumber(cfg.graphEdgeDecayCadenceMs)
         ? Math.max(60_000, Math.floor(cfg.graphEdgeDecayCadenceMs))
         : 7 * 24 * 60 * 60 * 1000,
     graphEdgeDecayWindowMs:
-      typeof cfg.graphEdgeDecayWindowMs === "number" && Number.isFinite(cfg.graphEdgeDecayWindowMs)
+      isFiniteNumber(cfg.graphEdgeDecayWindowMs)
         ? Math.max(60_000, Math.floor(cfg.graphEdgeDecayWindowMs))
         : 90 * 24 * 60 * 60 * 1000,
     graphEdgeDecayPerWindow:
-      typeof cfg.graphEdgeDecayPerWindow === "number" && Number.isFinite(cfg.graphEdgeDecayPerWindow)
+      isFiniteNumber(cfg.graphEdgeDecayPerWindow)
         ? Math.max(0, Math.min(1, cfg.graphEdgeDecayPerWindow))
         : 0.1,
     graphEdgeDecayFloor:
-      typeof cfg.graphEdgeDecayFloor === "number" && Number.isFinite(cfg.graphEdgeDecayFloor)
+      isFiniteNumber(cfg.graphEdgeDecayFloor)
         ? Math.max(0, Math.min(1, cfg.graphEdgeDecayFloor))
         : 0.1,
     graphEdgeDecayVisibilityThreshold:
@@ -4054,12 +4049,15 @@ export function parseConfig(
     // the REMNIC_/ENGRAM_ env var (gotcha #9); default true for back-compat.
     // Malformed values fail fast rather than silently defaulting (gotcha #51).
     emitLegacyTools: resolveEmitLegacyTools(cfg.emitLegacyTools, rawOperatorConfig, runtimeSet),
-    // MCP tools/list surface profile (Workbook #204). Unknown values fail
-    // fast via resolveMcpToolProfile (rule 51); default "full" keeps the
-    // historical surface for existing installs.
-    // SAFETY: cfg values are untyped JSON; resolveMcpToolProfile normalizes
-    // scalars via String() and throws on unrecognized spellings (rule 51).
-    mcpToolProfile: resolveMcpToolProfile(cfg.mcpToolProfile as McpToolProfileInput),
+    // MCP tools/list surface profile (Workbook #204 / #245). Explicit config
+    // wins over REMNIC_MCP_TOOL_PROFILE, then ENGRAM_MCP_TOOL_PROFILE; the
+    // default is the compact 17-tool core surface. Unknown values fail fast.
+    // SAFETY: cfg is untyped JSON; the resolver normalizes scalars via String() and throws on bad spellings.
+    mcpToolProfile: resolveMcpToolProfileConfig(
+      cfg.mcpToolProfile as McpToolProfileInput,
+      rawOperatorConfig,
+      readEnvVar("REMNIC_MCP_TOOL_PROFILE") ?? readEnvVar("ENGRAM_MCP_TOOL_PROFILE"),
+    ),
     // Codex citation parity (issue #379)
     citationsEnabled: cfg.citationsEnabled === true,
     citationsAutoDetect: cfg.citationsAutoDetect !== false,
@@ -4095,7 +4093,7 @@ function parseBriefingConfig(raw: unknown): import("./types.js").BriefingConfig 
       ? (entry.defaultFormat as "markdown" | "json")
       : "markdown";
   const maxFollowupsRaw =
-    typeof entry.maxFollowups === "number" && Number.isFinite(entry.maxFollowups)
+    isFiniteNumber(entry.maxFollowups)
       ? Math.floor(entry.maxFollowups)
       : 5;
   const maxFollowups = Math.max(0, Math.min(10, maxFollowupsRaw));

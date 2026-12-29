@@ -15,7 +15,7 @@
  *     durable BEFORE the row retires; claimed saves hand over);
  *   - `reconcile` prunes rows whose keys left the state, atomically;
  *   - sealed rows refuse to read without the key (Locked/Decrypt propagate);
- *   - `saveAdmissionIdempotency` round-trips keys + order through `meta`.
+ *   - `saveAdmissionIdempotency` round-trips keys + order.
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync } from "node:fs";
@@ -511,7 +511,7 @@ test("remove deletes a session row idempotently", async () => {
   }
 });
 
-test("admission idempotency round-trips keys and order through the meta table", async () => {
+test("admission idempotency round-trips keys and order through the ring rows", async () => {
   const { wal, cleanup } = newWal();
   try {
     await wal.saveAdmissionIdempotency({
@@ -528,7 +528,7 @@ test("admission idempotency round-trips keys and order through the meta table", 
     );
     assert.deepEqual(loaded.admissionIdempotencyOrder, ["sess-a", "sess-b"]);
 
-    // Clearing persists as a meta delete, not an empty row.
+    // Clearing removes the rows.
     await wal.saveAdmissionIdempotency({ turns: [], lastExtractionAt: null, extractionCount: 0 });
     const cleared = await wal.load();
     assert.equal(cleared.admissionIdempotency, undefined);
@@ -643,6 +643,34 @@ test("peekCounts answers pending turn counts without decrypting a single body", 
     assert.equal(counts.get("pi:beta")?.turns, 1);
     assert.equal(counts.get("pi:beta")?.retainedTurns, 3);
     assert.equal(counter.opens(), 0, "peekCounts must not decrypt any session body");
+  } finally {
+    cleanup();
+  }
+});
+
+test("peekCounts parses an uncounted row once, and again only after the row changes", async () => {
+  const { wal, stateDir, cleanup } = newWal(plaintextCrypto);
+  try {
+    await wal.save("pi:old", entry([turn("a1", "pi:old"), turn("a2", "pi:old")]));
+    // The shape of a row written before the count columns existed.
+    const uncount = (): void => {
+      const db = openBetterSqlite3(path.join(stateDir, "buffer", "sessions.sqlite"));
+      db.exec("UPDATE sessions SET turn_count = NULL, retained_turn_count = NULL; DELETE FROM session_state;");
+      db.close();
+    };
+    uncount();
+    const counter = countingCrypto(plaintextCrypto);
+    // A fresh store per peek, like the backlog poll.
+    const peek = async () => (await BufferSessionWal.openReadOnly(stateDir, io, counter.crypto).peekCounts()).get("pi:old");
+    assert.equal((await peek())?.turns, 2);
+    assert.equal(counter.opens(), 1);
+    assert.equal((await peek())?.turns, 2);
+    assert.equal(counter.opens(), 1, "an unchanged row is not parsed again");
+
+    await wal.save("pi:old", entry([turn("b1", "pi:old")]));
+    uncount();
+    assert.equal((await peek())?.turns, 1, "a new revision is counted again");
+    assert.equal(counter.opens(), 2);
   } finally {
     cleanup();
   }

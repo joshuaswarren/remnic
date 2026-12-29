@@ -28,6 +28,7 @@ import { resolveScopePlan } from "./scopes/scope-plan.js";
 import type { Orchestrator, RecallInvocationOptions } from "./orchestrator.js";
 import { createRecallCorpusVersionCapture, mergeRecallCorpusVersions } from "./access-recall-corpus-versions.js";
 import { decideDisclosureEscalation } from "./recall-disclosure-escalation.js";
+import { evidenceConfidenceFromPacket, matchReturnedEvidence } from "./recall-evidence-confidence.js";
 import { assembleRecallResponse } from "./access-recall-response.js";
 import { coerceIncludedMemories, type LastRecallSnapshot } from "./recall-state.js";
 import type { IncludedMemory } from "./included-memories.js";
@@ -35,7 +36,7 @@ import type { RenderedRecallMemories } from "./recall-rendered-memories.js";
 import type { RecallContextComposition } from "./recall-context-composition.js";
 import { type TagMatchMode, applyTagFilter, normalizeTags, parseTagMatch } from "./recall-tag-filter.js";
 import { type RecallXraySnapshot, estimateRecallTokens } from "./recall-xray.js";
-import { applyCounterfactualAttribution, assertRecallXrayAttributionRequest } from "./access-recall-xray-attribution.js";
+import { applyCounterfactualAttribution, assertRecallXrayAttributionRequest, recallVerdictModel, type RecallXrayAttributionMode } from "./access-recall-xray-attribution.js";
 import { lastRecallTimingsFor } from "./recall-timings.js";
 import { SecureStoreLockedError } from "./secure-store/index.js";
 import { StorageManager } from "./index.js";
@@ -222,16 +223,12 @@ export class AccessRecallSurface {
     rawExcerptsSuppressed?: boolean;
   }): Promise<EngramAccessRecallResponse> {
     const memoryIds = options.snapshot.results.map((result) => result.memoryId);
-    const includedMemories = options.snapshot.results.map((result) => ({
-      id: result.memoryId,
-      path: result.path,
-    }));
+    const includedMemories = options.snapshot.results.map(
+      ({ memoryId: id, path }) => ({ id, path }));
     const namespace = options.snapshot.namespace
       ? this.deps.resolveNamespace(options.snapshot.namespace)
       : this.deps.orchestrator.config.defaultNamespace;
-    const sourcesUsed = Array.from(
-      new Set(options.snapshot.results.map((result) => result.servedBy)),
-    );
+    const sourcesUsed = Array.from(new Set(options.snapshot.results.map((r) => r.servedBy)));
     const snapshotForSerialization: LastRecallSnapshot = {
       sessionKey: options.sessionKey ?? "",
       recordedAt: new Date(options.snapshot.capturedAt).toISOString(),
@@ -303,6 +300,10 @@ export class AccessRecallSurface {
       storageCorpusVersionsAtRecallStart: options.storageCorpusVersionsAtRecallStart,
       latencyMs: snapshotForSerialization.latencyMs,
       timings: snapshotForSerialization.timings,
+      evidenceConfidence: evidenceConfidenceFromPacket({
+        results: matchReturnedEvidence(options.snapshot.results, new Set(results.map((r) => r.id))),
+        appliedResultLimit: options.snapshot.appliedResultLimit,
+        storageCorpusVersions: options.storageCorpusVersionsAtRecallStart }),
     };
   }
 
@@ -960,7 +961,7 @@ export class AccessRecallSurface {
      */
     includeRecall?: boolean;
     /** Opt-in counterfactual attribution diagnostic (issue #15827): `"counterfactual-logprob"` runs n+1 leave-one-out scorer passes after capture and attaches each result's support-score drop + share. Diagnostic only, never on the hot recall path. */
-    attribution?: "counterfactual-logprob";
+    attribution?: RecallXrayAttributionMode;
     /** Optional candidate answer the counterfactual scorer grades; absent → attributed against the query. Requires `attribution`. */
     attributionAnswer?: string;
     /** Cancel the capture before it starts and propagate cancellation to recall. */
@@ -1341,8 +1342,8 @@ export class AccessRecallSurface {
     // Opt-in counterfactual attribution diagnostic (issue #15827): the
     // leave-one-out flow — resolution, reads, abort checks, scoring,
     // decoration — lives in the sibling module; runs post-capture only.
-    if (request.attribution === "counterfactual-logprob" && xrayResponse.snapshot) {
-      await applyCounterfactualAttribution({ snapshot: xrayResponse.snapshot, request, query, resolveNamespace: (ns) => this.deps.resolveNamespace(ns), defaultNamespace: this.deps.orchestrator.config.defaultNamespace, getStorage: (ns) => this.deps.orchestrator.getStorage(ns) });
+    if (request.attribution !== undefined && xrayResponse.snapshot) {
+      await applyCounterfactualAttribution({ snapshot: xrayResponse.snapshot, request, query, resolveNamespace: (ns) => this.deps.resolveNamespace(ns), defaultNamespace: this.deps.orchestrator.config.defaultNamespace, getStorage: (ns) => this.deps.orchestrator.getStorage(ns), model: recallVerdictModel(this.deps.orchestrator.fastLlmForRerank, this.deps.orchestrator.config) });
     }
 
     if (

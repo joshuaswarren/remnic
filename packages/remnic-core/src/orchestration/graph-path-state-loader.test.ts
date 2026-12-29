@@ -601,6 +601,42 @@ test("publishes an oversized sentinel after the visited-entry cap", async () => 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("stops an archive of 100,001 markdown files before indexing past the entry cap", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-loader-md-cap-"));
+  try {
+    await mkdir(path.join(root, "archive"));
+    const loader = new GraphPathStateLoader();
+    let yielded = 0;
+    let markdownLookups = 0;
+    loader["archiveRealpath"] = async (filePath) => {
+      if (filePath.endsWith(".md")) markdownLookups += 1;
+      return filePath;
+    };
+    loader["openArchiveDirectory"] = async () => ({
+      async *[Symbol.asyncIterator]() {
+        for (let index = 0; index < 100_001; index += 1) {
+          yielded += 1;
+          yield {
+            name: `archived-${index}.md`,
+            isSymbolicLink: () => false,
+            isDirectory: () => false,
+            isFile: () => true,
+          };
+        }
+      },
+    });
+
+    assert.deepEqual(await loader["buildArchivePathIndex"](root, 1), {
+      version: 1, unavailable: "oversized",
+    });
+    assert.equal(yielded, 100_000); // The archive root consumes the first visited-entry slot.
+    assert.ok(markdownLookups > 0 && markdownLookups < 100_000);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("caches an oversized archive scan for one generation and retries after mutation", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "remnic-graph-loader-cap-cache-"));
   try {

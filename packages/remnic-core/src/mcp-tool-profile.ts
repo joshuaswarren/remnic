@@ -1,19 +1,27 @@
 /**
- * MCP tool-surface profiles (Workbook #204 / minimal tool surface).
+ * MCP tool-surface profiles (Workbook #204 / #245 minimal tool surface).
  *
- * `full` (default) advertises every registered tool — the historical
- * surface. `core` advertises only the orthogonal core verbs plus the
+ * `core` (default) advertises 17 high-frequency tools, including the
  * `tools_discover` meta-tool, which returns the hidden tools so agents can
  * progressively discover admin/rare operations without paying the full
- * `tools/list` cost up front. Hidden tools remain callable under both
- * naming forms, matching the `emitLegacyTools` precedent: the profile
- * shapes the advertised surface, it does not change dispatch or the
- * token-capability / namespace gates.
+ * `tools/list` cost up front. `full` advertises every registered tool.
+ * Hidden tools remain callable under both naming forms, matching the
+ * `emitLegacyTools` precedent: the profile shapes the advertised surface,
+ * it does not change dispatch or the token-capability / namespace gates.
  */
 
 import { z } from "zod";
 import { CANONICAL_MCP_PREFIX, toLegacyToolName, toolNameSuffix } from "./access-mcp-tool-names.js";
 import { capabilityAllowsOp, type TokenCapabilities } from "./access-token-capabilities.js";
+import { compareDeterministicStrings } from "./deterministic-order.js";
+import {
+  type McpToolSearchIndex,
+  documentContainsQuery,
+  documentMatchesAllQueryTerms,
+  getMcpToolSearchIndex,
+  mcpToolQueryTerms,
+  scoreMcpToolDocument,
+} from "./mcp-tool-search-index.js";
 import type { McpTool } from "./access-mcp.js";
 
 export type McpToolProfile = "full" | "core";
@@ -21,19 +29,24 @@ export type McpToolProfile = "full" | "core";
 export const MCP_TOOL_PROFILES: readonly McpToolProfile[] = ["full", "core"];
 
 /**
- * Canonical suffixes advertised under the `core` profile. The ten verbs map
- * to the orthogonal memory operations; `tools_discover` is the
- * progressive-discovery meta-tool and is always part of the core surface.
+ * Canonical suffixes advertised under the `core` profile: sixteen
+ * high-frequency operations plus the progressive-discovery meta-tool.
  */
 export const MCP_CORE_TOOL_SUFFIXES: ReadonlySet<string> = new Set([
   "recall",
   "memory_store",
   "memory_search",
+  "memory_get",
+  "memory_expand",
+  "memory_find",
+  "memory_ls",
   "observe",
   "entity_get",
   "memory_timeline",
   "memory_feedback",
   "work_board",
+  "work_project",
+  "work_task",
   "briefing",
   "status",
   "tools_discover",
@@ -52,17 +65,52 @@ export type McpToolProfileInput = string | number | boolean | null | undefined;
 
 /**
  * Resolve the configured profile. Unknown spellings fail loudly (rule 51)
- * rather than silently reverting to `full` — a typo'd `core` must not
+ * rather than silently selecting a surface — a typo'd `core` must not
  * quietly expose the full surface. Accepts the JSON scalar spellings a
  * config file or CLI flag can carry; every runtime value is normalized
  * through `String()` so non-string input fails loudly instead of crashing.
  */
 export function resolveMcpToolProfile(value: McpToolProfileInput): McpToolProfile {
-  if (value === undefined || value === null || value === "") return "full";
+  if (value === undefined || value === null || value === "") return "core";
   const normalized = String(value).trim().toLowerCase();
   if (normalized === "full") return "full";
   if (normalized === "core") return "core";
   throw new Error(`mcpToolProfile expects "full" or "core"; got ${JSON.stringify(value)}`);
+}
+
+/**
+ * The operator-authored config keys this resolver consults. The raw plugin
+ * config stays untyped JSON; only `mcpToolProfile` is read here.
+ */
+export interface McpToolProfileRawConfig {
+  mcpToolProfile?: unknown;
+}
+
+/**
+ * Resolve config, raw plugin config, and environment in precedence order.
+ * OpenClaw materializes the schema-default `core` into the merged config;
+ * an empty raw config means that value was not operator-authored, so the
+ * environment can still select `full`. An explicit raw/config value wins.
+ */
+export function resolveMcpToolProfileConfig(
+  configValue: McpToolProfileInput,
+  rawOperatorConfig: McpToolProfileRawConfig | undefined | null,
+  envValue: McpToolProfileInput,
+): McpToolProfile {
+  if (rawOperatorConfig === undefined) {
+    if (configValue !== undefined && configValue !== null) return resolveMcpToolProfile(configValue);
+  } else {
+    // SAFETY: raw operator config is untyped JSON; resolveMcpToolProfile
+    // normalizes scalars via String() and throws on bad spellings (rule 51).
+    const rawValue = rawOperatorConfig?.mcpToolProfile as McpToolProfileInput;
+    const rawAuthored = rawValue !== undefined && rawValue !== null;
+    const nonDefaultMergedValue =
+      configValue !== undefined && configValue !== null && configValue !== "core";
+    if (rawAuthored || nonDefaultMergedValue) {
+      return resolveMcpToolProfile(configValue ?? rawValue);
+    }
+  }
+  return resolveMcpToolProfile(envValue);
 }
 
 /**
@@ -135,47 +183,93 @@ export interface McpToolsDiscoverResult {
 }
 
 /**
+ * Order candidate document indexes by TF-IDF relevance against the query
+ * (highest first). Ties keep the historical alphabetical order so repeated
+ * queries stay deterministic.
+ */
+function rankCandidatesByQuery(
+  index: McpToolSearchIndex,
+  queryTerms: readonly string[],
+  documentIndexes: readonly number[]
+): number[] {
+  const scored = documentIndexes.map((documentIndex) => ({
+    documentIndex,
+    name: index.documents[documentIndex].name,
+    score: scoreMcpToolDocument(index, documentIndex, queryTerms),
+  }));
+  scored.sort((left, right) => right.score - left.score || compareDeterministicStrings(left.name, right.name));
+  return scored.map((entry) => entry.documentIndex);
+}
+
+/**
  * Build the `tools_discover` result: the registered tools that are callable
  * under the caller's token capabilities but NOT in the currently advertised
  * set (profile-hidden), emitted once under their canonical `remnic_*` name.
  * Capability-denied tools are never revealed — a scoped token cannot
  * enumerate operations its ops allow-list excludes.
+ *
+ * Lookups run through the cached TF-IDF index (`mcp-tool-search-index.ts`):
+ * a query keeps the historical substring filter, ranks its matches by
+ * relevance, and — when the substring misses — falls back to token matches
+ * that contain every query term.
  */
 export function buildMcpToolsDiscoverResult(input: {
   profile: McpToolProfile;
   callableTools: readonly McpTool[];
   advertisedTools: readonly { name: string }[];
   query?: string;
+  /** Prebuilt catalogue index shared by `discoverMcpTools`; omitted callers get a cached index over `callableTools`. */
+  searchIndex?: McpToolSearchIndex;
 }): McpToolsDiscoverResult {
   const advertisedSuffixes = new Set<string>();
   for (const tool of input.advertisedTools) {
     const suffix = toolNameSuffix(tool.name);
     if (suffix !== null) advertisedSuffixes.add(suffix);
   }
+  const index = input.searchIndex ?? getMcpToolSearchIndex(input.callableTools);
   const query = input.query?.trim().toLowerCase() ?? "";
   const seenSuffixes = new Set<string>();
-  const tools: McpDiscoveredTool[] = [];
+  const candidates: number[] = [];
   for (const tool of input.callableTools) {
     // Canonical entries only — legacy `engram.*` aliases dispatch to the same
     // operation and would double-list every tool.
     if (!tool.name.startsWith(CANONICAL_MCP_PREFIX)) continue;
-    const suffix = toolNameSuffix(tool.name);
-    if (suffix === null || advertisedSuffixes.has(suffix) || seenSuffixes.has(suffix)) continue;
-    if (
-      query.length > 0 &&
-      !tool.name.toLowerCase().includes(query) &&
-      !tool.description.toLowerCase().includes(query)
-    ) {
-      continue;
-    }
+    const documentIndex = index.documentIndexByName.get(tool.name);
+    if (documentIndex === undefined) continue;
+    const suffix = index.documents[documentIndex].suffix;
+    if (advertisedSuffixes.has(suffix) || seenSuffixes.has(suffix)) continue;
     seenSuffixes.add(suffix);
-    tools.push({
-      name: tool.name,
-      description: tool.description,
-      inputSchema: tool.inputSchema,
-    });
+    candidates.push(documentIndex);
   }
-  tools.sort((a, b) => a.name.localeCompare(b.name));
+
+  let ordered: number[];
+  if (query.length === 0) {
+    ordered = [...candidates].sort((left, right) =>
+      compareDeterministicStrings(index.documents[left].name, index.documents[right].name)
+    );
+  } else {
+    const queryTerms = mcpToolQueryTerms(query);
+    const substringMatches = candidates.filter((documentIndex) =>
+      documentContainsQuery(index.documents[documentIndex], query)
+    );
+    if (substringMatches.length > 0) {
+      ordered = rankCandidatesByQuery(index, queryTerms, substringMatches);
+    } else {
+      const tokenMatches = candidates.filter((documentIndex) =>
+        documentMatchesAllQueryTerms(index.documents[documentIndex], queryTerms)
+      );
+      ordered = rankCandidatesByQuery(index, queryTerms, tokenMatches);
+    }
+  }
+
+  const tools: McpDiscoveredTool[] = ordered.map((documentIndex) => {
+    const document = index.documents[documentIndex];
+    return {
+      name: document.name,
+      description: document.tool.description,
+      inputSchema: document.tool.inputSchema,
+    };
+  });
   return {
     profile: input.profile,
     hiddenToolCount: tools.length,
@@ -199,13 +293,16 @@ export function discoverMcpTools(
   profile: McpToolProfile,
   query?: string
 ): McpToolsDiscoverResult {
+  // Capability-filter once and derive the advertised set from that same list —
+  // `advertisedMcpTools` would repeat the capability pass over the catalogue.
   const callable = capabilityFilteredMcpTools(tools, caps, migratedOperations);
-  const advertised = advertisedMcpTools(tools, caps, migratedOperations, profile);
+  const advertised = filterMcpToolsForProfile(callable, profile);
   return buildMcpToolsDiscoverResult({
     profile,
     callableTools: callable,
     advertisedTools: advertised,
     query,
+    searchIndex: getMcpToolSearchIndex(tools),
   });
 }
 

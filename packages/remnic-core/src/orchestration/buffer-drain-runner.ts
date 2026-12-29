@@ -12,10 +12,15 @@ import type { Orchestrator } from "../orchestrator.js";
 import { headerConnector, renderExtractionConversation, resolveSourceConnector } from "../source-agent-qualifier.js";
 import type { BufferDrainClaims, DrainLease } from "../storage/buffer-drain-claims.js";
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig } from "../types.js";
-import { ExtractionDrain } from "./extraction-drain.js";
+import { ExtractionDrain, SLICE_ENDED_REASON } from "./extraction-drain.js";
 import type { ExtractionRunResult } from "./extraction-run.js";
+import { withDrainFactLockBudget } from "./fact-dedup-window.js";
 import { selfDeps } from "./self-deps.js";
 import { TurnIngestionCoordinator, type TurnIngestionDeps } from "./turn-ingestion.js";
+
+/** Bounds of one claim pass, see `StuckChunkPolicy`. The claim keeps its place in the rotation for the rest. */
+const MAX_CHUNK_FAILURES_IN_ROW = 3;
+const CLAIM_SLICE_MS = 10 * 60_000;
 
 export type DrainSessionStatus = "drained" | "deferred" | "failed" | "skipped";
 
@@ -55,6 +60,8 @@ export interface BufferDrainRunnerOptions {
   ownerId: string;
   /** Lease lifetime in ms. The heartbeat keeps it alive while draining. */
   leaseMs?: number;
+  /** The pass ends at the first chunk boundary after this long. */
+  sliceMs?: number;
   /** Cancels the run at the next chunk boundary. */
   signal?: AbortSignal;
   /** Progress callback (per session, and per claim transition). */
@@ -86,14 +93,15 @@ export class ClaimBufferStorage implements BufferStorage {
     private readonly claims: BufferDrainClaims,
     private readonly key: string,
     private readonly ownerId: string,
-    entry: BufferEntryState
+    entry: BufferEntryState,
+    private readonly sessionKey = key
   ) {
     this.seen = entry;
   }
 
   async loadBuffer(): Promise<BufferState> {
     const entries: NonNullable<BufferState["entries"]> = Object.create(null);
-    entries[this.key] = {
+    entries[this.sessionKey] = {
       turns: this.seen.turns,
       retainedTurns: this.seen.retainedTurns,
       lastExtractionAt: this.seen.lastExtractionAt,
@@ -109,12 +117,12 @@ export class ClaimBufferStorage implements BufferStorage {
 
   async saveBuffer(state: BufferState): Promise<void> {
     // Whole-state fallback (the claim covers one session): persist the entry.
-    const entry = state.entries?.[this.key];
+    const entry = state.entries?.[this.sessionKey];
     await this.writeProgress(entry ?? { turns: [], lastExtractionAt: null, extractionCount: 0 });
   }
 
   async saveBufferSession(key: string, entry: BufferEntryState): Promise<void> {
-    if (key !== this.key) {
+    if (key !== this.sessionKey) {
       await this.claims.writeEntry(key, this.ownerId, entry, undefined);
       return;
     }
@@ -163,7 +171,7 @@ async function loadClaimedSession(
   key: string
 ): Promise<
   | { kind: "notClaimed"; notClaimed: DrainSessionOutcome }
-  | { kind: "claimed"; claim: { entry: BufferEntryState }; turnsAtStart: number }
+  | { kind: "claimed"; claim: { entry: BufferEntryState; overflowSessionKey?: string }; turnsAtStart: number }
 > {
   const claim = await claims.load(key);
   if (!claim) {
@@ -296,9 +304,13 @@ function buildClaimExecution(
   claims: BufferDrainClaims,
   key: string,
   ownerId: string,
-  claim: { entry: BufferEntryState }
+  claim: { entry: BufferEntryState; overflowSessionKey?: string },
+  sliceEndMs: number,
+  finishedParts: Set<string>
 ): ClaimDrainExecution {
-  const claimBuffer = new SmartBuffer(orchestrator.config, new ClaimBufferStorage(claims, key, ownerId, claim.entry));
+  const claimBuffer = new SmartBuffer(
+    orchestrator.config, new ClaimBufferStorage(claims, key, ownerId, claim.entry, claim.overflowSessionKey)
+  );
   const isolatedRun = orchestrator.extractionRunCoordinatorForBuffer(claimBuffer);
   const coordinator = new TurnIngestionCoordinator(selfDeps<TurnIngestionDeps>(orchestrator));
   const config = orchestrator.config;
@@ -328,11 +340,11 @@ function buildClaimExecution(
           headerConnector(sourceConnector)
         ).conversation.length;
       },
-      runExtraction: (turns, runOptions) => isolatedRun.runExtraction(turns, runOptions),
+      runExtraction: (turns, runOptions) => withDrainFactLockBudget(() => isolatedRun.runExtraction(turns, runOptions)),
       getStorage: () => ingestionDeps.getStorage(),
       buffer: claimBuffer,
     },
-    { dropFailedChunks: false }
+    { dropFailedChunks: false, stuckChunks: { maxFailuresInRow: MAX_CHUNK_FAILURES_IN_ROW, sliceEndMs, finishedParts } }
   );
   return { claimBuffer, coordinator, executionDrain };
 }
@@ -365,6 +377,7 @@ interface ScopeDrainContext {
   claimBuffer: SmartBuffer;
   coordinator: TurnIngestionCoordinator;
   executionDrain: ExtractionDrain;
+  sliceEndMs: number;
   turns: BufferTurn[];
 }
 
@@ -381,6 +394,13 @@ async function drainScopeGroups(
   let groupError: DrainExtractionError | undefined;
   for (const group of groupTurnsByExtractionScope(ctx.turns)) {
     if (ctx.signal.aborted) break;
+    if (groupOutcomes.length > 0 && Date.now() >= ctx.sliceEndMs) {
+      groupOutcomes.push({
+        turns: group.turns.length,
+        result: { status: "skipped", reason: SLICE_ENDED_REASON, persistedCount: 0, durableOutputCount: 0 },
+      });
+      break;
+    }
     if (explicitModeDenied(group, ctx.config)) {
       log.warn(
         `buffer drain: session ${ctx.key} denied capture_mode_explicit (${group.turns.length} ordinary turn(s) retained)`
@@ -556,9 +576,11 @@ async function runClaimDrain(
     claims: BufferDrainClaims;
     key: string;
     ownerId: string;
+    overflowSessionKey?: string;
     claimBuffer: SmartBuffer;
     coordinator: TurnIngestionCoordinator;
     executionDrain: ExtractionDrain;
+    sliceEndMs: number;
     turns: BufferTurn[];
     turnsAtStart: number;
     config: PluginConfig;
@@ -572,6 +594,7 @@ async function runClaimDrain(
   // buffer mutation queue, preserving the buffer→claim lock order used by
   // concurrent ingress saves.
   const reconcileDrainedTurns = async (): Promise<void> => {
+    if (ctx.overflowSessionKey !== undefined) return; // No live copy; never subtract matching live occurrences.
     const drained = await ctx.claims.drainedTurnsForOwner(ctx.key, ctx.ownerId);
     if (drained !== null) await ctx.orchestrator.buffer.save({ key: ctx.key, drained });
   };
@@ -584,7 +607,9 @@ async function runClaimDrain(
     options.onEvent?.({ type: "session_finished", key: ctx.key, outcome });
     return outcome;
   }
-  const { groupOutcomes, groupError } = await drainScopeGroups(ctx);
+  // Only the storage/lease boundary uses a segment's physical key. Extraction,
+  // same-session queue exclusion, attribution and policy use the original key.
+  const { groupOutcomes, groupError } = await drainScopeGroups({ ...ctx, key: ctx.overflowSessionKey ?? ctx.key });
   await reconcileDrainedTurns();
   // Heartbeat cleared on EVERY exit path: a rejected drain must not keep
   // renewing the lease forever (cleared in the caller's finally).
@@ -613,6 +638,9 @@ async function runClaimDrain(
 }
 
 export class BufferDrainRunner {
+  /** Per claim: the extracted parts of split turns it still holds. In memory only: a restart extracts them again. */
+  private readonly finishedParts = new Map<string, Set<string>>();
+
   constructor(private readonly orchestrator: Orchestrator) {}
 
   /** The claim store of this orchestrator's memory root. */
@@ -642,12 +670,17 @@ export class BufferDrainRunner {
 
     // The claim is the buffer for this run: every successful chunk is removed
     // from it, so a kill leaves exactly the un-extracted turns.
+    const finishedParts = this.finishedParts.get(key) ?? new Set<string>();
+    // One end time for the whole claim: its scope groups share the slice.
+    const sliceEndMs = Date.now() + (options.sliceMs ?? CLAIM_SLICE_MS);
     const { claimBuffer, coordinator, executionDrain } = buildClaimExecution(
       this.orchestrator,
       claims,
       key,
       options.ownerId,
-      claim
+      claim,
+      sliceEndMs,
+      finishedParts
     );
     await claimBuffer.load();
 
@@ -666,9 +699,11 @@ export class BufferDrainRunner {
           claims,
           key,
           ownerId: options.ownerId,
+          overflowSessionKey: claim.overflowSessionKey,
           claimBuffer,
           coordinator,
           executionDrain,
+          sliceEndMs,
           turns,
           turnsAtStart,
           config: this.orchestrator.config,
@@ -679,6 +714,8 @@ export class BufferDrainRunner {
       );
     } finally {
       clearInterval(heartbeat);
+      if (finishedParts.size > 0) this.finishedParts.set(key, finishedParts);
+      else this.finishedParts.delete(key);
     }
   }
 

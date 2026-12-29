@@ -210,3 +210,24 @@ test("concurrent same-fact promotions from different namespaces leave exactly on
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
+
+test("a fact known only from a relayed agent message is stored but not copied to shared", async () => {
+  const { persist, memoryDir, shared, teamA } = await makeHarness();
+  try {
+    const source = { sessionKey: "agent:test:a", observedAt: "2026-12-23T12:00:00.000Z", quote: FACT };
+    const save = async (content: string, tier: "peer_forwarded" | "human_explicit") => {
+      const result = factResult(content);
+      result.facts = result.facts.map((fact) => ({ ...fact, sources: [{ ...source, tier }], provenance: "verified" as const }));
+      await persist.persistExtraction(result, teamA, null, { sessionKey: source.sessionKey, principal: "test" }, undefined, null, content);
+    };
+    await save(FACT, "peer_forwarded");
+    assert.equal(await activeFactCopies(teamA), 1, "the relayed fact stays in its own namespace");
+    assert.equal(await activeFactCopies(shared), 0, "the relayed fact is not copied to shared");
+
+    const spoken = "Release notes are written every Friday afternoon.";
+    await save(spoken, "human_explicit");
+    assert.equal(await activeFactCopies(shared), 1, "a fact from the person is still copied");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
