@@ -1,0 +1,53 @@
+name: CI Staging
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-staging-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci-staging:
+    name: G19 fuzzy watercooler recall latency
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Rebuild native modules
+        run: pnpm rebuild better-sqlite3
+
+      - name: Record 50 consecutive fuzzy watercooler recalls
+        run: |
+          mkdir -p docs/verification
+          pnpm run verify:watercooler-staging -- --report docs/verification/g19-fuzzy-recall-latency.json
+
+      - name: Upload G19 verification artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g19-fuzzy-recall-latency-staging
+          path: docs/verification/g19-fuzzy-recall-latency.json
+          if-no-files-found: error
+          retention-days: 30

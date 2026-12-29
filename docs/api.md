@@ -204,7 +204,8 @@ The other projects are read with the caller's own `memory_search` at `scope: "al
 `npm run verify:watercooler-staging` creates three local Git repos with distinct origins.
 The harness writes memories over HTTP using each repo's `cwd`, then restarts the staging server to warm Orama.
 It verifies adjacent-project discoveries against the staged files, namespace browse, and stored text.
-It then asks 50 consecutive fuzzy recalls, each phrased differently at random, and every one must answer HTTP 200 with a discovery in less than 1,000 ms by default.
+It then asks 50 consecutive fuzzy recalls, each phrased differently at random. Every one must answer HTTP 200 with a discovery; their p50 and p95 round-trip latency must both be under 1,000 ms by default, and the slowest sample is gated on the same budget.
+The CI staging job writes the machine-readable result to `docs/verification/g19-fuzzy-recall-latency.json` and uploads it as the `g19-fuzzy-recall-latency-staging` artifact.
 
 Use `--repos 4` to test four repos.
 For deployed staging, pass `--url`, `--token`, and `--home-namespace` with an already seeded corpus.
