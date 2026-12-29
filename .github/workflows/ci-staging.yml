@@ -52,3 +52,27 @@ jobs:
           path: docs/verification/g19-fuzzy-recall-latency.json
           if-no-files-found: error
           retention-days: 30
+
+  staging-watercooler-latency-gate:
+    needs: ci-staging
+    # Without !cancelled(), a failed staging job would skip this gate, and a skipped check reads as passing.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+
+      - name: Download the staging latency report
+        uses: actions/download-artifact@v4
+        with:
+          name: g19-fuzzy-recall-latency-staging
+          path: staging-latency
+
+      - name: Assert p99 and sample count over 50 consecutive fuzzy recalls
+        run: node scripts/check-watercooler-latency.mjs staging-latency/g19-fuzzy-recall-latency.json
