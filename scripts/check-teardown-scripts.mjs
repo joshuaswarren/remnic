@@ -12,8 +12,8 @@ import path from "node:path";
 
 const TEARDOWN_DIRS = ["teardowns", "docs/teardowns"];
 const NOT_TEARDOWNS = new Set(["README.md", "TEMPLATE.md"]);
-const REPRO_PATTERN = /\bscripts\/repro-teardown-[\w.-]+?\.(?:sh|py)\b/g;
-const RUN_TIMEOUT_MS = 5 * 60 * 1000;
+const REPRO_PATTERN = /\bscripts\/repro-teardown-[\w.-]+\.(?:sh|py)\b/g;
+const RUN_TIMEOUT_MS = Number(process.env.REMNIC_TEARDOWN_TIMEOUT_MS ?? 5 * 60 * 1000);
 
 const failures = [];
 const fail = (line) => {
@@ -42,9 +42,20 @@ function findScripts() {
   return scripts;
 }
 
+/** Kills whatever a timed-out script left running in its process group. */
+function killGroup(pid) {
+  if (!pid) return; // never started; kill(-0) would hit our own group
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
+}
+
 /** Returns stdout, or null after recording why the run failed. */
 function run(script) {
   const result = spawnSync(path.resolve(script), {
+    detached: true,
     encoding: "utf8",
     killSignal: "SIGKILL",
     maxBuffer: 64 * 1024 * 1024,
@@ -53,8 +64,10 @@ function run(script) {
   });
   process.stdout.write(result.stdout ?? "");
   process.stderr.write(result.stderr ?? "");
-  if (result.error) fail(`${script}: ${result.error.message}`);
-  else if (result.status !== 0) fail(`${script}: exited ${result.status ?? result.signal}`);
+  if (result.error) {
+    killGroup(result.pid);
+    fail(`${script}: ${result.error.message}`);
+  } else if (result.status !== 0) fail(`${script}: exited ${result.status ?? result.signal}`);
   else return result.stdout;
   return null;
 }
