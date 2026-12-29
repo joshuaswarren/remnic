@@ -247,7 +247,7 @@ try {
       // survivors could never fail.
       if (
         adjacentMembers.length > 0 &&
-        allMembers.every((member) => typeof member.project === "string" && member.project.length > 0)
+        allMembers.every((member) => member.project.length > 0)
       ) {
         slugs += 1;
       }
