@@ -73,6 +73,8 @@ const draftProse = draft.replaceAll(/\s+/g, " ");
 const cited = (literal: string): void => {
   if (!draftProse.includes(literal)) fail(`the draft no longer cites "${literal}" — update the repro script's receipts`);
 };
+/** The same check for one row of the draft's fixed-budget ablation table. */
+const citedRow = (label: string, cells: readonly string[]): void => cited(`| ${label} | ${cells.join(" | ")} |`);
 
 // ── Repository code under measurement: the shipped #4044 passes ─────────────
 
@@ -499,6 +501,13 @@ for (const n of [2000, 10000]) {
   );
 }
 const [worst2k, worst10k] = worstCase;
+citedRow("Governance near-duplicates | look-alike worst case", [
+  fmt(worst2k.indexed),
+  "not run",
+  fmt(worst10k.indexed),
+  `${(worst10k.indexed / worst2k.indexed).toFixed(2)}x`,
+]);
+citedRow("Every pair (model) | any", [...AUDIT_SCALES.map((n) => fmt(pairUniverse(n))), `${EVERY_PAIR_GROWTH.toFixed(2)}x`]);
 cited(`~${inMillions(worst2k.universe)}M pairs at 2,000 memories`);
 cited(`~${inMillions(worst10k.universe)}M at 10,000`);
 receipt(
@@ -551,6 +560,10 @@ if (generatePairs) {
     `indexed ${fmt(scanIndexed.get(2000) ?? 0)} → ${fmt(scanIndexed.get(5000) ?? 0)} → ${fmt(scanIndexed.get(10000) ?? 0)} candidates` +
       ` at the audit's scales, ${scanGrowth.toFixed(2)}x`,
   );
+  citedRow("Contradiction scan, tag pass | sparse tags", [
+    ...AUDIT_SCALES.map((n) => fmt(scanIndexed.get(n) ?? 0)),
+    `${scanGrowth.toFixed(2)}x`,
+  ]);
   if (scanGrowth >= 15) {
     fail(
       `SHAPE FAIL: tag-indexed growth 10000/2000 = ${scanGrowth.toFixed(2)}x looks quadratic (>= 15; pure pair scans grow ~${EVERY_PAIR_GROWTH.toFixed(0)}x)`,
@@ -668,6 +681,8 @@ cited("184.5 s");
 cited(denseTrail);
 cited(`(${denseGrowth.toFixed(2)}x; ${denseShare}% of the universe at 10,000)`);
 cited(`${sparseTrail}, ${sparseGrowth.toFixed(2)}x)`);
+citedRow("Governance near-duplicates | density-constant (gated)", [...AUDIT_SCALES.map((n) => fmt(indexedAt(SPARSE, n))), `${sparseGrowth.toFixed(2)}x`]);
+citedRow("Governance near-duplicates | first generator", [...AUDIT_SCALES.map((n) => fmt(indexedAt(DENSE, n))), `${denseGrowth.toFixed(2)}x`]);
 receipt(
   `negative #1: the pre-fix headline (184.5 s at 10,000) is not reproducible by design — #4044 removed the quadratic scans.` +
     ` 10,000 cell, fixed budget: the index enumerates ${fmt(indexedAt(SPARSE, 10000))} of ${fmt(universe10k)} pairs on the density-constant corpus` +

@@ -22,7 +22,9 @@ The form is [`TEMPLATE.md`](./TEMPLATE.md). Every teardown is one markdown file 
 5. **Method** — what the audit actually did, step by step, so the repro script and the
    text cannot drift apart.
 6. **Receipts** — verbatim measured tables and quotes, each with a link. Narrative
-   claims without a receipt are not allowed here.
+   claims without a receipt are not allowed here. Include a fixed-budget ablation table
+   (same seeds and scales, work counted instead of timed), followed by a callout naming
+   the honest negative result it shows.
 7. **`honest_negative_results`** — REQUIRED, with exactly this heading. What the audit
    could not establish, hypotheses falsified, non-reproductions, findings that turned
    out to be external, and backlog the audit did not clear. A teardown without its
