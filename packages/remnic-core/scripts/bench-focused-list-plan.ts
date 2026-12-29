@@ -23,6 +23,16 @@
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 
+import { type FocusedListQueryPlan, planFocusedListQuery } from "../src/focused-list-query-plan.js";
+
+// shortcut: these bounds cover the synthetic formulas, revisit if fixtures add longer formulas.
+const DIRECT_BOTH_HEADS_RE = /\bP\((both heads)\)\s{1,8}using the formula\s{1,8}([^,.;?\n]{1,100})/i;
+const PROBABILITY_EQUALS_RE = /\bP\s{0,8}\(([^)]{1,100})\)\s{0,8}(?:=|≈|≠)\s{0,8}([^,.;\n?]{1,120})/gi;
+const PROBABILITY_OF_RE = /\bprobability of ([^,.;?\n]{4,100})\s{1,8}(?:is|would be|=)\s{1,8}([^,.;?\n]{1,80})/gi;
+const PROBABILITY_USING_FORMULA_RE = /\bP\(([^)]{1,100})\)\s{1,8}using the formula\s{1,8}([^,.;?\n]{1,100})/gi;
+const STRICT_SIMPLE_PROBABILITY_RE =
+  /=\s{0,8}(?:0\b|[^.;]{0,80}\d{1,12}(?:\s{0,8}\/\s{0,8}\d{1,12}|(?:\.\d{1,12})?%))/;
+
 interface Options {
   items: number;
   reps: number;
@@ -151,9 +161,7 @@ function deriveProbabilityCountCandidates(
       continue;
     }
 
-    const directBothHeads = content.match(
-      /\bP\((both heads)\)\s+using the formula\s+([^,.;?\n]{1,100})/i,
-    );
+    const directBothHeads = content.match(DIRECT_BOTH_HEADS_RE);
     if (directBothHeads?.[1] && directBothHeads[2]) {
       const formula = `P(${cleanFormulaPart(directBothHeads[1])}) = ${cleanFormulaPart(directBothHeads[2])}`;
       const key = normalizeProbabilityCandidateKey(formula);
@@ -200,7 +208,7 @@ function extractFocusedTerms(text: string): string[] {
 function extractProbabilityFormulas(content: string): string[] {
   const formulas = new Map<string, string>();
 
-  for (const match of content.matchAll(/\bP\s*\(([^)]{1,100})\)\s*(?:=|≈|≠)\s*([^,.;\n?]{1,120})/gi)) {
+  for (const match of content.matchAll(PROBABILITY_EQUALS_RE)) {
     const event = cleanFormulaPart(match[1] ?? "");
     const value = cleanFormulaPart(match[2] ?? "");
     if (!event || !value) continue;
@@ -208,7 +216,7 @@ function extractProbabilityFormulas(content: string): string[] {
     formulas.set(normalizeProbabilityCandidateKey(formula), formula);
   }
 
-  for (const match of content.matchAll(/\bprobability of ([^,.;?\n]{4,100})\s+(?:is|would be|=)\s+([^,.;?\n]{1,80})/gi)) {
+  for (const match of content.matchAll(PROBABILITY_OF_RE)) {
     const event = cleanFormulaPart(match[1] ?? "");
     const value = cleanFormulaPart(match[2] ?? "");
     if (!event || !value) continue;
@@ -216,7 +224,7 @@ function extractProbabilityFormulas(content: string): string[] {
     formulas.set(normalizeProbabilityCandidateKey(formula), formula);
   }
 
-  for (const match of content.matchAll(/\bP\(([^)]{1,100})\)\s+using the formula\s+([^,.;?\n]{1,100})/gi)) {
+  for (const match of content.matchAll(PROBABILITY_USING_FORMULA_RE)) {
     const event = cleanFormulaPart(match[1] ?? "");
     const value = cleanFormulaPart(match[2] ?? "");
     if (!event || !value) continue;
@@ -320,7 +328,7 @@ function isStrictSimpleCoinDiceConfirmation(
   ) {
     return false;
   }
-  if (!/=\s*(?:[^.;]*\d+\s*\/\s*\d+|0\b|[^.;]*\d+(?:\.\d+)?%)/.test(normalizedFormula)) {
+  if (!STRICT_SIMPLE_PROBABILITY_RE.test(normalizedFormula)) {
     return false;
   }
   if (/\b(?:first die|second die|two dice|sum of|deck|card|ace|king|queen|heart|birthday|conditional|dependent)\b/.test(normalizedFormula)) {
@@ -340,9 +348,7 @@ function isStrictSimpleProbabilityLabel(label: string): boolean {
   return /\b(?:heads|coin|coins|toss|tosses|rolling|roll|die|dice)\b/.test(
     normalizedFormula,
   ) &&
-    /=\s*(?:[^.;]*\d+\s*\/\s*\d+|0\b|[^.;]*\d+(?:\.\d+)?%)/.test(
-      normalizedFormula,
-    ) &&
+    STRICT_SIMPLE_PROBABILITY_RE.test(normalizedFormula) &&
     !/\b(?:first die|second die|two dice|sum of|deck|card|ace|king|queen|heart|birthday|conditional|dependent)\b/.test(
       normalizedFormula,
     ) &&
@@ -556,47 +562,6 @@ function sortCountCandidates(left: CountCandidate, right: CountCandidate): numbe
 }
 
 // ---------- new arm (shipped code, names prefixed) ----------
-
-/**
- * Query-side classification for the focused-list evidence filter and scorer.
- * Both functions re-tokenized the query (`extractFocusedTerms` via
- * `countFocusedTermOverlap`, `extractSpecialEventPersonTerms`,
- * `extractRelationTerms`) and re-ran ~8 `is*Query` predicates (each with its
- * own `toLowerCase` + regex pair) for every evidence item. The plan is built
- * once per call; every verdict stays identical.
- */
-interface FocusedListQueryPlan {
-  normalizedQuery: string;
-  focusTerms: string[];
-  specialEventPersonTerms: string[];
-  relationTerms: string[];
-  isProbabilityCount: boolean;
-  isWeatherFeatureCount: boolean;
-  isCoverLetterCount: boolean;
-  isSecurityFeatureCount: boolean;
-  isSoySauceSubstituteCount: boolean;
-  isWritingPlaceRecommendation: boolean;
-  isSneakerFeatureRecommendation: boolean;
-  isSpecialEventLocation: boolean;
-}
-
-function newPlanFocusedListQuery(query: string): FocusedListQueryPlan {
-  const normalizedQuery = query.toLowerCase();
-  return {
-    normalizedQuery,
-    focusTerms: extractFocusedTerms(normalizedQuery),
-    specialEventPersonTerms: extractSpecialEventPersonTerms(normalizedQuery),
-    relationTerms: extractRelationTerms(normalizedQuery),
-    isProbabilityCount: isProbabilityCountQuery(query),
-    isWeatherFeatureCount: isWeatherFeatureCountQuery(query),
-    isCoverLetterCount: isCoverLetterCountQuery(query),
-    isSecurityFeatureCount: isSecurityFeatureCountQuery(query),
-    isSoySauceSubstituteCount: isSoySauceSubstituteCountQuery(query),
-    isWritingPlaceRecommendation: isWritingPlaceRecommendationQuery(query),
-    isSneakerFeatureRecommendation: isSneakerFeatureRecommendationQuery(query),
-    isSpecialEventLocation: isSpecialEventLocationQuery(query),
-  };
-}
 
 function countFocusedTermsOverlap(content: string, terms: readonly string[]): number {
   let overlap = 0;
@@ -822,7 +787,7 @@ function runOld(
 function runNew(
   items: EvidencePackItem[], query: string, intent: FocusedListIntent,
 ): [boolean[], number[]] {
-  const plan = newPlanFocusedListQuery(query);
+  const plan = planFocusedListQuery(query);
   const verdicts: boolean[] = [];
   const scores: number[] = [];
   for (const item of items) {
