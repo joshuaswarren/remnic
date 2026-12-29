@@ -2,6 +2,7 @@ name: CI Staging
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -10,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-staging-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-staging-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: github.event_name == 'pull_request'
 
 jobs:
   ci-staging:
