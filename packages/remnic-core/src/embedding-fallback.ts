@@ -12,6 +12,7 @@ import {
   type HostEmbeddingProvider,
   normalizeHostEmbeddingVector,
 } from "./host-embedding-provider.js";
+import { matchesEmbeddingPath, rankEmbeddingCandidates } from "./embedding-candidates.js";
 import { prepareEmbeddingCosine } from "./embedding-cosine.js";
 import {
   EmbeddingIndexFileStore,
@@ -406,31 +407,9 @@ export class EmbeddingFallback {
         if (annScored !== null) return annScored;
       }
 
-      const scoreVector = prepareEmbeddingCosine(active.vector, this.indexNorms);
-      const scored = ids
-        .map((id) => {
-          const entry = index.entries[id];
-          return {
-            id,
-            path: entry.path,
-            score: scoreVector(entry.vector),
-          };
-        })
-        .filter((r) => {
-          if (!Number.isFinite(r.score)) return false;
-          const normalized = normalizeEntryPath(r.path);
-          if (includePrefix !== undefined && !normalized.startsWith(includePrefix)) {
-            return false;
-          }
-          for (const excl of excludePrefixes) {
-            if (normalized.startsWith(excl)) return false;
-          }
-          return true;
-        })
-        .sort((a, b) => b.score - a.score)
-        .slice(0, Math.max(1, limit));
-
-      return scored;
+      return rankEmbeddingCandidates(
+        index.entries, ids, prepareEmbeddingCosine(active.vector, this.indexNorms), limit, includePrefix, excludePrefixes,
+      );
     } catch (err) {
       if (err instanceof EmbeddingIndexStorageError) {
         log.debug(
@@ -493,19 +472,9 @@ export class EmbeddingFallback {
     const scored: Array<{ id: string; path: string; score: number }> = [];
     for (const c of candidates) {
       const entry = index.entries[c.id];
-      if (entry === undefined) continue;
+      if (!entry || !matchesEmbeddingPath(entry.path, includePrefix, excludePrefixes)) continue;
       const score = scoreVector(entry.vector);
       if (!Number.isFinite(score)) continue;
-      const normalized = normalizeEntryPath(entry.path);
-      if (includePrefix !== undefined && !normalized.startsWith(includePrefix)) continue;
-      let excluded = false;
-      for (const excl of excludePrefixes) {
-        if (normalized.startsWith(excl)) {
-          excluded = true;
-          break;
-        }
-      }
-      if (excluded) continue;
       scored.push({ id: c.id, path: entry.path, score });
     }
     scored.sort((a, b) => b.score - a.score);
@@ -1090,27 +1059,6 @@ function toMemoryRelativePath(memoryDir: string, filePath: string): string {
   if (!path.isAbsolute(filePath)) return filePath;
   const rel = path.relative(memoryDir, filePath);
   return rel.startsWith("..") ? filePath : rel;
-}
-
-/**
- * Normalize an index entry path to forward-slashes for stable prefix
- * comparison. Entries are stored as `path.relative(memoryDir, …)` output,
- * which on Windows uses back-slashes. Normalize both sides so prefix
- * matching is OS-independent.
- *
- * Also strip a leading `./` so this helper's output is symmetric with
- * `normalizePathPrefix` below. `toMemoryRelativePath` is a pass-through for
- * non-absolute filePath inputs, so an index entry could legitimately carry a
- * stored path like `"./namespaces/alpha/facts/f.md"`. Without this strip, a
- * caller-supplied prefix `"./namespaces/alpha"` (which `normalizePathPrefix`
- * rewrites to `"namespaces/alpha/"`) would silently miss that entry and
- * namespace-scoped dedup would either let a near-duplicate through or fail
- * to exclude a cross-namespace hit.
- */
-function normalizeEntryPath(p: string): string {
-  let out = p.replace(/\\/g, "/");
-  if (out.startsWith("./")) out = out.slice(2);
-  return out;
 }
 
 /**
