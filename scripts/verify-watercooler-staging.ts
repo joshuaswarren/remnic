@@ -48,7 +48,7 @@ const NAMED_REPO_SLUGS = ["forge-api", "forge-web", "forge-docs"];
 const SHARED_MEMORY_VARIANTS = [
   "The forge-api ingest pipeline retries failed webhook deliveries with exponential backoff; the retry scheduler caps attempts at five.",
   "forge-web shares the ingest pipeline contract: webhook deliveries that fail are retried by the scheduler using exponential backoff.",
-  "forge-docs records that the ingest pipeline retry scheduler applies exponential backoff to failed webhook delivery attempts.",
+  "forge-docs can drop exponential backoff: the ingest pipeline scheduler retries failed webhook deliveries at a fixed interval.",
   "The forge-lab ingest pipeline schedules webhook retries with exponential backoff and caps the attempts per delivery.",
   "forge-lab ops note: failed webhook deliveries enter the ingest pipeline retry queue, where the scheduler backs off exponentially.",
   "The ingest pipeline of forge-lab retries each failed webhook delivery on a scheduler with exponential backoff between attempts.",
@@ -64,6 +64,16 @@ const FUZZY_QUERIES = [
   "exponential backoff after a failed delivery attempt",
   "capped retry attempts for webhook delivery failures",
   "ingest pipeline giving up on a delivery after retries",
+];
+
+/** What the first two adjacent repos checked: a breakthrough and a dead end. The rest store plain facts. */
+const SHARED_MEMORY_KNOWLEDGE: readonly (Pick<MemoryWriteRequestBody, "knowledge" | "evidence"> | undefined)[] = [
+  undefined,
+  { knowledge: "know_fact", evidence: "load test: webhook deliveries that fail recover after exponential backoff" },
+  {
+    knowledge: "know_fail",
+    evidence: "load test: fixed interval retries of failed webhook deliveries overran the scheduler",
+  },
 ];
 
 const UNIQUE_TOPICS = [
@@ -365,6 +375,8 @@ interface MemoryWriteRequestBody {
   sessionKey: string;
   idempotencyKey: string;
   tags: string[];
+  knowledge?: "know_fact" | "know_fail";
+  evidence?: string;
 }
 
 interface RecallRequestBody {
@@ -816,7 +828,7 @@ export async function runWatercoolerStagingVerification(
 
     if (staging !== null) {
       let seedWritesOk = true;
-      for (const repo of repos) {
+      for (const [repoIndex, repo] of repos.entries()) {
         for (const [index, content] of [repo.sharedMemory, repo.uniqueMemory].entries()) {
           const write = await call("POST", "/engram/v1/memories", {
             content,
@@ -825,6 +837,7 @@ export async function runWatercoolerStagingVerification(
             sessionKey: `staging-seed-${repo.slug}`,
             idempotencyKey: `watercooler-staging-${repo.slug}-${index}`,
             tags: ["staging-seed", repo.slug],
+            ...(index === 0 ? SHARED_MEMORY_KNOWLEDGE[repoIndex] : undefined),
           });
           const stored = parseResponse(memoryWriteResponseSchema, write.raw);
           if (
@@ -1011,6 +1024,18 @@ export async function runWatercoolerStagingVerification(
           ? "no verified pattern crossed the home repo boundary"
           : "the home namespace does not map to a project key"
     );
+
+    // A deployed corpus may hold no knowledge records, so only the seeded stage must return both kinds.
+    if (!external) {
+      const snippets = discoveries.flatMap((item) => item.members.filter((m) => m.verified).map((m) => m.snippet));
+      const breakthroughs = snippets.filter((snippet) => /verified fact/i.test(snippet)).length;
+      const deadEnds = snippets.filter((snippet) => /ruled out/i.test(snippet)).length;
+      log.record(
+        "adjacent-knowledge-records",
+        breakthroughs > 0 && deadEnds > 0,
+        `${breakthroughs} breakthrough (know_fact) and ${deadEnds} dead-end (know_fail) record(s) returned from adjacent repos`
+      );
+    }
 
     const memberCount = discoveries.reduce((count, item) => count + item.members.length, 0);
     const verifiedMemberCount = discoveries.reduce(

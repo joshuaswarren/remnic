@@ -290,6 +290,15 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
       assert.match(m.namespace, /project-origin-/, `${m.namespace} is a project namespace`);
     }
   }
+  const snippets = report.discoveries.flatMap((discovery) => discovery.members.map((m) => m.snippet));
+  assert.ok(
+    snippets.some((snippet) => /verified fact/i.test(snippet)),
+    "an adjacent repo's breakthrough (know_fact) comes back labelled"
+  );
+  assert.ok(
+    snippets.some((snippet) => /ruled out/i.test(snippet)),
+    "an adjacent repo's dead end (know_fail) comes back labelled"
+  );
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.slowest < LATENCY_BUDGET_MS);
   assert.equal(report.latencyMs.warm.length, FUZZY_SAMPLE_COUNT);
