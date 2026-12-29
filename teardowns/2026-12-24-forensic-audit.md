@@ -235,7 +235,7 @@ skips loudly.
    every-pair references checking output identity. Three governance shapes: a
    density-constant corpus (gated on near-linear growth), the first generator's corpus
    (reported, see negative #1), and the look-alike worst case. Wall-clock is printed
-   as context only.
+   to stderr, as context only.
 5. Re-derive each of the eight `honest_negative_results` below as a receipt, from the
    snapshot table and the live ledger, and fail if the draft stops citing a figure the
    receipts restate.
