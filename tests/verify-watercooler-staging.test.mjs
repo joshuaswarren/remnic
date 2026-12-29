@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 
 import {
+  FUZZY_SAMPLE_COUNT,
   LATENCY_BUDGET_MS,
   STAGE,
   parseArgs,
@@ -170,6 +171,7 @@ test("deployed staging verifies browsed discoveries and rejects failed warm reca
   let patterns = [pattern("project-payments", "project-checkout")];
   let flagged = 0;
   let failWarm = false;
+  const queries = [];
   const server = createServer(async (request, response) => {
     const route = new URL(request.url, "http://localhost");
     const namespace = route.searchParams.get("namespace");
@@ -177,8 +179,9 @@ test("deployed staging verifies browsed discoveries and rejects failed warm reca
     if (route.pathname === "/engram/v1/recall") {
       let body = "";
       for await (const chunk of request) body += chunk;
-      if (!JSON.parse(body).watercooler) response.end(JSON.stringify({ latencyMs: 1 }));
-      else if (++flagged > 1 && failWarm) {
+      const parsed = JSON.parse(body);
+      if (!parsed.watercooler) response.end(JSON.stringify({ latencyMs: 1 }));
+      else if (queries.push(parsed.query) && ++flagged > 1 && failWarm) {
         response.statusCode = 503;
         response.end(JSON.stringify({ error: "unavailable" }));
       } else response.end(JSON.stringify({ watercooler: { patterns } }));
@@ -230,7 +233,16 @@ test("deployed staging verifies browsed discoveries and rejects failed warm reca
   const failed = await runWatercoolerStagingVerification(args);
   assert.equal(failed.discoveries[0]?.verified, true);
   assert.equal(failed.ok, false);
-  assert.match(failed.failures.join("\n"), /warm.*HTTP 503/);
+  assert.match(failed.failures.join("\n"), /fuzzy-sample-latency: \d+\/50 consecutive/);
+
+  // A deployed corpus answering `--query` is sampled at that query, not at the seeded lesson.
+  patterns = [pattern("project-payments", "project-checkout")];
+  failWarm = false;
+  queries.length = 0;
+  const custom = await runWatercoolerStagingVerification([...args, "--query", "custom corpus topic"]);
+  assert.deepEqual(custom.failures, []);
+  assert.ok(queries.length > FUZZY_SAMPLE_COUNT, "the cold recall plus every fuzzy sample");
+  assert.deepEqual(new Set(queries), new Set(["custom corpus topic"]));
 });
 
 test("redactKeyMaterial strips keys and secrets but keeps the rest of the line", () => {
@@ -247,7 +259,7 @@ test("renderReport prints PASS or FAIL plus every failure line", () => {
     query: STAGE.query,
     projectsSeen: 2,
     discoveries: [],
-    latencyMs: { cold: 34, warm: [10], p50: 10 },
+    latencyMs: { cold: 34, warm: [10], p50: 10, slowest: 10 },
     checks: [],
   };
   const passed = renderReport({ ...base, failures: [] }).join("\n");
@@ -276,5 +288,6 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
     }
   }
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
-  assert.equal(report.latencyMs.warm.length, 5);
+  assert.ok(report.latencyMs.slowest < LATENCY_BUDGET_MS);
+  assert.equal(report.latencyMs.warm.length, FUZZY_SAMPLE_COUNT);
 });
