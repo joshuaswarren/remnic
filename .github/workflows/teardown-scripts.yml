@@ -1,0 +1,32 @@
+name: Teardown scripts
+
+# No path filter: the scripts execute repository code, so any change can break one.
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: teardown-scripts-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  run-twice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      # Without dependencies, teardown #1 skips its contradiction-scan pass.
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/check-teardown-scripts.mjs

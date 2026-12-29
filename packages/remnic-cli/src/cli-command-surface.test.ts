@@ -505,6 +505,36 @@ test("extensions has no reload no-op: it prints the usage without reload (#3544)
   assert.match(result.stdout, /Usage: remnic extensions <list\|show\|validate>/);
 });
 
+test("fresh init supports local commands without an OpenAI key or server token (#4258)", async () => {
+  const cwd = await mkdtemp(path.join(tempHome, "first-run-"));
+  const options = {
+    cwd,
+    env: {
+      OPENAI_API_KEY: undefined,
+      REMNIC_AUTH_TOKEN: undefined,
+      ENGRAM_AUTH_TOKEN: undefined,
+      REMNIC_CONFIG_PATH: undefined,
+      ENGRAM_CONFIG_PATH: undefined,
+    },
+  };
+  const init = await runCli(["init"], options);
+  assert.equal(init.exitCode, 0, init.stderr);
+  const raw = JSON.parse(await readFile(path.join(cwd, "remnic.config.json"), "utf8"));
+  assert.equal(raw.remnic.openaiApiKey, "${OPENAI_API_KEY}");
+
+  for (const [argv, expected] of [
+    [["standup"], /# Standup /],
+    [["okf", "lint"], /okf lint: scanned 0, findings 0/],
+    [["meetings", "list"], /meetings disabled — set meetings\.enabled=true/],
+    [["doctor"], /OPENAI_API_KEY: not set \(required for direct OpenAI-backed extraction\)/],
+  ] satisfies [string[], RegExp][]) {
+    const result = await runCli(argv, options);
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.match(result.stdout, expected);
+    assert.doesNotMatch(result.stderr, /no OpenAI API key|OPENAI_API_KEY/);
+  }
+});
+
 test("init creates remnic.config.json in the cwd and reports the path", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-init-"));
   try {

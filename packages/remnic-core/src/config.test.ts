@@ -774,6 +774,22 @@ test("parseConfig initGateTimeoutMs clamps unsafe values", () => {
   assert.equal(parseConfig({ initGateTimeoutMs: "abc" }).initGateTimeoutMs, 30_000);
 });
 
+test("only the init OpenAI key placeholder is optional (#4258)", () => {
+  const original = process.env.OPENAI_API_KEY;
+  const config = { openaiApiKey: "${OPENAI_API_KEY}" };
+  try {
+    delete process.env.OPENAI_API_KEY;
+    assert.equal(parseConfig(config).openaiApiKey, undefined);
+    assert.throws(() => parseConfig({ openaiApiKey: "prefix-${OPENAI_API_KEY}" }), /OPENAI_API_KEY is not set/);
+    assert.throws(() => parseConfig({ openaiBaseUrl: "${OPENAI_API_KEY}" }), /OPENAI_API_KEY is not set/);
+    process.env.OPENAI_API_KEY = "sk-test";
+    assert.equal(parseConfig(config).openaiApiKey, "sk-test");
+  } finally {
+    if (original === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = original;
+  }
+});
+
 test("parseConfig modelSource=gateway does not inherit OPENAI_API_KEY from the process env", () => {
   const original = process.env.OPENAI_API_KEY;
   process.env.OPENAI_API_KEY = "sk-env-should-not-be-used";
