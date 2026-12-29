@@ -452,8 +452,8 @@ export class BufferSessionFiles {
    *  keeps turn counts only inside each session document, so it reads the
    *  same files and counts the parsed turns — interface parity with the
    *  WAL backend, which answers this without decrypting row bodies. */
-  async peekCounts(): Promise<Map<string, BufferEntryCounts>> {
-    return bufferEntryCounts(await this.loadReadOnly());
+  async peekCounts(activity?: Map<string, number>): Promise<Map<string, BufferEntryCounts>> {
+    return bufferEntryCounts(await this.loadReadOnly(), activity);
   }
 
   private async toBufferState(entries: Map<string, BufferEntryState>): Promise<BufferState> {

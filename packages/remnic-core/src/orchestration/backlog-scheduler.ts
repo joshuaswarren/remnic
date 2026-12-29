@@ -312,8 +312,11 @@ export class BacklogScheduler {
     const capped: string[] = [];
     const pending = new Map<string, number>();
     const entries = await this.deps.liveBufferCounts();
+    let occupied = 0;
     for (const [key, counts] of entries) {
       const held = counts.turns + counts.retainedTurns;
+      // Admission can reclaim empty entries except the default sentinel.
+      if (held > 0 || key === "default") occupied++;
       if (held <= 0 || this.deps.claims.isClaimed(key)) continue;
       if (held >= turnCap) capped.push(key);
       else pending.set(key, held);
@@ -325,7 +328,7 @@ export class BacklogScheduler {
     // budget left, prefer likely single-window completions on alternate live
     // picks. FIFO on the other picks protects large and mid-sized sessions.
     const limit = this.deps.maxSessions?.() ?? Number.POSITIVE_INFINITY;
-    this.entryPressure = entries.size >= limit * 0.8;
+    this.entryPressure = occupied >= limit * 0.8;
     if (!this.entryPressure) this.fifoNext = false;
     const direction = this.entryPressure ? 1 : -1;
     this.bySize = [...this.live].sort((a, b) => direction * (pending.get(a)! - pending.get(b)!)).reverse();
@@ -568,6 +571,7 @@ export function wireBacklogScheduler(
   { minIdleMs = 0, ...options }: BacklogSchedulerOptions & { minIdleMs?: number } = {}
 ): BacklogScheduler {
   const runner = new BufferDrainRunner(orchestrator);
+  let persistedActivity: Map<string, number> | undefined;
   return new BacklogScheduler(
     {
       queue: orchestrator.extractionQueueCoordinator,
@@ -585,7 +589,9 @@ export function wireBacklogScheduler(
         // peekBufferCounts, not loadBuffer/peekBuffer: discovery needs only
         // per-key turn counts — reading whole session entries decrypts and
         // parses every buffered body on every tick.
-        const persisted = await orchestrator.storage.peekBufferCounts();
+        const activity = minIdleMs > 0 ? new Map<string, number>() : undefined;
+        const persisted = await orchestrator.storage.peekBufferCounts(activity);
+        persistedActivity = activity;
         for (const [key, held] of persisted) {
           const current = counts.get(key);
           counts.set(
@@ -617,8 +623,10 @@ export function wireBacklogScheduler(
       breakerSnapshot: () => orchestrator.getExtractionResilienceStatus().breaker,
       maxTurnsPerSession: () => resolveMaxTurnsPerSession(orchestrator.config.bufferMaxTurnsPerSession),
       maxSessions: () => orchestrator.config.bufferMaxSessions,
-      isLiveKeyActive: (key, now) => minIdleMs > 0 &&
-        orchestrator.buffer.getTurns(key).some((turn) => Date.parse(turn.timestamp) > now - minIdleMs),
+      isLiveKeyActive: (key, now) => minIdleMs > 0 && (
+        (persistedActivity?.get(key) ?? -Infinity) > now - minIdleMs ||
+        orchestrator.buffer.getTurns(key).some((turn) => Date.parse(turn.timestamp) > now - minIdleMs)
+      ),
     },
     options
   );

@@ -255,12 +255,13 @@ export interface BufferEntryCounts {
   retainedTurns: number;
 }
 
-export function bufferEntryCounts(state: BufferState): Map<string, BufferEntryCounts> {
+export function bufferEntryCounts(state: BufferState, activity?: Map<string, number>): Map<string, BufferEntryCounts> {
   const out = new Map<string, BufferEntryCounts>();
   const entries = state.entries;
   if (!entries) return out;
   for (const [key, entry] of Object.entries(entries)) {
     out.set(key, { turns: entry.turns.length, retainedTurns: entry.retainedTurns?.length ?? 0 });
+    activity?.set(key, Math.max(latestTurnAt(entry.turns), latestTurnAt(entry.retainedTurns ?? [])));
   }
   return out;
 }
@@ -542,11 +543,15 @@ export function probeWithTimeout<T>(inflight: Promise<T>, timeoutMs: number): Pr
 export const isAcceptedTurn = (t: { acceptedCapture?: boolean; writeNamespaceOverride?: string }): boolean =>
   t.acceptedCapture === true || t.writeNamespaceOverride !== undefined;
 
-export function entryActivityAt(entry: BufferEntryState): number {
-  const lastTurnAt = entry.turns.reduce((latest, turn) => {
+function latestTurnAt(turns: BufferTurn[]): number {
+  return turns.reduce((latest, turn) => {
     const parsed = Date.parse(turn.timestamp);
     return Number.isFinite(parsed) ? Math.max(latest, parsed) : latest;
   }, -1);
+}
+
+export function entryActivityAt(entry: BufferEntryState): number {
+  const lastTurnAt = latestTurnAt(entry.turns);
   const lastExtractionAt =
     entry.lastExtractionAt === null ? Number.NaN : Date.parse(entry.lastExtractionAt);
   return Math.max(
