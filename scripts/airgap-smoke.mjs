@@ -28,7 +28,7 @@ const TOKEN = "airgap-smoke";
 
 const CALLS = "connect,sendto,sendmsg,sendmmsg";
 const ENTRY = /\b(?:connect|sendto|sendmsg|sendmmsg)\(/;
-const ADDRESS = /inet_(?:addr|pton)\((?:AF_INET6, )?"([^"]+)"/;
+const ADDRESS = /inet_(?:addr|pton)\((?:AF_INET6, )?"([^"]+)"/g;
 const DNS_PORT = /sin6?_port=htons\(53\)/;
 // The host's resolver daemons would look a name up for us, out of sight. When none
 // answers, the caller falls back to DNS, and that is counted instead.
@@ -39,9 +39,28 @@ export function isOutbound(line) {
   if (!ENTRY.test(line)) return false;
   if (RESOLVER_SOCKET.test(line)) return !line.includes(" = -1 ");
   if (DNS_PORT.test(line)) return true;
-  const address = ADDRESS.exec(line)?.[1];
-  // No address: a Unix or netlink socket, or a send on a socket whose connect was judged already.
-  return address !== undefined && !/^(?:127\.|::1$|::ffff:127\.)/.test(address);
+  // One sendmmsg can name many addresses. None at all means a Unix or netlink
+  // socket, or a send on a socket whose connect was judged already.
+  return [...line.matchAll(ADDRESS)].some(([, address]) => !/^(?:127\.|::1$|::ffff:127\.)/.test(address));
+}
+
+/** The trace's calls, one per line: strace splits a call in two when another thread interrupts it. */
+export function wholeCalls(trace) {
+  const unfinished = new Map();
+  const calls = [];
+  for (const line of trace.split("\n")) {
+    const pid = line.split(" ", 1)[0];
+    const resumed = /<\.\.\. \w+ resumed>(.*)$/.exec(line);
+    if (line.endsWith("<unfinished ...>")) {
+      unfinished.set(pid, line.slice(0, -"<unfinished ...>".length));
+    } else if (resumed && unfinished.has(pid)) {
+      calls.push(unfinished.get(pid) + resumed[1]);
+      unfinished.delete(pid);
+    } else {
+      calls.push(line);
+    }
+  }
+  return [...calls, ...unfinished.values()]; // killed mid-call: still an attempt
 }
 
 /** Run a command with loopback only. Returns its exit status and every outbound attempt. */
@@ -63,6 +82,7 @@ export function runAirgapped(command, options = {}) {
         "-f",
         "--seccomp-bpf",
         "-q",
+        "-v", // without it, sendmmsg addresses print as [...]
         "-s0",
         "-e",
         "signal=none",
@@ -73,11 +93,12 @@ export function runAirgapped(command, options = {}) {
         "--",
         ...command,
       ],
-      { stdio: "inherit", timeout: 180_000, ...options }
+      // strace ignores SIGTERM.
+      { stdio: "inherit", timeout: 180_000, killSignal: "SIGKILL", ...options }
     );
     let lines = [];
     try {
-      lines = readFileSync(trace, "utf8").split("\n");
+      lines = wholeCalls(readFileSync(trace, "utf8"));
     } catch {
       // Reported below: no trace is not the same as no attempts.
     }
@@ -138,7 +159,7 @@ async function workload() {
     [SERVER_BIN, "--config", config, "--host", "127.0.0.1", "--port", String(PORT)],
     { env, cwd: home, stdio: "inherit" }
   );
-  const exited = new Promise((resolve) => server.once("exit", resolve));
+  const exited = new Promise((resolve) => server.once("exit", (code, signal) => resolve(code ?? signal)));
   try {
     const deadline = Date.now() + 90_000;
     while (
@@ -161,6 +182,8 @@ async function workload() {
     await exited;
     rmSync(home, { recursive: true, force: true });
   }
+  const status = await exited;
+  if (status !== 0) throw new Error(`the server did not shut down cleanly: ${status}`);
 }
 
 function main(argv) {

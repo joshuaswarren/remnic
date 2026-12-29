@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isOutbound } from "../scripts/airgap-smoke.mjs";
+import { isOutbound, wholeCalls } from "../scripts/airgap-smoke.mjs";
 
 // The smoke plants real attempts before each run; these hold the line-by-line judgement.
 const inet = (address, port = 443) =>
@@ -27,6 +27,28 @@ test("a datagram to an address counts without a connect", () => {
     ),
     true
   );
+});
+
+test("every address in a datagram batch is judged", () => {
+  const to = (address) =>
+    `{msg_hdr={msg_name={sa_family=AF_INET, sin_port=htons(9), sin_addr=inet_addr("${address}")}}}`;
+  const batch = (...addresses) => `7 sendmmsg(3, [${addresses.map(to).join(", ")}], ${addresses.length}, 0) = 1`;
+  assert.equal(isOutbound(batch("127.0.0.1", "192.0.2.1")), true);
+  assert.equal(isOutbound(batch("192.0.2.1", "127.0.0.1")), true);
+  assert.equal(isOutbound(batch("127.0.0.1", "127.0.0.2")), false);
+});
+
+test("a call split by another thread is judged whole, once", () => {
+  const trace = [
+    "7 sendmmsg(3,  <unfinished ...>",
+    inet("127.0.0.1").replace(/^7/, "8"),
+    '7 <... sendmmsg resumed>[{msg_hdr={msg_name={sa_family=AF_INET, sin_port=htons(9), sin_addr=inet_addr("192.0.2.1")}}}], 1, 0) = 1',
+    '9 connect(4, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("192.0.2.2")}, 16 <unfinished ...>',
+  ].join("\n");
+  const outbound = wholeCalls(trace).filter(isOutbound);
+  assert.equal(outbound.length, 2);
+  assert.match(outbound[0], /sendmmsg.*192\.0\.2\.1/);
+  assert.match(outbound[1], /192\.0\.2\.2/);
 });
 
 test("a name lookup counts even when the resolver is on loopback", () => {

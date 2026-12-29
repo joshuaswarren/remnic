@@ -13,8 +13,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: airgap-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  # One group per pull request, and one per commit on main, where every run finishes.
+  group: airgap-smoke-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   airgap-smoke:
