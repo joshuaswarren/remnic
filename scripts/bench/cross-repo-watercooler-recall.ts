@@ -101,10 +101,14 @@ async function seedStagingFixture(orchestrator: Orchestrator): Promise<void> {
   // Same-repo memory: visible to the recall, but it is not the discovery.
   await write(NS.beta, `In repo acme/beta the test command is pnpm test (token ${TOKENS.betaLocal}).`);
 
-  // Isolation canary: a project namespace the caller may not read must never
-  // surface — not in the recall and not in the discovery. It proves the
-  // pattern can only be what the caller's own read scope sanctions.
-  await write(NS.secret, `Never-shared benchmark number (token ${TOKENS.secretCanary}).`);
+  // Isolation canary: same rollback phrasing in a project namespace the
+  // caller may not read. Matching the pattern is what makes the canary bite:
+  // an unrelated text would be discarded by the discovery grouping even if an
+  // authorization regression leaked it, so the gate could stay green over a
+  // broken read scope. The alpha/gamma/delta notes are the retrievability
+  // control — the same text surfaces from readable namespaces, so its absence
+  // from the secret one can only mean the read scope held.
+  await write(NS.secret, rollbackNote("acme/secret", TOKENS.secretCanary));
 }
 
 function percentile(sorted: number[], p: number): number {
@@ -234,15 +238,18 @@ try {
       latencies.push(performance.now() - started);
 
       const patterns = out.watercooler?.patterns ?? [];
-      const adjacentMembers = patterns.flatMap((pattern) =>
-        pattern.members.filter((member) =>
-          ADJACENT_PROJECTS.includes(member.project),
-        ),
-      );
+      const allMembers = patterns.flatMap((pattern) => pattern.members);
+      const adjacentMembers = allMembers.filter((member) => ADJACENT_PROJECTS.includes(member.project));
       for (const member of adjacentMembers) surfacedProjects.add(member.project);
       if (adjacentMembers.length > 0 && out.watercooler?.unavailable === undefined) discoveries += 1;
-      if (adjacentMembers.every((member) => typeof member.project === "string" && member.project.length > 0)) {
-        if (adjacentMembers.length > 0) slugs += 1;
+      // Validate every surfaced member before the adjacent filter: a member
+      // whose key went missing is dropped by the filter, so checking only the
+      // survivors could never fail.
+      if (
+        adjacentMembers.length > 0 &&
+        allMembers.every((member) => typeof member.project === "string" && member.project.length > 0)
+      ) {
+        slugs += 1;
       }
 
       const body = JSON.stringify(out);
