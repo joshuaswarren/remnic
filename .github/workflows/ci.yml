@@ -598,3 +598,35 @@ jobs:
           path: shadow-report/shadow-report.*
           if-no-files-found: ignore
           retention-days: 30
+
+  # Live verification that the staging environment carries the seeded
+  # adjacent-repo knowledge fixture (fixtures/staging-knowledge) and that each
+  # record is queryable through the ranked memory-search API. Self-skips with a
+  # notice when the staging secrets are not configured (forks, early adopters).
+  # Deliberately outside the `quality` gate needs: it verifies an operator-run
+  # staging deployment, not this tree.
+  staging-knowledge:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+
+      - name: Verify staging knowledge seed
+        env:
+          REMNIC_STAGING_URL: ${{ secrets.REMNIC_STAGING_URL }}
+          REMNIC_STAGING_TOKEN: ${{ secrets.REMNIC_STAGING_TOKEN }}
+        run: |
+          if [ -z "$REMNIC_STAGING_URL" ] || [ -z "$REMNIC_STAGING_TOKEN" ]; then
+            echo "::notice::REMNIC_STAGING_URL/REMNIC_STAGING_TOKEN secrets are not configured; skipping live staging verification."
+            exit 0
+          fi
+          # Default mode seeds idempotently, then confirms presence + queryability
+          # in every repo scope. Idempotency keys make re-runs duplicate no-ops.
+          node scripts/staging-knowledge/seed-and-verify.mjs

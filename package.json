@@ -1626,6 +1626,7 @@
     "plugin:inspect:runtime": "node scripts/pnpm.mjs --filter @remnic/plugin-openclaw run plugin:inspect:runtime",
     "scan:openclaw-plugin": "node scripts/openclaw-plugin-security-scan.mjs packages/plugin-openclaw",
     "verify:openclaw-clawpack": "node scripts/verify-openclaw-clawpack.mjs",
+    "verify:staging-knowledge": "node scripts/staging-knowledge/seed-and-verify.mjs",
     "bench:list": "node scripts/run-bench-cli.mjs list",
     "bench:run": "node scripts/run-bench-cli.mjs run",
     "bench:compare": "node scripts/run-bench-cli.mjs compare",

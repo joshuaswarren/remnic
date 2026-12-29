@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Synthetic adjacent-repo knowledge seeded into a staging Remnic server for live verification. Two repo scopes (namespaces), three records each. The `stagingseed` marker word keeps every record attributable to this fixture on a shared store. `query` is the fuzzy search a teammate would run; `expect` is the content substring that must appear in some returned snippet.",
+  "records": [
+    {
+      "fixtureId": "relay-token-window",
+      "namespace": "remnic-relay",
+      "category": "fact",
+      "content": "The relay token refresh window is 24 hours on stagingseed deployments; renew before expiry or downstream agents silently lose write access.",
+      "query": "relay token refresh window",
+      "expect": "token refresh window"
+    },
+    {
+      "fixtureId": "relay-retry-backoff",
+      "namespace": "remnic-relay",
+      "category": "fact",
+      "content": "Relay sends use exponential backoff capped at five attempts on stagingseed deployments; a sixth consecutive failure pages the on-call rotation instead of retrying forever.",
+      "query": "relay retry backoff cap",
+      "expect": "backoff capped at five attempts"
+    },
+    {
+      "fixtureId": "relay-payload-limit",
+      "namespace": "remnic-relay",
+      "category": "fact",
+      "content": "Relay payloads larger than 8 MiB are rejected before queueing on stagingseed deployments; chunk oversized uploads or they never reach downstream consumers.",
+      "query": "relay payload size limit",
+      "expect": "larger than 8 MiB"
+    },
+    {
+      "fixtureId": "openclaw-host-floor",
+      "namespace": "openclaw",
+      "category": "fact",
+      "content": "OpenClaw hosts below the recalculated floor fail the host floor check at plugin load on stagingseed deployments; the engram memory surface refuses to advertise until the host upgrades.",
+      "query": "openclaw host floor check",
+      "expect": "host floor check"
+    },
+    {
+      "fixtureId": "openclaw-lcm-archive",
+      "namespace": "openclaw",
+      "category": "fact",
+      "content": "OpenClaw sessions archive transcripts through the LCM layer before extraction runs on stagingseed deployments; observe traffic lands in the archive even when extraction is disabled.",
+      "query": "openclaw transcript archive lcm",
+      "expect": "archive transcripts through the LCM layer"
+    },
+    {
+      "fixtureId": "openclaw-meeting-fallback",
+      "namespace": "openclaw",
+      "category": "fact",
+      "content": "The OpenClaw plugin enables an audio-only meeting fallback when at least two non-wearer speakers are detected in a capture window on stagingseed deployments.",
+      "query": "openclaw audio meeting fallback",
+      "expect": "audio-only meeting fallback"
+    }
+  ]
+}
