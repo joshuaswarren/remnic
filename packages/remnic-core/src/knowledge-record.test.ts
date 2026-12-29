@@ -45,6 +45,13 @@ test("a guess is refused: a kind needs evidence, evidence needs a kind, and the 
   assert.match(issues({ content: CLAIM, knowledge: "know_fact", evidence: "seen", tags: ["know_fail"] }).join(), reserved);
 });
 
+test("the parsed envelope re-parses unchanged: the access boundary re-validates transport output", () => {
+  const first = memoryStoreRequestSchema.parse({ content: CLAIM, knowledge: "know_fact", evidence: "import a.gz -> 40 rows", tags: ["importer"] });
+  const second = memoryStoreRequestSchema.safeParse(first);
+  assert.equal(second.success, true);
+  if (second.success) assert.deepEqual(second.data, first);
+});
+
 test("a record sent again with its own tag is the same record", () => {
   const record = { content: CLAIM, knowledge: "know_fail" as const, evidence: "bad magic", tags: ["importer"] };
   const first = memoryStoreRequestSchema.parse(record);

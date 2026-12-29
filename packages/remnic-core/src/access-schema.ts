@@ -3,7 +3,7 @@
 // field-level detail so consumers get clear feedback on malformed requests.
 
 import { z } from "zod";
-import { composeKnowledgeRecord, KnowledgeKindSchema } from "./knowledge-record.js";
+import { composeKnowledgeRecord, isComposedKnowledgeRecord, KnowledgeKindSchema } from "./knowledge-record.js";
 
 import { EngramAccessInputError, rejectReservedArgumentKey } from "./access-errors.js";
 import type { MemoryCategory } from "./types.js";
@@ -473,8 +473,13 @@ const memoryStoreRequestFields = z.object({
   if (request.evidence && !request.knowledge) {
     refuse("knowledge", 'evidence needs knowledge: "know_fact" or "know_fail"');
   }
-  // Readers trust these tags, so only a complete record of that kind may carry one.
-  if (KnowledgeKindSchema.options.some((kind) => kind !== request.knowledge && request.tags?.includes(kind))) {
+  // Readers trust these tags, so only a complete record of that kind may carry one —
+  // either a raw knowledge+evidence write or the folded record the boundary re-parses.
+  if (
+    KnowledgeKindSchema.options.some(
+      (kind) => kind !== request.knowledge && request.tags?.includes(kind) && !isComposedKnowledgeRecord(kind, request.content)
+    )
+  ) {
     refuse("tags", "know_fact and know_fail are reserved tags: they are set by a matching knowledge value with evidence");
   }
 });
