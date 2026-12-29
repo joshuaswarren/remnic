@@ -102,9 +102,30 @@ def fetch_receipts():
     return None
 
 
-def check_published(arms, q4_total):
+def check_headline(doc, arms):
+    """Check the headline sentences against the log; return their paired tests by receipt key."""
+    text = " ".join(doc.split())
+    winner, baseline = arms[WINNER], arms[BASELINE]
+    claim = re.findall(r"solved \*\*(\d+)/42\*\* held-out GPU kernels in one run, against (\d+)/42", text)
+    check(claim == [(str(winner["OptBench-v5h"]), str(baseline["OptBench-v5h"]))], f"Claim scores {claim} differ from the log")
+    tests = [(int(b), int(c), float(p)) for b, c, p in re.findall(r"b=(\d+), c=(\d+), p=(0\.\d+)", text)]
+    check(len(tests) == 2, "write-up should state two paired tests: v5h, then all 157 tasks")
+    gaps = (winner["OptBench-v5h"] - baseline["OptBench-v5h"], sum(winner.values()) - sum(baseline.values()))
+    for (b, c, p), gap in zip(tests, gaps):
+        check(b - c == gap, f"write-up says b={b} c={c}, but the logged score gap is {gap}")
+        check(round(mcnemar(b, c), 6) == p, f"write-up says p={p}, but b={b} c={c} gives {mcnemar(b, c):.6f}")
+        receipt(f"write-up paired test: b={b} c={c} p={p} (p recomputed; b-c matches the logged gap)")
+    merges = sum("_ties" in arm for arm in arms)
+    corrected = f"{mcnemar(*tests[0][:2]) * merges:.4f}"
+    check(f"over the four gives p={corrected}." in text, f"write-up does not cite the corrected p={corrected}")
+    receipt(f"Bonferroni over {merges} merges: p={corrected}")
+    return dict(zip(("mcnemar_vs_gen6_v5h", "mcnemar_vs_gen6_157"), tests))
+
+
+def check_published(arms, q4_total, paired_tests):
     published = fetch_receipts()
     if published is None:
+        receipt("SKIP exact paired counts (only the published receipt has them)")
         return
     evaluation, soup = published
     lora = evaluation["lora_eval_a100"]
@@ -119,15 +140,10 @@ def check_published(arms, q4_total):
     for key, passed in scores.items():
         check(lora[key].startswith(f"{passed}/"), f"published {key}={lora[key]} but the log says {passed}")
     check(evaluation["merged_q4_k_m_live_verify"]["optbench_v5h"].startswith(f"{q4_total}/"), "published Q4_K_M score differs")
-    for key, delta in (
-        ("mcnemar_vs_gen6_v5h", arms[WINNER]["OptBench-v5h"] - arms[BASELINE]["OptBench-v5h"]),
-        ("mcnemar_vs_gen6_157", sum(arms[WINNER].values()) - sum(arms[BASELINE].values())),
-    ):
-        m = lora[key]
-        check(m["b"] - m["c"] == delta, f"{key}: b-c does not match the logged score gap")
-        check(round(mcnemar(m["b"], m["c"]), 6) == m["p"], f"{key}: p does not recompute")
-        receipt(f"published {key}: b={m['b']} c={m['c']} p={m['p']} (recomputed, matches the logged gap)")
-    receipt(f"published receipts match the campaign log; adapter sha256 {soup['weights_sha256']}")
+    for key, stated in paired_tests.items():
+        found = tuple(lora[key][k] for k in ("b", "c", "p"))
+        check(found == stated, f"published {key} is {found}, but the write-up says {stated}")
+    receipt(f"published scores and paired counts match the log and write-up; adapter sha256 {soup['weights_sha256']}")
 
 
 def git(*args):
@@ -204,13 +220,7 @@ def main():
     arms = check_campaign(doc)
     q4_total, shipped_tasks = check_shipped_file(doc)
 
-    soups = [a for a in arms if "_ties" in a]
-    p = mcnemar(11, 0)
-    corrected = p * len(soups)
-    check(f"{p:.6f}" in doc and f"{corrected:.4f}" in doc, "write-up does not cite the recomputed p-values")
-    receipt(f"exact McNemar b=11 c=0: p={p:.6f}; Bonferroni over {len(soups)} merges: p={corrected:.4f}")
-
-    check_published(arms, q4_total)
+    check_published(arms, q4_total, check_headline(doc, arms))
     with tempfile.TemporaryDirectory() as tmp:
         scripts = fetch_toolkit(tmp)
         if scripts:
