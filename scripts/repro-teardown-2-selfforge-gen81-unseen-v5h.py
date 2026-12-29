@@ -36,6 +36,7 @@ TOOLKIT = "https://github.com/joshuaswarren/SelfForge-Toolkit"
 TOOLKIT_COMMIT = "290fa751dea58133c9970f247ac71e4e9ce58217"
 MANIFEST_SHA256 = "e831a119302622b8fbb6f2116234f7cb86d749c54d6b328faef0643e8fd4cb92"
 WINNER, BASELINE = "moe_ties70_30_d35", "moe_gen6_ctrl"
+SUITE_SIZES = {"General-5": 5, "Canary-50": 50, "OptBench-v4": 60, "OptBench-v5h": 42}
 
 
 def receipt(msg):
@@ -56,8 +57,9 @@ def mcnemar(b, c):
 
 def check_campaign(doc):
     arms = collections.defaultdict(dict)
-    pattern = r"\[(moe_\w+)\].*?(General-5|Canary-50|OptBench-v4|OptBench-v5h)=(\d+)/"
-    for arm, suite, passed in re.findall(pattern, STEM.with_suffix(".campaign.log").read_text()):
+    pattern = r"\[(moe_\w+)\].*?(General-5|Canary-50|OptBench-v4|OptBench-v5h)=(\d+)/(\d+)"
+    for arm, suite, passed, size in re.findall(pattern, STEM.with_suffix(".campaign.log").read_text()):
+        check(int(size) == SUITE_SIZES[suite], f"campaign log has {arm} {suite} out of {size}")
         arms[arm][suite] = int(passed)
     check(len(arms) == 7 and all(len(s) == 4 for s in arms.values()), "campaign log is not 7 arms x 4 suites")
     for arm, s in arms.items():
@@ -78,9 +80,10 @@ def check_shipped_file(doc):
         row = f"| `{family}` | {sum(passed)}/{len(passed)} |"
         check(row in doc, f"write-up is missing the family row: {row}")
     total = sum(r["passed"] for r in rows)
-    check(f"{total}/42" in doc, f"write-up does not cite {total}/42")
+    cited = re.findall(r"(?:Q4_K_M file made from that merge|The Q4_K_M file) solved (\d+/\d+)", " ".join(doc.split()))
+    check(cited == [f"{total}/42"] * 2, f"write-up cites {cited} for the Q4_K_M file, but its rows say {total}/42")
     receipt(f"shipped Q4_K_M task rows: {total}/42, failed {[r['task_id'] for r in rows if not r['passed']]}")
-    return total
+    return total, {r["task_id"]: r["family"] for r in rows}
 
 
 def fetch_receipts():
@@ -137,18 +140,26 @@ def fetch_toolkit(dest):
         git("-C", dest, "fetch", "-q", "--depth", "1", TOOLKIT, TOOLKIT_COMMIT)
         git("-C", dest, "checkout", "-q", "FETCH_HEAD")
     except (OSError, subprocess.SubprocessError) as exc:
-        receipt(f"SKIP task manifest (cannot fetch SelfForge-Toolkit: {type(exc).__name__})")
+        receipt(f"SKIP task manifest and task IDs (cannot fetch SelfForge-Toolkit: {type(exc).__name__})")
         return None
     return Path(dest) / "scripts"
 
 
-def check_manifest(scripts):
-    out = subprocess.run([sys.executable, "optbench_v5h.py", "--verify-manifest"],
+def run_manifest_tool(scripts, flag):
+    out = subprocess.run([sys.executable, "optbench_v5h.py", flag],
                          cwd=scripts, capture_output=True, text=True, check=False)
-    check(out.returncode == 0, f"task manifest check failed: {out.stderr[-400:]}")
-    manifest = json.loads(out.stdout)
+    check(out.returncode == 0, f"optbench_v5h.py {flag} failed: {out.stderr[-400:]}")
+    return out.stdout
+
+
+def check_manifest(scripts, shipped_tasks):
+    manifest = json.loads(run_manifest_tool(scripts, "--verify-manifest"))
     check(manifest["heldout_manifest_sha256"] == MANIFEST_SHA256 and manifest["tasks"] == 42, "task manifest drifted")
     receipt(f"task manifest: 42 tasks, 7 families, none shared with the public split, sha256 {MANIFEST_SHA256}")
+    # --list prints: task_id  tier  family  variant
+    listed = {f[0]: f[2] for f in map(str.split, run_manifest_tool(scripts, "--list").splitlines())}
+    check(shipped_tasks == listed, "shipped-file task IDs or families differ from the manifest")
+    receipt("shipped Q4_K_M task rows match the manifest's 42 task IDs and families")
 
 
 def run_live(scripts, endpoint, model, out_path):
@@ -191,7 +202,7 @@ def main():
     doc = STEM.with_suffix(".md").read_text()
     check("\n## honest_negative_results\n" in doc, "honest_negative_results section missing")
     arms = check_campaign(doc)
-    q4_total = check_shipped_file(doc)
+    q4_total, shipped_tasks = check_shipped_file(doc)
 
     soups = [a for a in arms if "_ties" in a]
     p = mcnemar(11, 0)
@@ -203,7 +214,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         scripts = fetch_toolkit(tmp)
         if scripts:
-            check_manifest(scripts)
+            check_manifest(scripts, shipped_tasks)
         if args.endpoint:
             check(scripts is not None, "--endpoint needs SelfForge-Toolkit")
             run_live(scripts, args.endpoint, args.model, args.out)

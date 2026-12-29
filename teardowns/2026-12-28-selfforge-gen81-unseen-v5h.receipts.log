@@ -12,5 +12,6 @@
 [receipt] published mcnemar_vs_gen6_157: b=15 c=3 p=0.007538 (recomputed, matches the logged gap)
 [receipt] published receipts match the campaign log; adapter sha256 8a1894e8669c109d1e262cb67c39d352d594712528aa4c0d9bd3d0f7c50211a5
 [receipt] task manifest: 42 tasks, 7 families, none shared with the public split, sha256 e831a119302622b8fbb6f2116234f7cb86d749c54d6b328faef0643e8fd4cb92
+[receipt] shipped Q4_K_M task rows match the manifest's 42 task IDs and families
 [receipt] SKIP live benchmark (pass --endpoint on a CUDA host)
 [receipt] teardown #2 repro complete
