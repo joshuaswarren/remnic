@@ -96,6 +96,7 @@ test("the CLI exit code follows the gate, and an unusable report fails", async (
 
 test("the staging-watercooler-latency-gate job gates the uploaded report", async () => {
   const workflow = await readFile(new URL("../.github/workflows/ci-staging.yml", import.meta.url), "utf8");
+  assert.match(workflow, /^name: ci\/staging$/m);
   const start = workflow.indexOf("\n  staging-watercooler-latency-gate:\n");
   assert.notEqual(start, -1, "the job exists under its exact name");
   const job = workflow.slice(start);
