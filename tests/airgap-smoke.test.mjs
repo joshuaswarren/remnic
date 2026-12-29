@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { isOutbound, wholeCalls } from "../scripts/airgap-smoke.mjs";
+import { EXIT_CODES, egressReceipt, isOutbound, wholeCalls } from "../scripts/airgap-smoke.mjs";
+
+const SCRIPT = fileURLToPath(new URL("../scripts/airgap-smoke.mjs", import.meta.url));
 
 // The smoke plants real attempts before each run; these hold the line-by-line judgement.
 const inet = (address, port = 443) =>
@@ -65,4 +72,46 @@ test("local sockets and other trace lines do not count", () => {
     false
   );
   assert.equal(isOutbound("7 +++ exited with 0 +++"), false);
+});
+
+test("only a counted zero from a run that succeeded passes", () => {
+  const judge = (run) => {
+    const { result, outboundCalls } = egressReceipt({ workload: "test", ...run });
+    return [result, outboundCalls, EXIT_CODES[result]];
+  };
+  assert.deepEqual(judge({ status: 0, outbound: [] }), ["pass", 0, 0]);
+  assert.deepEqual(judge({ status: 0, outbound: [inet("192.0.2.1")] }), ["fail", 1, 1]);
+  assert.deepEqual(judge({ status: 1, outbound: [] }), ["fail", 0, 1]);
+  assert.deepEqual(judge({ status: null, outbound: [] }), ["fail", 0, 1]);
+  assert.deepEqual(judge({ error: "no completed trace" }), ["unproven", null, 2]);
+});
+
+test("a run that cannot count replaces an earlier receipt and does not claim zero", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "airgap-receipt-"));
+  const file = path.join(dir, "receipt.json");
+  try {
+    writeFileSync(file, '{"result":"pass","outboundCalls":0}');
+    // An empty PATH hides unshare and strace, whatever this host has installed.
+    const run = spawnSync(process.execPath, [SCRIPT, "--receipt", file, "--", "tool", "--key=s3cret"], {
+      env: { PATH: dir },
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 2, run.stderr);
+    const text = readFileSync(file, "utf8");
+    const receipt = JSON.parse(text);
+    assert.equal(receipt.result, "unproven");
+    assert.equal(receipt.outboundCalls, null);
+    assert.match(receipt.error, /no completed trace/);
+    assert.doesNotMatch(text, /s3cret/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a bad argument stops the run instead of dropping the receipt", () => {
+  for (const args of [["--receipt"], ["--receipt", "--", "true"], ["--reciept", "receipt.json"]]) {
+    const run = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" });
+    assert.equal(run.status, 2);
+    assert.match(run.stderr, /needs a file|unknown argument/);
+  }
 });

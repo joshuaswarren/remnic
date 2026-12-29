@@ -49,4 +49,13 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Air-gapped smoke (fails on any outbound call)
-        run: node scripts/airgap-smoke.mjs
+        id: smoke
+        run: node scripts/airgap-smoke.mjs --receipt "$RUNNER_TEMP/airgap-egress-receipt.json"
+
+      - name: Upload the egress receipt
+        if: always() && steps.smoke.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: airgap-egress-receipt
+          path: ${{ runner.temp }}/airgap-egress-receipt.json
+          if-no-files-found: error
