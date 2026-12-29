@@ -52,6 +52,7 @@ import { log } from "../logger.js";
 import { composeMemoryEnvelope } from "../write-envelope.js";
 import { resolveConversationContextCapabilities } from "../capabilities.js";
 import { excludeSupportPassportPrivateMemories } from "../support-passport/card-projection.js";
+import { isLiveDreamMemory, runDreamTransitions, type DreamTransition } from "../maintenance/dream-transitions.js";
 
 /** Dependencies injected by the orchestrator. All stable references or
  *  live accessors. */
@@ -94,6 +95,7 @@ export class SemanticConsolidationCoordinator {
     thresholdOverride?: number;
     force?: boolean;
     storage?: StorageManager;
+    transitions?: readonly DreamTransition[];
   }): Promise<SemanticConsolidationResult> {
     const targetStorage = options?.storage ?? this.deps.getStorage();
     const result: SemanticConsolidationResult = {
@@ -111,7 +113,18 @@ export class SemanticConsolidationCoordinator {
 
     log.info("[semantic-consolidation] starting run");
 
-    const allMemories = excludeSupportPassportPrivateMemories(await targetStorage.readAllMemories());
+    const corpus = excludeSupportPassportPrivateMemories(await targetStorage.readAllMemories());
+    const now = Date.now();
+    const allMemories = corpus.filter((memory) => isLiveDreamMemory(memory, targetStorage.dir, now));
+    // An explicit REM delta replaces, rather than supplements, automatic cluster synthesis.
+    // Never interpret an LLM's free-form response as permission to supersede or expire.
+    if (options?.transitions !== undefined) {
+      result.dream = await runDreamTransitions(
+        targetStorage, allMemories, options.transitions, now, options.dryRun === true,
+      );
+      result.memoriesConsolidated = result.dream.writtenIds.length;
+      return result;
+    }
     if (allMemories.length < 10) {
       log.debug("[semantic-consolidation] too few memories, skipping");
       return result;
