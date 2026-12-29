@@ -143,7 +143,8 @@ and paired counts against the committed receipt JSON, compares that JSON byte fo
 Hugging Face, fetches the seven benchmark scripts at the pinned toolkit commit
 (`290fa751dea58133c9970f247ac71e4e9ce58217`) and checks each against its committed SHA-256,
 and verifies the hash of the 42-task manifest. The three network steps (Hugging Face,
-benchmark scripts, task manifest) skip with a receipt when the network is down. No GPU is
+benchmark scripts, task manifest) skip with a receipt when the network is down. They report
+on stderr, so stdout repeats exactly; the committed log holds both streams. No GPU is
 needed. The second output line names the commit and Python that ran; the committed log was
 captured from a fresh clone of this branch. To check the scripts by hand, run
 `sha256sum -c` on that file from the root of a toolkit checkout at the pinned commit.
@@ -153,7 +154,8 @@ used `llama.cpp` commit `fb8774a79`. The live run executes code written by the m
 a disposable machine.
 
 ```bash
-hf download joshuaswarren/SelfForge-35B SelfForge-35B-Gen8.1-F16-LoRA.gguf --local-dir models
+hf download joshuaswarren/SelfForge-35B SelfForge-35B-Gen8.1-F16-LoRA.gguf \
+  --revision 6b908430f7390882fa17a858bb9ec9c6668eae41 --local-dir models
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "Q8_0/*" --local-dir models
 
 llama-quantize --allow-requantize \
@@ -169,7 +171,15 @@ llama-server -m models/qwen4-base-Q4_K_M.gguf \
 ```
 
 To score the shipped file, serve `SelfForge-35B-Gen8.1-Q4_K_M.gguf` without `--lora`. For the
-baseline, serve `SelfForge-35B-Gen6-Q4_K_M.gguf`. The script reports a live score and never
+baseline, serve `SelfForge-35B-Gen6-Q4_K_M.gguf`. Each is about 36 GB, from the same revision:
+
+```bash
+hf download joshuaswarren/SelfForge-35B \
+  SelfForge-35B-Gen8.1-Q4_K_M.gguf SelfForge-35B-Gen6-Q4_K_M.gguf \
+  --revision 6b908430f7390882fa17a858bb9ec9c6668eae41 --local-dir models
+```
+
+The script reports a live score and never
 fails on it. It uses the public toolkit's verifier, which times the slow reference kernels a
 little differently from the campaign's wrapper, so a task near its speedup limit can flip.
 This live path has not been run on a GPU from this script.

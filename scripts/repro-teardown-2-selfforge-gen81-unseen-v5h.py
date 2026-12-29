@@ -22,6 +22,7 @@ Exit status reflects verification failures only. A live score is reported, never
 import argparse
 import collections
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -52,6 +53,11 @@ SUITE_SIZES = {"General-5": 5, "Canary-50": 50, "OptBench-v4": 60, "OptBench-v5h
 
 def receipt(msg):
     print(f"[receipt] {msg}", flush=True)
+
+
+def network_receipt(msg):
+    """Report a step that depends on the network. stdout must repeat, so this goes to stderr."""
+    print(f"[receipt] {msg}", file=sys.stderr, flush=True)
 
 
 def check(ok, msg):
@@ -124,12 +130,12 @@ def load_receipts():
         except urllib.error.HTTPError as exc:
             # Rate limits and server errors are outages; any other status means the receipt moved.
             check(exc.code == 429 or exc.code >= 500, f"published {name} is gone: HTTP {exc.code}")
-            receipt(f"SKIP comparing {name} with Hugging Face (HTTP {exc.code})")
-        except OSError as exc:
-            receipt(f"SKIP comparing {name} with Hugging Face (network: {exc})")
+            network_receipt(f"SKIP comparing {name} with Hugging Face (HTTP {exc.code})")
+        except (OSError, http.client.HTTPException) as exc:  # the latter: a truncated download
+            network_receipt(f"SKIP comparing {name} with Hugging Face (network: {exc})")
         else:
             check(published == raw, f"committed {name} differs from the published file")
-            receipt(f"committed {name} is byte-identical to Hugging Face, sha256 {hashlib.sha256(raw).hexdigest()}")
+            network_receipt(f"committed {name} is byte-identical to Hugging Face, sha256 {hashlib.sha256(raw).hexdigest()}")
     return out
 
 
@@ -164,9 +170,12 @@ def check_published(arms, q4_total, paired_tests):
         "coding_canary_50": arms[WINNER]["Canary-50"], "general_5": arms[WINNER]["General-5"],
         "combined_157": sum(arms[WINNER].values()),
     }
+    sizes = {"optbench_v5h": 42, "optbench_v4": 60, "coding_canary_50": 50, "general_5": 5, "combined_157": 157}
     for key, passed in scores.items():
-        check(lora[key].startswith(f"{passed}/"), f"published {key}={lora[key]} but the log says {passed}")
-    check(evaluation["merged_q4_k_m_live_verify"]["optbench_v5h"].startswith(f"{q4_total}/"), "published Q4_K_M score differs")
+        # A score may carry a speedup suffix: "41/42 (329.694x)".
+        check(lora[key].split()[0] == f"{passed}/{sizes[key]}", f"published {key}={lora[key]} but the log says {passed}/{sizes[key]}")
+    q4 = evaluation["merged_q4_k_m_live_verify"]["optbench_v5h"]
+    check(q4.split()[0] == f"{q4_total}/42", f"published Q4_K_M score is {q4}, but its rows say {q4_total}/42")
     for key, stated in paired_tests.items():
         found = tuple(lora[key][k] for k in ("b", "c", "p"))
         check(found == stated, f"published {key} is {found}, but the write-up says {stated}")
@@ -174,7 +183,8 @@ def check_published(arms, q4_total, paired_tests):
 
 
 def git(*args):
-    subprocess.run(["git", *args], check=True, capture_output=True, text=True, timeout=300, env=GIT_ENV)
+    # Short enough that a stalled fetch still skips inside the 5-minute limit CI gives this script.
+    subprocess.run(["git", *args], check=True, capture_output=True, text=True, timeout=120, env=GIT_ENV)
 
 
 def fetch_toolkit(dest):
@@ -183,7 +193,7 @@ def fetch_toolkit(dest):
         git("-C", dest, "fetch", "-q", "--depth", "1", TOOLKIT, TOOLKIT_COMMIT)
         git("-C", dest, "checkout", "-q", "FETCH_HEAD")
     except (OSError, subprocess.SubprocessError) as exc:
-        receipt(f"SKIP task manifest and task IDs (cannot fetch SelfForge-Toolkit: {type(exc).__name__})")
+        network_receipt(f"SKIP task manifest and task IDs (cannot fetch SelfForge-Toolkit: {type(exc).__name__})")
         return None
     return Path(dest) / "scripts"
 
@@ -198,11 +208,11 @@ def run_manifest_tool(scripts, flag):
 def check_manifest(scripts, shipped_tasks):
     manifest = json.loads(run_manifest_tool(scripts, "--verify-manifest"))
     check(manifest["heldout_manifest_sha256"] == MANIFEST_SHA256 and manifest["tasks"] == 42, "task manifest drifted")
-    receipt(f"task manifest: 42 tasks, 7 families, none shared with the public split, sha256 {MANIFEST_SHA256}")
+    network_receipt(f"task manifest: 42 tasks, 7 families, none shared with the public split, sha256 {MANIFEST_SHA256}")
     # --list prints: task_id  tier  family  variant
     listed = {f[0]: f[2] for f in map(str.split, run_manifest_tool(scripts, "--list").splitlines())}
     check(shipped_tasks == listed, "shipped-file task IDs or families differ from the manifest")
-    receipt("shipped Q4_K_M task rows match the manifest's 42 task IDs and families")
+    network_receipt("shipped Q4_K_M task rows match the manifest's 42 task IDs and families")
 
 
 def check_toolkit_scripts(root):
@@ -213,7 +223,7 @@ def check_toolkit_scripts(root):
     drifted = [path for digest, path in pins
                if hashlib.sha256((root / path).read_bytes()).hexdigest() != digest]
     check(not drifted, f"benchmark scripts differ from the pinned hashes: {drifted}")
-    receipt(f"benchmark scripts at {TOOLKIT_COMMIT[:7]}: {len(pins)} pinned, all sha256 match")
+    network_receipt(f"benchmark scripts at {TOOLKIT_COMMIT[:7]}: {len(pins)} pinned, all sha256 match")
 
 
 def run_live(scripts, endpoint, model, out_path):
