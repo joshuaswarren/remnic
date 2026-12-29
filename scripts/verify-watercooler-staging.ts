@@ -1085,7 +1085,7 @@ export async function runWatercoolerStagingVerification(
     // repo slug. A verified member is by construction adjacent and its slug
     // matches its namespace, so the checks below only count verified members
     // and reject any surfaced record whose payload slug is missing.
-    let agentQuery: WatercoolerStagingReport["agentQuery"];
+    let agentQuery: WatercoolerStagingReport["agentQuery"] = undefined;
     if (!external) {
       const agentDiscovery = plainParsed?.watercooler;
       const agentVerified =
@@ -1221,7 +1221,6 @@ export async function runWatercoolerStagingVerification(
       query: options.query,
       projectsSeen: discovery?.projectsSeen ?? 0,
       discoveries,
-      ...(agentQuery !== undefined ? { agentQuery } : {}),
       scopedRecall,
       latencyMs: {
         cold: cold.elapsedMs,
@@ -1237,6 +1236,7 @@ export async function runWatercoolerStagingVerification(
       checks: log.entries,
       failures,
     };
+    if (agentQuery !== undefined) report.agentQuery = agentQuery;
     return report;
   } finally {
     if (staging) {
