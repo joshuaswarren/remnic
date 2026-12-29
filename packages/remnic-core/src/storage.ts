@@ -6363,6 +6363,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   /** Without a limit rebuild in evidence order; otherwise take a fair batch for this pass. */
   async refreshEntitySynthesisQueue(attemptLimit?: number): Promise<string[]> {
     if (attemptLimit !== undefined && (!Number.isSafeInteger(attemptLimit) || attemptLimit <= 0)) return [];
+    const revision = this.getEntityMutationVersion();
     const staleEntityNames = await listStaleEntitySynthesisNames(
       await this.listEntityNames(),
       async (entityName) => {
@@ -6380,7 +6381,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
       // Admit each still-stale name once in waiting order, then new arrivals.
       const pending = new Set(staleEntityNames);
-      const waiting = (await this.readEntitySynthesisQueue()).filter(name => pending.delete(name));
+      const previous = await this.readEntitySynthesisQueue();
+      // A newer pass admitted work absent from our snapshot. Leave its rotation intact.
+      if (revision !== this.getEntityMutationVersion() && previous.some(name => !pending.has(name))) return [];
+      const waiting = previous.filter(name => pending.delete(name));
       const queue = waiting.concat([...pending]);
       const batch = queue.slice(0, attemptLimit);
       // Success removes the name; failed attempts stay at the tail across restarts.
@@ -6398,10 +6402,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   private async writeEntitySynthesisQueue(entityNames: string[]): Promise<void> {
-    await this.writeStorageSecureFile(
-      this.entitySynthesisQueuePath,
-      JSON.stringify({ updatedAt: new Date().toISOString(), entityNames }, null, 2) + "\n"
-    );
+    const state = { updatedAt: new Date().toISOString(), entityNames };
+    await this.writeStorageSecureFile(this.entitySynthesisQueuePath, JSON.stringify(state, null, 2) + "\n");
   }
 
   async migrateEntityFilesToCompiledTruthTimeline(): Promise<{ total: number; migrated: number }> {

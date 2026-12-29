@@ -4368,6 +4368,25 @@ test("overlapping synthesis passes rotate once each and recover damaged queue or
   }
 });
 
+test("an older scan cannot replace a newer rotation that admitted another entity", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-overlap-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const slow = new StorageManager(dir);
+  const fast = new StorageManager(dir);
+  await slow.ensureDirectories();
+  await slow.writeEntity("Cedar", "project", ["Pending evidence."], { source: "extraction" });
+  await slow.refreshEntitySynthesisQueue(1);
+  const list = slow.listEntityNames.bind(slow);
+  t.mock.method(slow, "listEntityNames", async () => {
+    const names = await list();
+    await fast.writeEntity("Falcon", "project", ["New arrival."], { source: "extraction" });
+    await fast.refreshEntitySynthesisQueue(1);
+    return names;
+  });
+  assert.deepEqual(await slow.refreshEntitySynthesisQueue(1), []);
+  assert.deepEqual(await fast.refreshEntitySynthesisQueue(1), [normalizeEntityName("Falcon", "project")]);
+});
+
 test("refreshEntitySynthesisQueue keeps canonical filenames when headings drift", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-synthesis-queue-filename-"));
   try {
