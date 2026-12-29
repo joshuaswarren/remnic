@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { parseConfig } from "./config.js";
 import { EmbeddingFallback } from "./embedding-fallback.js";
 import { HnswIndex } from "./hnsw-index.js";
+import { createRecallCacheScope } from "./qmd-recall-cache.js";
 import {
   clearHostEmbeddingProvidersForTest,
   registerHostEmbeddingProvider,
@@ -53,6 +54,31 @@ function annConfig(memoryDir: string) {
     embeddingAnnIndexEnabled: true,
   });
 }
+
+test("scoped fallback reuses only the query vector and searches the current index", async (t) => {
+  const memoryDir = await newMemoryDir();
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  let calls = 0;
+  t.after(registerHostEmbeddingProvider(memoryDir, {
+    id: "test",
+    async embed(text) {
+      calls++;
+      return vectorFor(text);
+    },
+  }));
+  const config = annConfig(memoryDir);
+  const fallback = new EmbeddingFallback(config);
+  const search = () => createRecallCacheScope(config, { query: ALPHA, namespaces: ["alpha"] })(
+    () => fallback.search(ALPHA, 1),
+  );
+  await fallback.indexFile("mem-a", ALPHA, "namespaces/alpha/facts/a.md");
+  assert.equal((await search())[0]?.id, "mem-a");
+  assert.equal((await search())[0]?.id, "mem-a");
+  assert.equal(calls, 2, "one document + one query");
+  await fallback.removeFromIndex("mem-a");
+  assert.deepEqual(await search(), []);
+  assert.equal(calls, 3, "a direct index deletion also evicts the cached vector");
+});
 
 test("indexFile after an ANN search makes the new entry searchable", async (t) => {
   const memoryDir = await newMemoryDir();

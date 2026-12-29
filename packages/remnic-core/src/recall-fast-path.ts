@@ -11,6 +11,7 @@ import { MEMORY_CONTEXT_UNAVAILABLE_NOTE } from "./recall-context-composition.js
 import { tokenCapabilityStore } from "./access-token-capabilities.js";
 import { resolveInteractiveBudgetCeilingMs } from "./orchestration/recall-interactive.js";
 import { resolveRecallStateViewActive } from "./recall-state-view-admission.js";
+import { recallCacheEpoch } from "./qmd-recall-cache.js";
 import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 import type { ServerResponse } from "node:http";
 import { resolvePrincipal } from "./namespaces/principal.js";
@@ -328,6 +329,7 @@ export type RecallFastPathTurn = {
 
 export class RecallFastPath {
   private cache = new Map<string, { result: EngramAccessRecallResponse; expiresAtMs: number }>();
+  private storageEpoch = recallCacheEpoch();
   private generation = 0;
   private hardGeneration = 0;
   /** Default warm window for identical chunk recalls (hourly OMP/AGY probes). */
@@ -346,7 +348,15 @@ export class RecallFastPath {
     return this.cacheTtlMs < Number.POSITIVE_INFINITY;
   }
 
+  // Storage writes may originate outside this HTTP server, including a second orchestrator.
+  private syncStorageEpoch(): void {
+    if (this.storageEpoch === recallCacheEpoch()) return;
+    this.storageEpoch = recallCacheEpoch();
+    this.invalidate();
+  }
+
   beginHttpTurn(parts: RecallFastPathCacheKeyParts): RecallFastPathTurn {
+    this.syncStorageEpoch();
     const generation = this.generation;
     const hardGeneration = this.hardGeneration;
     if (!this.enabled) {
@@ -357,9 +367,12 @@ export class RecallFastPath {
   }
 
   lookup(key: string): EngramAccessRecallResponse | undefined {
+    this.syncStorageEpoch();
     const hit = this.cache.get(key);
     if (!hit) return undefined;
+    this.cache.delete(key);
     if (hit.expiresAtMs <= Date.now()) return undefined;
+    this.cache.set(key, hit);
     return hit.result;
   }
 
@@ -370,6 +383,7 @@ export class RecallFastPath {
     hardGenerationAtRecallStart: number = generationAtRecallStart,
   ): void {
     if (!this.enabled) return;
+    this.syncStorageEpoch();
     // A recall that began before a FULL invalidation must never repopulate the
     // cache — memory_store's clear has to be absolute (#3841 review).
     if (this.hardGeneration !== hardGenerationAtRecallStart) return;
@@ -378,6 +392,7 @@ export class RecallFastPath {
     // caching fresh successes that raced a mutation, but still memoize stable deadline
     // degradations so warm hourly probes are not starved by background observe lanes.
     if (!stableDegraded && this.generation !== generationAtRecallStart) return;
+    this.cache.delete(key);
     if (this.cache.size >= RECALL_FAST_PATH_MAX_ENTRIES) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
