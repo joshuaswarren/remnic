@@ -327,12 +327,12 @@ function scopedMember(namespace, sharedMemory) {
 /**
  * Every scope answers every query with one pattern grouping the other scopes'
  * shared memories, except the slugs in `omit` — those repos go unrecalled.
- * Stored text is the seeded memory itself.
+ * The pattern lists every project but returns at most four members.
  */
-function scopedFixture(omit = []) {
+function scopedFixture(omit = [], seeds = SCOPED_SEEDS) {
   const responses = new Map();
-  for (const seed of SCOPED_SEEDS) {
-    const members = SCOPED_SEEDS.filter((other) => other.slug !== seed.slug && !omit.includes(other.slug)).map((other) =>
+  for (const seed of seeds) {
+    const members = seeds.filter((other) => other.slug !== seed.slug && !omit.includes(other.slug)).map((other) =>
       scopedMember(other.namespace, other.sharedMemory)
     );
     responses.set(seed.slug, {
@@ -341,13 +341,13 @@ function scopedFixture(omit = []) {
           sharedTerms: ["webhook", "backoff", "retry", "ingest"],
           projects: members.map((member) => member.namespace),
           touchesThisRecall: false,
-          members,
+          members: members.slice(0, 4),
         },
       ],
       projectsSeen: members.length,
     });
   }
-  const contentByNamespace = new Map(SCOPED_SEEDS.map((seed) => [seed.namespace, seed.sharedMemory]));
+  const contentByNamespace = new Map(seeds.map((seed) => [seed.namespace, seed.sharedMemory]));
   return {
     recall: async (scope) => responses.get(scope.slug) ?? null,
     readMemory: (namespace) => Promise.resolve(contentByNamespace.get(namespace) ?? null),
@@ -384,6 +384,56 @@ test("assertScopedAdjacentRecall passes when every scoped response includes the 
   assert.equal(asked.length, SCOPED_SEEDS.length * SCOPED_RECALL_QUERIES.length);
   const askedQueries = new Set(asked.map(([, query]) => query));
   assert.deepEqual([...askedQueries].sort(), [...SCOPED_RECALL_QUERIES].sort());
+});
+
+const SIX_SCOPED_SEEDS = STAGE.sharedMemoryVariants.map((sharedMemory, index) => ({
+  slug: `forge-${index}`,
+  project: `project-${index}`,
+  namespace: `project-${index}`,
+  sharedMemory,
+}));
+
+test("assertScopedAdjacentRecall verifies six repos across four-member responses", async () => {
+  // Vary the ranking across queries so each repo is verified in at least one response.
+  const first = scopedFixture([], SIX_SCOPED_SEEDS);
+  const second = scopedFixture([], [...SIX_SCOPED_SEEDS].reverse());
+  const queries = SCOPED_RECALL_QUERIES.slice(0, 2);
+  const outcome = await assertScopedAdjacentRecall(
+    SIX_SCOPED_SEEDS,
+    queries,
+    (scope, query) => (query === queries[0] ? first : second).recall(scope),
+    first.readMemory
+  );
+  assert.deepEqual(outcome.problems, []);
+  assert.equal(outcome.pass, true);
+  assert.deepEqual(outcome.foundAdjacentSlugs, SIX_SCOPED_SEEDS.map(({ slug }) => slug));
+});
+
+test("assertScopedAdjacentRecall requires stored evidence for every repo, not just project listings", async () => {
+  const fixture = scopedFixture([], SIX_SCOPED_SEEDS);
+  const outcome = await assertScopedAdjacentRecall(
+    SIX_SCOPED_SEEDS,
+    SCOPED_RECALL_QUERIES,
+    fixture.recall,
+    fixture.readMemory
+  );
+  assert.equal(outcome.pass, false);
+  assert.deepEqual(outcome.problems, ["no verified adjacent-repo item(s) across scoped recalls for forge-5"]);
+  assert.ok(!outcome.foundAdjacentSlugs.includes("forge-5"));
+});
+
+test("assertScopedAdjacentRecall rejects a response with fewer than four verified adjacent repos in a six-repo run", async () => {
+  const fixture = scopedFixture([], SIX_SCOPED_SEEDS);
+  const outcome = await assertScopedAdjacentRecall(
+    SIX_SCOPED_SEEDS,
+    SCOPED_RECALL_QUERIES,
+    fixture.recall,
+    (namespace) =>
+      // Shares the pattern terms but is not the memory that was seeded.
+      namespace === SIX_SCOPED_SEEDS[0].namespace ? Promise.resolve(`Ingest: ${LESSON}`) : fixture.readMemory(namespace)
+  );
+  assert.equal(outcome.pass, false);
+  assert.match(outcome.problems[0], /expected 4 verified adjacent repos, found 3/);
 });
 
 test("assertScopedAdjacentRecall names the scope and adjacent repo whose expected item is missing", async () => {

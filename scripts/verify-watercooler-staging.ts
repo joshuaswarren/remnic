@@ -15,8 +15,9 @@
  *
  * The local run also asserts adjacent-repo discovery recall across seeded repo
  * scopes: a fixed set of seeded queries is asked from at least two distinct
- * repos and each response must include the shared memories seeded in the
- * other repos (#17607 G19).
+ * repos. Each response must include verified adjacent memories up to the
+ * per-pattern member cap, and the responses together must cover every repo
+ * (#17607 G19).
  */
 
 import { spawnSync } from "node:child_process";
@@ -32,7 +33,7 @@ import { pathToFileURL } from "node:url";
 import { EngramAccessHttpServer, EngramAccessService, Orchestrator, parseConfig } from "@remnic/core";
 import { z } from "zod";
 
-import { watercoolerProjectKey } from "../packages/remnic-core/src/watercooler-recall.js";
+import { MAX_MEMBERS_PER_PATTERN, watercoolerProjectKey } from "../packages/remnic-core/src/watercooler-recall.js";
 
 export const LATENCY_BUDGET_MS = 1000;
 /** Consecutive fuzzy recalls the latency gate requires, each answering in budget. */
@@ -499,19 +500,29 @@ export interface ScopedAdjacentRecallResult {
   problems: string[];
 }
 
+/** Count only returned members backed by the exact seeded memory, not project listings. */
+async function matchSeededMembers(
+  discoveries: VerifiedDiscovery[],
+  seeds: readonly QueryScopeSeed[],
+  readMemory: MemoryReader
+): Promise<Set<string>> {
+  const matches = new Set<string>();
+  for (const { members } of discoveries) {
+    for (const member of members) {
+      if (!member.verified) continue;
+      const seed = seeds.find(({ project }) => project === member.project);
+      if (seed && (await readMemory(member.namespace, member.path))?.includes(seed.sharedMemory)) {
+        matches.add(seed.slug);
+      }
+    }
+  }
+  return matches;
+}
+
 /**
- * Assert adjacent-repo discovery recall across seeded repo scopes (#17607 G19).
- *
- * Every seeded query is asked from every scope through `recall`. Each response
- * must include the shared memory seeded in every other scope, as a verified
- * discovery member whose project is that scope's and whose stored text carries
- * the seeded memory verbatim. Members are verified through `readMemory` the
- * same way `verifyDiscoveries` does. Because home-project hits are never
- * reported as discoveries, a missing other-scope item is a recall gap, not a
- * seeding artifact.
- *
- * At least two scopes are required: a single scope can never leave home, so it
- * cannot span distinct repo scopes.
+ * Ask every seeded query from every scope. The shared lesson can form a single
+ * pattern, so each response must verify as many adjacent repos as that pattern
+ * can return. Every seed must still be verified at least once across all recalls.
  */
 export async function assertScopedAdjacentRecall(
   scopes: readonly QueryScopeSeed[],
@@ -547,6 +558,7 @@ export async function assertScopedAdjacentRecall(
   const found = new Set<string>();
   for (const scope of scopes) {
     const others = scopes.filter((other) => other.project !== scope.project);
+    const required = Math.min(others.length, MAX_MEMBERS_PER_PATTERN);
     for (const query of queries) {
       const label = `query "${query}" from ${scope.slug}`;
       const watercooler = await recall(scope, query);
@@ -560,41 +572,22 @@ export async function assertScopedAdjacentRecall(
         readMemory: cachedReadMemory,
         homeProject: scope.project,
       });
-      const storedByMember = new Map<string, string | null>();
-      for (const item of discoveries) {
-        for (const member of item.members) {
-          if (!member.verified) continue;
-          const stored = await cachedReadMemory(member.namespace, member.path);
-          storedByMember.set(`${member.namespace}${member.path}`, stored);
-        }
-      }
-      const missing = others.filter((other) => {
-        const hit = discoveries.some(
-          (item) =>
-            item.members.some(
-              (member) =>
-                member.verified &&
-                member.project === other.project &&
-                (storedByMember.get(`${member.namespace}${member.path}`) ?? "").includes(other.sharedMemory)
-            )
-        );
-        return !hit;
-      });
-      if (missing.length > 0) {
+      const matches = await matchSeededMembers(discoveries, others, cachedReadMemory);
+      if (matches.size < required) {
+        const missing = others.filter(({ slug }) => !matches.has(slug));
         result.problems.push(
-          `${label}: expected adjacent-repo item(s) missing for ${missing.map((other) => other.slug).join(", ")}`
+          `${label}: expected ${required} verified adjacent repos, found ${matches.size}; missing ${missing.map(({ slug }) => slug).join(", ")}`
         );
       }
-      for (const other of others) {
-        if (!missing.includes(other)) found.add(other.slug);
-      }
+      for (const slug of matches) found.add(slug);
     }
   }
   result.foundAdjacentSlugs = [...found].sort();
   if (result.problems.length > 0) return result;
-  if (found.size < MIN_QUERY_SCOPES) {
+  const unseen = scopes.filter(({ slug }) => !found.has(slug));
+  if (unseen.length > 0) {
     result.problems.push(
-      `adjacent-repo items from only ${found.size} distinct repo(s): discovery recall does not span two adjacent repos`
+      `no verified adjacent-repo item(s) across scoped recalls for ${unseen.map(({ slug }) => slug).join(", ")}`
     );
     return result;
   }
@@ -996,7 +989,7 @@ export async function runWatercoolerStagingVerification(
         scopedRecall.pass,
         scopedRecall.pass
           ? `${scopedRecall.scopeSlugs.length} seeded repo scopes x ${scopedRecall.queries.length} seeded queries: ` +
-              `every response included the expected adjacent-repo item(s) for ${scopedRecall.foundAdjacentSlugs.join(", ")}`
+              `each response met the adjacent-repo member target; verified across all recalls: ${scopedRecall.foundAdjacentSlugs.join(", ")}`
           : scopedRecall.problems.slice(0, 3).join("; ")
       );
     }
