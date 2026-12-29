@@ -1938,6 +1938,10 @@ export function parseConfig(
     // Recall state views (issue #1952). Default false; exact false/0/"false"
     // disable (parseRecallStateViews → coerceBooleanLike).
     recallStateViews: parseRecallStateViews(cfg.recallStateViews),
+    // Watercooler on every recall (G19). Default false: the per-call
+    // `watercooler: true` opt-in (G27) stays the only path unless the
+    // deployment wires the mode into the live agent recall path.
+    watercoolerRecallEnabled: coerceBool(cfg.watercoolerRecallEnabled) ?? false,
     recallStandingBlock: parseRecallStandingBlock(cfg.recallStandingBlock),
     standingBlockFreshDays: parseStandingBlockFreshDays(cfg.standingBlockFreshDays),
     standingBlockMaxChars: parseStandingBlockMaxChars(cfg.standingBlockMaxChars),

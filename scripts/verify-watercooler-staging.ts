@@ -389,6 +389,9 @@ async function provisionStagingServer(
         readPrincipals: [PRINCIPAL],
         writePrincipals: [PRINCIPAL],
       })),
+      // The wired deployment shape (G19): the discovery runs on every agent
+      // recall, so a plain query — no per-call opt-in — surfaces adjacent repos.
+      watercoolerRecallEnabled: true,
       // Embedded Orama keeps the run offline and inside the staging dir.
       searchBackend: "orama",
       qmdEnabled: false,
@@ -815,6 +818,13 @@ export interface WatercoolerStagingReport {
   query: string;
   projectsSeen: number;
   discoveries: VerifiedDiscovery[];
+  /** G19 evidence for the wired path: the plain agent query, its latency, and the adjacent repos it surfaced (local mode only). */
+  agentQuery?: {
+    status: number;
+    ms: number;
+    adjacentMembers: number;
+    slugs: string[];
+  };
   scopedRecall?: ScopedAdjacentRecallResult;
   latencyMs: {
     cold: number;
@@ -836,6 +846,11 @@ export function renderReport(report: WatercoolerStagingReport): string[] {
     `watercooler staging: mode ${report.mode}; seeded ${report.repos.length} real git repos with ${report.seededMemories} memories`,
     `watercooler staging: fuzzy query: "${report.query}"`,
   ];
+  if (report.agentQuery) {
+    lines.push(
+      `watercooler staging: agent query answered HTTP ${report.agentQuery.status} in ${report.agentQuery.ms.toFixed(1)} ms with ${report.agentQuery.adjacentMembers} adjacent-repo member(s) from ${report.agentQuery.slugs.join(", ") || "none"}`
+    );
+  }
   if (report.scopedRecall) {
     lines.push(
       `watercooler staging: scoped recall ${report.scopedRecall.scopeSlugs.length} scopes x ${report.scopedRecall.queries.length} queries; adjacent repos recalled: ${report.scopedRecall.foundAdjacentSlugs.join(", ")}`
@@ -981,13 +996,19 @@ export async function runWatercoolerStagingVerification(
 
     const plain = await call("POST", "/engram/v1/recall", recallBody);
     const plainParsed = parseResponse(recallResponseSchema, plain.raw);
-    log.record(
-      "no-flag-no-field",
-      plain.status === 200 && plainParsed !== null && plainParsed.watercooler === undefined,
-      plain.status === 200
-        ? "the same recall without watercooler:true carries no watercooler field"
-        : `plain recall answered HTTP ${plain.status}`
-    );
+    // The opt-out contract (G27) applies to deployments that never set the
+    // config flag. Local staging wires the watercooler into the live agent
+    // recall path (G19), so a plain recall carries the field there — the
+    // agent-recall-adjacent-repo check below judges it.
+    if (external) {
+      log.record(
+        "no-flag-no-field",
+        plain.status === 200 && plainParsed !== null && plainParsed.watercooler === undefined,
+        plain.status === 200
+          ? "the same recall without watercooler:true carries no watercooler field"
+          : `plain recall answered HTTP ${plain.status}`
+      );
+    }
 
     const recallWithFlag = async (sessionKey: string, query = recallBody.query, cwd?: string) => {
       const body: RecallRequestBody = {
@@ -1058,6 +1079,48 @@ export async function runWatercoolerStagingVerification(
     const readMemory = memoryReader(call, staging?.memoryDir);
     const homeProject = watercoolerProjectKey(homeNamespace);
     const discoveries = discovery ? await verifyDiscoveries(discovery, { readMemory, homeProject }) : [];
+    // G19 done-when: a plain agent query — no watercooler flag — against the
+    // seeded multi-repo index surfaces at least one adjacent-repo record
+    // inside the latency budget, and every surfaced record carries its source
+    // repo slug. A verified member is by construction adjacent and its slug
+    // matches its namespace, so the checks below only count verified members
+    // and reject any surfaced record whose payload slug is missing.
+    let agentQuery: WatercoolerStagingReport["agentQuery"];
+    if (!external) {
+      const agentDiscovery = plainParsed?.watercooler;
+      const agentVerified =
+        agentDiscovery !== undefined && agentDiscovery.unavailable === undefined
+          ? await verifyDiscoveries(agentDiscovery, { readMemory, homeProject })
+          : [];
+      const members = agentVerified.flatMap((item) => item.members);
+      const adjacent = members.filter((member) => member.verified);
+      const slugless = members.filter((member) => member.project.length === 0);
+      const slugs = [...new Set(adjacent.map((member) => member.project))].sort();
+      agentQuery = {
+        status: plain.status,
+        ms: plain.elapsedMs,
+        adjacentMembers: adjacent.length,
+        slugs,
+      };
+      log.record(
+        "agent-recall-adjacent-repo",
+        plain.status === 200 &&
+          agentDiscovery !== undefined &&
+          agentDiscovery.unavailable === undefined &&
+          adjacent.length > 0 &&
+          slugless.length === 0 &&
+          plain.elapsedMs < options.latencyBudgetMs,
+        [
+          `plain agent query (no watercooler flag) answered HTTP ${plain.status} in ${plain.elapsedMs.toFixed(1)} ms`,
+          adjacent.length > 0
+            ? `with ${adjacent.length} verified adjacent-repo member(s) from ${slugs.join(", ")}`
+            : "with no verified adjacent-repo member",
+          slugless.length > 0
+            ? `; ${slugless.length} surfaced record(s) carried no source repo slug`
+            : "; every surfaced record carries its source repo slug",
+        ].join("")
+      );
+    }
     let scopedRecall: ScopedAdjacentRecallResult | undefined;
     if (!external) {
       const scopedSeeds: QueryScopeSeed[] = [];
@@ -1158,6 +1221,7 @@ export async function runWatercoolerStagingVerification(
       query: options.query,
       projectsSeen: discovery?.projectsSeen ?? 0,
       discoveries,
+      ...(agentQuery !== undefined ? { agentQuery } : {}),
       scopedRecall,
       latencyMs: {
         cold: cold.elapsedMs,

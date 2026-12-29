@@ -676,7 +676,55 @@ test("an opted-in recall is never served from the HTTP response cache", () => {
     assert.equal(recallRequestAllowsFastPath({ ...plain, watercooler: false }, namespacesEnabled), true);
     assert.equal(recallRequestAllowsFastPath({ ...plain, holdoutRate: 0.1 }, namespacesEnabled), false);
     assert.equal(recallRequestAllowsFastPath({ ...plain, watercooler: true }, namespacesEnabled), false);
+    // G19: a deployment that wires the watercooler into every recall never
+    // serves one from the shared cache either — the field is per caller.
+    assert.equal(recallRequestAllowsFastPath(plain, namespacesEnabled, true), false);
+    assert.equal(recallRequestAllowsFastPath(plain, namespacesEnabled, false), true);
   }
+});
+
+test("the config-enabled watercooler runs on a plain agent recall (G19)", async (t) => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-watercooler-config-"));
+  const orchestrator = new Orchestrator(
+    parseConfig({
+      memoryDir,
+      workspaceDir: memoryDir,
+      qmdEnabled: false,
+      embeddingFallbackEnabled: false,
+      recallPlannerEnabled: false,
+      sharedContextEnabled: false,
+      recallBudgetChars: 4000,
+      watercoolerRecallEnabled: true,
+      // The all-readable search behind the watercooler needs namespace support.
+      namespacesEnabled: true,
+      namespacePolicies: [{ name: "default", readPrincipals: ["alice"], writePrincipals: ["alice"] }],
+    })
+  );
+  t.after(async () => {
+    await orchestrator.destroy();
+    await rm(memoryDir, { recursive: true, force: true });
+  });
+  await orchestrator.initialize();
+  await orchestrator.deferredReady;
+  await orchestrator.storage.writeMemory(
+    "fact",
+    "Retry the webhook delivery with exponential backoff; the scheduler caps attempts at five.",
+    { tags: ["lessons"] }
+  );
+  const service = new EngramAccessService(orchestrator);
+
+  // No per-call flag: the deployment's config runs the discovery anyway.
+  const wired = await recallThroughOperation(
+    service,
+    { query: "webhook delivery retries", sessionKey: "g19-config", mode: "full" },
+    "alice"
+  );
+  assert.equal(Object.hasOwn(wired, "watercooler"), true);
+  assert.equal(wired.watercooler?.unavailable, undefined);
+  assert.deepEqual(wired.watercooler?.patterns, []);
+
+  // An operator who never set the key keeps the opt-in contract (G27).
+  assert.equal(parseConfig({ memoryDir: ".", workspaceDir: "." }).watercoolerRecallEnabled, false);
 });
 
 test("recall and memory_outcome carry the holdout and the watercooler through the real service", async (t) => {

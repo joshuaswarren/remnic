@@ -149,7 +149,8 @@ defineOperation({
     // A service may answer without `results` (stubs, older builds).
     const recalled = result.results ?? [];
     const watercooler = await runWatercoolerDiscovery({
-      requested: input.watercooler,
+      // Per-call opt-in (G27) OR the deployment-wide wiring (G19).
+      requested: input.watercooler === true || ctx.service.configRef?.watercoolerRecallEnabled === true,
       query: result.query,
       authenticatedPrincipal: ctx.authenticatedPrincipal,
       searchAllowed: capabilityAllowsOp(tokenCapabilityStore.getStore(), "memory_search"),
