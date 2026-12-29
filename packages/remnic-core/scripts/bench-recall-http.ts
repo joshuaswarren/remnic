@@ -25,7 +25,7 @@ try {
   const dir = path.join(memoryDir, "facts", "2026-01-02");
   await mkdir(dir, { recursive: true });
   for (let i = 0; i < 48; i++) {
-    const id = `fact-${String(i).padStart(6, "0")}`;
+    const id = `fact-1767312000000-${String(i).padStart(4, "0")}`;
     const parts = Array.from({ length: 16 }, (_, j) => `component${i * 16 + j}`);
     await writeFile(path.join(dir, `${id}.md`), `---
 id: ${id}

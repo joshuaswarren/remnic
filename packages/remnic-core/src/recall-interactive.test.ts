@@ -170,7 +170,7 @@ test("HTTP FTS scoring reuses settled files, keeps admission fresh and sees edit
   await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
   const memory = await storage.getMemoryById(id);
   assert.ok(memory);
-  const prime = await recall("Citrine", undefined, undefined, 1, 10_000);
+  const prime = await recall("Citrine launch", undefined, undefined, 1, 10_000);
   assert.deepEqual(prime.result.memoryIds, [id]);
   const reads = t.mock.method(storage, "readMemoryByPath");
   const { result } = await recall("Citrine port", undefined, undefined, 1, 10_000);
@@ -181,8 +181,11 @@ test("HTTP FTS scoring reuses settled files, keeps admission fresh and sees edit
   assert.equal(reads.mock.calls.filter(call => call.arguments[0] === memory.path).length, 3);
 
   const raw = await readFile(memory.path, "utf8");
-  await writeFile(memory.path, raw.replace("8312", "8412"));
-  const edited = await recall("Citrine launch", undefined, undefined, 1, 10_000);
+  await writeFile(memory.path, raw.replace("Citrine", "Saffron").replace("8312", "8412"));
+  // The old index still selects this file; only scoring the edit can reject the stale term.
+  const stale = await recall("Citrine", undefined, undefined, 1, 10_000);
+  assert.deepEqual(stale.result.memoryIds, []);
+  const edited = await recall("launch port", undefined, undefined, 1, 10_000);
   assert.match(edited.result.context, /8412/);
   assert.doesNotMatch(edited.result.context, /8312/);
 });
