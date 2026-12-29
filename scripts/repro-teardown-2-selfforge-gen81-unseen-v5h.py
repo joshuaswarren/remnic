@@ -4,8 +4,10 @@
 See teardowns/2026-12-28-selfforge-gen81-unseen-v5h.md.
 
 Default run (no GPU): checks the committed campaign log and task rows against the
-write-up, recomputes the statistics, then compares the published Hugging Face receipts
-and the pinned task manifest. The two network steps skip loudly when offline.
+write-up, recomputes the statistics, then compares the published Hugging Face receipts,
+fetches the benchmark scripts at the pinned toolkit commit and checks each against its
+committed SHA-256, and verifies the pinned task manifest. The three network steps skip
+loudly when offline. The second output line names the checkout and Python that ran it.
 
 Live run (CUDA host, model already served by llama-server): add --endpoint. It runs the
 42 tasks through the public SelfForge-Toolkit harness. That executes model-written code,
@@ -19,8 +21,10 @@ Exit status reflects verification failures only. A live score is reported, never
 """
 import argparse
 import collections
+import hashlib
 import json
 import math
+import platform
 import re
 import subprocess
 import sys
@@ -35,6 +39,8 @@ HF = ("https://huggingface.co/joshuaswarren/SelfForge-35B/resolve/"
 TOOLKIT = "https://github.com/joshuaswarren/SelfForge-Toolkit"
 TOOLKIT_COMMIT = "290fa751dea58133c9970f247ac71e4e9ce58217"
 MANIFEST_SHA256 = "e831a119302622b8fbb6f2116234f7cb86d749c54d6b328faef0643e8fd4cb92"
+# sha256sum -c format: the seven benchmark scripts at TOOLKIT_COMMIT, byte for byte.
+SCRIPT_PINS = STEM.with_suffix(".toolkit-scripts.sha256")
 WINNER, BASELINE = "moe_ties70_30_d35", "moe_gen6_ctrl"
 SUITE_SIZES = {"General-5": 5, "Canary-50": 50, "OptBench-v4": 60, "OptBench-v5h": 42}
 
@@ -47,6 +53,19 @@ def check(ok, msg):
     if not ok:
         print(f"[receipt] FAIL: {msg}", file=sys.stderr)
         sys.exit(1)
+
+
+def checkout_receipt():
+    """Name the commit and Python that ran, so a committed log says which tree produced it."""
+    try:
+        sha = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], capture_output=True,
+                             text=True, check=True, timeout=30).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True, check=True, timeout=120).stdout.strip()
+        where = f"{sha}, {'DIRTY' if dirty else 'clean'} tree"
+    except (OSError, subprocess.SubprocessError):
+        where = "no git checkout"
+    receipt(f"run from {where}, python {platform.python_version()}")
 
 
 def mcnemar(b, c):
@@ -178,6 +197,15 @@ def check_manifest(scripts, shipped_tasks):
     receipt("shipped Q4_K_M task rows match the manifest's 42 task IDs and families")
 
 
+def check_toolkit_scripts(root):
+    """Every benchmark script the fetched toolkit contains must match its committed hash."""
+    pins = [line.split() for line in SCRIPT_PINS.read_text().splitlines() if line.strip()]
+    drifted = [path for digest, path in pins
+               if hashlib.sha256((root / path).read_bytes()).hexdigest() != digest]
+    check(not drifted, f"benchmark scripts differ from the pinned hashes: {drifted}")
+    receipt(f"benchmark scripts at {TOOLKIT_COMMIT[:7]}: {len(pins)} pinned, all sha256 match")
+
+
 def run_live(scripts, endpoint, model, out_path):
     sys.path.insert(0, str(scripts))
     import optbench_v5 as v5
@@ -215,6 +243,7 @@ def main():
     args = ap.parse_args()
 
     receipt("teardown #2 repro start")
+    checkout_receipt()
     doc = STEM.with_suffix(".md").read_text()
     check("\n## honest_negative_results\n" in doc, "honest_negative_results section missing")
     arms = check_campaign(doc)
@@ -224,6 +253,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         scripts = fetch_toolkit(tmp)
         if scripts:
+            check_toolkit_scripts(scripts.parent)
             check_manifest(scripts, shipped_tasks)
         if args.endpoint:
             check(scripts is not None, "--endpoint needs SelfForge-Toolkit")

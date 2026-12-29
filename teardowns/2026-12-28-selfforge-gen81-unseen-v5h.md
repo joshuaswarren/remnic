@@ -35,6 +35,7 @@ families, none shared with the public OptBench-v5 split.
 | Scores and paired tests | JSON | [eval_receipt.json](https://huggingface.co/joshuaswarren/SelfForge-35B/blob/6b908430f7390882fa17a858bb9ec9c6668eae41/gen8.1/eval_receipt.json) |
 | Merge recipe and weight hash | JSON | [soup_receipt.json](https://huggingface.co/joshuaswarren/SelfForge-35B/blob/6b908430f7390882fa17a858bb9ec9c6668eae41/gen8.1/soup_receipt.json) |
 | Benchmark tasks and verifier | code | [optbench_v5h.py](https://github.com/joshuaswarren/SelfForge-Toolkit/blob/290fa751dea58133c9970f247ac71e4e9ce58217/scripts/optbench_v5h.py) |
+| Benchmark scripts, byte-exact | sha256 | [toolkit-scripts.sha256](./2026-12-28-selfforge-gen81-unseen-v5h.toolkit-scripts.sha256) |
 | Seven-arm score lines | log | [campaign.log](./2026-12-28-selfforge-gen81-unseen-v5h.campaign.log) |
 | Shipped-file task results | JSONL | [q4-tasks.jsonl](./2026-12-28-selfforge-gen81-unseen-v5h.q4-tasks.jsonl) |
 | Re-run entry point | script | `scripts/repro-teardown-2-selfforge-gen81-unseen-v5h.py` |
@@ -123,7 +124,10 @@ Gen-8.1, density 0.35. `sftbase` used a different Gen-7 adapter as its first par
    lines, so b=11, c=0 can be checked against the totals but not rebuilt task by task. This
    audit could not tell which kernel the winner missed.
 10. **Most of the ablation cannot be re-run from public files.** The winning adapter and
-    Gen-6 are public. The two parents and the other three merges are not.
+    Gen-6 are public. The two parents and the other three merges are not. The campaign's
+    merge and runner scripts (`ties_effective_delta_gpu`, `track_moe`) are not in the
+    public toolkit either: a code search for either name over SelfForge-Toolkit on
+    2026-12-29 finds nothing. Only the benchmark side is pinned byte for byte.
 
 ## Reproduce
 
@@ -135,8 +139,12 @@ Run it from the root of a Remnic checkout. It needs Python 3.10 or newer and `gi
 ```
 
 It checks both tables against the committed logs, recomputes the p-values, compares the
-published Hugging Face receipts, and verifies the hash of the 42-task manifest. The last two
-steps skip with a receipt when the network is down. No GPU is needed.
+published Hugging Face receipts, fetches the seven benchmark scripts at the pinned toolkit
+commit and checks each against its committed SHA-256, and verifies the hash of the 42-task
+manifest. The three network steps skip with a receipt when the network is down. No GPU is
+needed. The second output line names the commit and Python that ran; the committed log was
+captured from a fresh clone of this branch. To check the scripts by hand, run
+`sha256sum -c` on that file from the root of a toolkit checkout at the pinned commit.
 
 To score the model yourself, use a CUDA machine with PyTorch and `llama.cpp`. The campaign
 used `llama.cpp` commit `fb8774a79`. The live run executes code written by the model, so use
