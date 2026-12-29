@@ -48,7 +48,12 @@ import {
   type ActivationPathCandidate,
 } from "../src/graph-path-reconstruction.js";
 
-type Variant = "legacy" | "fast";
+interface PerVariant<T> {
+  legacy: T;
+  fast: T;
+}
+
+type Variant = keyof PerVariant<unknown>;
 
 interface Options {
   nodes: number;
@@ -610,7 +615,7 @@ for (const [corpus, queries, legacyAdj, indexed] of [
     console.log(`${metric} ${label} ${opts.variants.map((variant) => `${variant}=${measure(variant)}`).join(" ")}`);
 
   // This first batch also materializes the fast kernel's buffers, so everything below runs warm.
-  const results: Record<Variant, SpreadingActivationResult[]> = { legacy: [], fast: [] };
+  const results: PerVariant<SpreadingActivationResult[]> = { legacy: [], fast: [] };
   for (const variant of opts.variants) results[variant] = runBatch(variant);
 
   // Map operations the PageRank pass adds: the same queries at 8 iterations minus at 0.
@@ -628,7 +633,7 @@ for (const [corpus, queries, legacyAdj, indexed] of [
       .digest("hex"),
   );
 
-  const samples: Record<Variant, number[]> = { legacy: [], fast: [] };
+  const samples: PerVariant<number[]> = { legacy: [], fast: [] };
   for (let rep = 0; rep < opts.reps; rep += 1) {
     for (const variant of opts.variants) {
       const startedAt = performance.now();
