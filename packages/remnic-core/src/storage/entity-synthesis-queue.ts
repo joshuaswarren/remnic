@@ -2,6 +2,7 @@ import { z } from "zod";
 import { yieldToEventLoop } from "../recall-qos.js";
 import { readHeader, verifyKey } from "../secure-store/header.js";
 import { SecureStoreDecryptError } from "../secure-store/secure-fs.js";
+import type { StorageManager } from "../storage.js";
 import type { EntityFile } from "../types.js";
 import {
   compareEntityTimestamps,
@@ -50,11 +51,16 @@ export async function listStaleEntitySynthesisNames(
 const queueSchema = z.object({ entityNames: z.array(z.string().catch("")) });
 
 /** Rebuild only this derived file, and only with a verified encryption key. */
-export async function recoverSynthesisOrder(error: unknown, dir: string, key: Buffer | null): Promise<string[]> {
-  if (!(error instanceof SecureStoreDecryptError) || !key) throw error;
-  const header = await readHeader(dir);
-  if (!header || !verifyKey(header, key)) throw error;
-  return [];
+export async function readSynthesisOrder(storage: StorageManager): Promise<string[]> {
+  try {
+    return await storage.readEntitySynthesisQueue();
+  } catch (error) {
+    if (!(error instanceof SecureStoreDecryptError)) throw error;
+    const header = await readHeader(storage.dir);
+    const key = storage.resolveWriteKey();
+    if (!header || !key || !verifyKey(header, key)) throw error;
+    return [];
+  }
 }
 
 /** A damaged ordering hint never replaces or hides source evidence. */

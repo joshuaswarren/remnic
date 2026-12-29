@@ -216,7 +216,7 @@ import type {
 } from "./types.js";
 import { confidenceTier, SPECULATIVE_TTL_DAYS } from "./types.js";
 import { withEntityCanonicalMutationLock } from "./storage/entity-canonical-id-lock.js";
-import { listStaleEntitySynthesisNames, parseEntitySynthesisQueue, recoverSynthesisOrder } from "./storage/entity-synthesis-queue.js";
+import { listStaleEntitySynthesisNames, parseEntitySynthesisQueue, readSynthesisOrder } from "./storage/entity-synthesis-queue.js";
 import {
   collectStructuredSectionFacts,
   compileEntityFacts,
@@ -6378,8 +6378,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
       // Admit each still-stale name once in waiting order, then new arrivals.
       const pending = new Set(staleEntityNames);
-      const previous = await this.readEntitySynthesisQueue()
-        .catch(error => recoverSynthesisOrder(error, this.baseDir, this.resolveWriteKey()));
+      const previous = await readSynthesisOrder(this);
       // A newer pass admitted work absent from our snapshot. Leave its rotation intact.
       if (revision !== queueRevision() && previous.some(name => !pending.has(name))) return [];
       const waiting = previous.filter(name => pending.delete(name));
