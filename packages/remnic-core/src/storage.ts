@@ -6362,7 +6362,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
   }
 
-  async refreshEntitySynthesisQueue(): Promise<string[]> {
+  /** Without a limit rebuild in evidence order; otherwise take a fair batch for this pass. */
+  async refreshEntitySynthesisQueue(attemptLimit?: number): Promise<string[]> {
+    if (attemptLimit !== undefined && (!Number.isSafeInteger(attemptLimit) || attemptLimit <= 0)) return [];
     const staleEntityNames = await listStaleEntitySynthesisNames(
       await this.listEntityNames(),
       async (entityName) => {
@@ -6371,19 +6373,19 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       },
     );
 
-    await mkdir(this.stateDir, { recursive: true });
-    await this.writeStorageSecureFile(
-      this.entitySynthesisQueuePath,
-      JSON.stringify(
-        {
-          updatedAt: new Date().toISOString(),
-          entityNames: staleEntityNames,
-        },
-        null,
-        2
-      ) + "\n"
-    );
-    return staleEntityNames;
+    if (attemptLimit === undefined) {
+      await this.writeEntitySynthesisQueue(staleEntityNames);
+      return staleEntityNames;
+    }
+
+    // The disk queue supplies order only. Admit each still-stale name once, then new arrivals.
+    const pending = new Set(staleEntityNames);
+    const waiting = (await this.readEntitySynthesisQueue()).filter(name => pending.delete(name));
+    const queue = waiting.concat([...pending]);
+    const batch = queue.slice(0, attemptLimit);
+    // Reserve the next turn before model calls. Success removes the name; failures stay at the tail.
+    await this.writeEntitySynthesisQueue(queue.slice(batch.length).concat(batch));
+    return batch;
   }
 
   async removeEntitySynthesisQueueEntries(entityNames: string[]): Promise<void> {
@@ -6391,18 +6393,14 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const queue = await this.readEntitySynthesisQueue();
     if (queue.length === 0) return;
     const removals = new Set(entityNames);
-    const nextQueue = queue.filter((name) => !removals.has(name));
+    await this.writeEntitySynthesisQueue(queue.filter((name) => !removals.has(name)));
+  }
+
+  private async writeEntitySynthesisQueue(entityNames: string[]): Promise<void> {
     await mkdir(this.stateDir, { recursive: true });
     await this.writeStorageSecureFile(
       this.entitySynthesisQueuePath,
-      JSON.stringify(
-        {
-          updatedAt: new Date().toISOString(),
-          entityNames: nextQueue,
-        },
-        null,
-        2
-      ) + "\n"
+      JSON.stringify({ updatedAt: new Date().toISOString(), entityNames }, null, 2) + "\n"
     );
   }
 
