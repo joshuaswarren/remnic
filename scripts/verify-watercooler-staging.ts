@@ -81,10 +81,11 @@ const SHARED_MEMORY_KNOWLEDGE: readonly (Pick<MemoryWriteRequestBody, "knowledge
 type KnowledgeRecordKind = "know_fact" | "know_fail";
 
 /** The knowledge kind seeded into each named repo's shared memory, by repo slug. */
-export const SEEDED_KNOWLEDGE_BY_SLUG = Object.freeze({
+const seededKnowledgeBySlug: Record<string, KnowledgeRecordKind | undefined> = {
   [NAMED_REPO_SLUGS[1]]: "know_fact",
   [NAMED_REPO_SLUGS[2]]: "know_fail",
-}) as Readonly<Record<string, KnowledgeRecordKind | undefined>>;
+};
+export const SEEDED_KNOWLEDGE_BY_SLUG = Object.freeze(seededKnowledgeBySlug);
 
 /** The phrase a stored record of `kind` is labelled with. */
 export function knowledgeLabelPattern(kind: KnowledgeRecordKind): RegExp {
