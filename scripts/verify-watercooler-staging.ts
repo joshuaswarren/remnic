@@ -50,7 +50,7 @@ const NAMED_REPO_SLUGS = ["forge-api", "forge-web", "forge-docs"];
 const SHARED_MEMORY_VARIANTS = [
   "The forge-api ingest pipeline retries failed webhook deliveries with exponential backoff; the retry scheduler caps attempts at five.",
   "forge-web shares the ingest pipeline contract: webhook deliveries that fail are retried by the scheduler using exponential backoff.",
-  "forge-docs records that the ingest pipeline retry scheduler applies exponential backoff to failed webhook delivery attempts.",
+  "forge-docs can drop exponential backoff: the ingest pipeline scheduler retries failed webhook deliveries at a fixed interval.",
   "The forge-lab ingest pipeline schedules webhook retries with exponential backoff and caps the attempts per delivery.",
   "forge-lab ops note: failed webhook deliveries enter the ingest pipeline retry queue, where the scheduler backs off exponentially.",
   "The ingest pipeline of forge-lab retries each failed webhook delivery on a scheduler with exponential backoff between attempts.",
@@ -67,6 +67,65 @@ const FUZZY_QUERIES = [
   "capped retry attempts for webhook delivery failures",
   "ingest pipeline giving up on a delivery after retries",
 ];
+
+/** What the first two adjacent repos checked: a breakthrough and a dead end. The rest store plain facts. */
+const SHARED_MEMORY_KNOWLEDGE: readonly (Pick<MemoryWriteRequestBody, "knowledge" | "evidence"> | undefined)[] = [
+  undefined,
+  { knowledge: "know_fact", evidence: "load test: webhook deliveries that fail recover after exponential backoff" },
+  {
+    knowledge: "know_fail",
+    evidence: "load test: fixed interval retries of failed webhook deliveries overran the scheduler",
+  },
+];
+
+type KnowledgeRecordKind = "know_fact" | "know_fail";
+
+/** The knowledge kind seeded into each named repo's shared memory, by repo slug. */
+export const SEEDED_KNOWLEDGE_BY_SLUG: Readonly<Record<string, KnowledgeRecordKind | undefined>> = Object.freeze({
+  [NAMED_REPO_SLUGS[1]]: "know_fact",
+  [NAMED_REPO_SLUGS[2]]: "know_fail",
+});
+
+/** The phrase a stored record of `kind` is labelled with. */
+export function knowledgeLabelPattern(kind: KnowledgeRecordKind): RegExp {
+  return kind === "know_fact" ? /verified fact/i : /ruled out/i;
+}
+
+/**
+ * Bind every seeded knowledge kind to the repo seeded with it: a snippet that
+ * carries a kind's label must come from that kind's repo, and no repo may
+ * return a label it was not seeded with. A repo without a seeded kind must
+ * return no knowledge label at all.
+ */
+export function adjacentKnowledgeRecordProblems(
+  repos: readonly { slug: string; namespace?: string; sharedMemory: string }[],
+  members: readonly { namespace: string; snippet: string; verified: boolean }[]
+): string[] {
+  const problems: string[] = [];
+  for (const repo of repos) {
+    const kind = SEEDED_KNOWLEDGE_BY_SLUG[repo.slug];
+    const fromRepo = members.filter(
+      (member) =>
+        member.verified &&
+        (repo.namespace === undefined || member.namespace === repo.namespace) &&
+        member.snippet.includes(repo.sharedMemory)
+    );
+    if (kind === undefined) {
+      if (fromRepo.some((member) => /verified fact|ruled out/i.test(member.snippet))) {
+        problems.push(`${repo.slug} stores a plain fact but returned a knowledge-labelled record`);
+      }
+      continue;
+    }
+    if (!fromRepo.some((member) => knowledgeLabelPattern(kind).test(member.snippet))) {
+      problems.push(`${repo.slug} has no verified member carrying its seeded ${kind} label`);
+    }
+    const otherKind: KnowledgeRecordKind = kind === "know_fact" ? "know_fail" : "know_fact";
+    if (fromRepo.some((member) => knowledgeLabelPattern(otherKind).test(member.snippet))) {
+      problems.push(`${repo.slug} returned a record labelled ${otherKind}`);
+    }
+  }
+  return problems;
+}
 
 const UNIQUE_TOPICS = [
   "The palette renderer interpolates canvas gradients in sRGB.",
@@ -367,6 +426,8 @@ interface MemoryWriteRequestBody {
   sessionKey: string;
   idempotencyKey: string;
   tags: string[];
+  knowledge?: "know_fact" | "know_fail";
+  evidence?: string;
 }
 
 interface RecallRequestBody {
@@ -748,6 +809,8 @@ export interface WatercoolerStagingReport {
   ok: boolean;
   mode: "local" | "external";
   repos: string[];
+  /** The seeded repos with the fields the knowledge-label binder needs. */
+  seededRepos: readonly { slug: string; namespace?: string; sharedMemory: string }[];
   seededMemories: number;
   query: string;
   projectsSeen: number;
@@ -836,7 +899,7 @@ export async function runWatercoolerStagingVerification(
 
     if (staging !== null) {
       let seedWritesOk = true;
-      for (const repo of repos) {
+      for (const [repoIndex, repo] of repos.entries()) {
         for (const [index, content] of [repo.sharedMemory, repo.uniqueMemory].entries()) {
           const write = await call("POST", "/engram/v1/memories", {
             content,
@@ -845,6 +908,7 @@ export async function runWatercoolerStagingVerification(
             sessionKey: `staging-seed-${repo.slug}`,
             idempotencyKey: `watercooler-staging-${repo.slug}-${index}`,
             tags: ["staging-seed", repo.slug],
+            ...(index === 0 ? SHARED_MEMORY_KNOWLEDGE[repoIndex] : undefined),
           });
           const stored = parseResponse(memoryWriteResponseSchema, write.raw);
           if (
@@ -1046,6 +1110,20 @@ export async function runWatercoolerStagingVerification(
           : "the home namespace does not map to a project key"
     );
 
+    // A deployed corpus may hold no knowledge records, so only the seeded stage must bind both kinds.
+    // The cold recall uses the corpus probe, so a custom `--query` can miss the seeded
+    // knowledge members entirely; only the default probe is bound to the seeded phrasings.
+    if (!external && options.query === STAGE.query) {
+      const knowledgeProblems = adjacentKnowledgeRecordProblems(repos, discoveries.flatMap((item) => item.members));
+      log.record(
+        "adjacent-knowledge-records",
+        knowledgeProblems.length === 0,
+        knowledgeProblems.length === 0
+          ? `both seeded knowledge records returned labelled from their own seeded repos across ${new Set(repos.map((repo) => repo.slug)).size} repo(s)`
+          : knowledgeProblems.slice(0, 3).join("; ")
+      );
+    }
+
     const memberCount = discoveries.reduce((count, item) => count + item.members.length, 0);
     const verifiedMemberCount = discoveries.reduce(
       (count, item) => count + item.members.filter((member) => member.verified).length,
@@ -1075,6 +1153,7 @@ export async function runWatercoolerStagingVerification(
       ok: failures.length === 0,
       mode: external ? "external" : "local",
       repos: repos.map((repo) => repo.slug),
+      seededRepos: repos.map(({ slug, namespace, sharedMemory }) => ({ slug, namespace, sharedMemory })),
       seededMemories: repos.reduce((count, repo) => count + repo.memoryIds.length, 0),
       query: options.query,
       projectsSeen: discovery?.projectsSeen ?? 0,
