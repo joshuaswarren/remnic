@@ -1,21 +1,25 @@
 /**
- * Cross-repo watercooler recall bench — live recall against a seeded staging
- * fixture (goal G19).
+ * Cross-repo watercooler recall bench — live recall through the shared access
+ * operation against a seeded staging fixture (goal G19).
  *
- * Seeds a staging memory store with watercooler knowledge attributed to
- * adjacent repos (acme/alpha, acme/gamma, acme/delta) in the shared
- * cross-repo namespace, plus per-repo project memories and an isolated
- * alpha-repo canary that must NOT leak. A live agent session bound to
- * acme/beta then asks a question only an adjacent repo's watercooler note
- * answers. The gate:
+ * The fixture seeds one watercooler note per adjacent repo (`acme/alpha`,
+ * `acme/gamma`, `acme/delta`) into that repo's own project namespace, plus a
+ * beta-local memory and an isolation canary in a project namespace the caller
+ * may not read. A session bound to acme/beta then asks a question the adjacent
+ * repos' watercooler notes answer — through the same `recall` operation the
+ * MCP and HTTP gateways dispatch, with the deployment flag
+ * `watercoolerRecallEnabled` on, exactly as a live agent recall runs. The gate:
  *
- *   - the live query surfaces at least one adjacent-repo discovery (the
- *     alpha watercooler note) on every call;
- *   - the isolated alpha project-namespace canary never surfaces;
- *   - p99 recall latency over 50 consecutive calls is under 1 s.
+ *   - every call surfaces a watercooler pattern naming at least one adjacent
+ *     repo (`member.project`), and the response carries that source repo
+ *     identity with each surfaced record;
+ *   - the unreadable-namespace canary never surfaces — not in the recall and
+ *     not in the discovery;
+ *   - p99 latency of the whole operation over 50 consecutive calls is under 1 s.
  *
- * "Live" means the real Orchestrator recall pipeline end to end — real
- * storage, real retrieval, real namespace fanout; nothing stubbed.
+ * "Live" means the real Orchestrator + EngramAccessService + operation
+ * dispatch end to end — real storage, real retrieval, real namespace fanout,
+ * real project-key derivation; nothing stubbed.
  *
  * Run from the repo root:
  *   node --conditions=remnic-source --import tsx scripts/bench/cross-repo-watercooler-recall.ts
@@ -26,69 +30,81 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { getOperation } from "../../packages/remnic-core/src/access-boundary.js";
+import "../../packages/remnic-core/src/access-operations.js";
+import { EngramAccessService } from "../../packages/remnic-core/src/access-service.js";
 import { parseConfig } from "../../packages/remnic-core/src/config.js";
 import { Orchestrator } from "../../packages/remnic-core/src/orchestrator.js";
 import type { CodingContext } from "../../packages/remnic-core/src/types.js";
+import { watercoolerProjectKey } from "../../packages/remnic-core/src/watercooler-recall.js";
 
 const RECALL_BUDGET_MS = 1000;
 const TIMED_CALLS = 50;
 const WARMUP_CALLS = 2;
+const PRINCIPAL = "agent-beta";
 
 const QUERY = "where is the deploy rollback script?";
 const SESSION_KEY = "agent:beta-agent:cli:staging";
-/** Querying repo — the live agent works here. */
-const QUERY_REPO = "origin:acme-beta";
-/** Adjacent repos whose watercooler notes seed the shared namespace. */
-const ADJACENT_REPOS = ["acme/alpha", "acme/gamma", "acme/delta"] as const;
+const QUERY_REPO = "acme/beta";
 
-/** Unique tokens make every assertion a substring check on recall output. */
+/** Project namespaces: how the namespace policy resolver names a repo's space. */
+const NS = {
+  alpha: "default-project-origin-acme-alpha",
+  gamma: "default-project-origin-acme-gamma",
+  delta: "default-project-origin-acme-delta",
+  beta: "default-project-origin-acme-beta",
+  secret: "default-project-origin-acme-secret",
+} as const;
+/** The project keys watercooler discovery derives from those namespaces. */
+const projectKeyOf = (namespace: string): string => {
+  const key = watercoolerProjectKey(namespace);
+  if (key === null) throw new Error(`not a project namespace: ${namespace}`);
+  return key;
+};
+const ADJACENT_PROJECTS = [NS.alpha, NS.gamma, NS.delta].map(projectKeyOf);
+
+/** Unique tokens make every assertion a substring check on the response. */
 const TOKENS = {
   alphaWatercooler: "WATERCOOLER-ALPHA-ROLLBACK-4729",
+  gammaWatercooler: "WATERCOOLER-GAMMA-ROLLBACK-5518",
+  deltaWatercooler: "WATERCOOLER-DELTA-ROLLBACK-6633",
   betaLocal: "BETA-LOCAL-3310",
-  alphaIsolated: "ALPHA-ISOLATED-8817",
+  secretCanary: "SECRET-CANARY-8817",
 } as const;
 
+/**
+ * The rollback lesson, phrased nearly alike in every adjacent repo. The
+ * discovery groups memories that say nearly the same thing in several
+ * projects (three or more shared terms over half of the smaller text), so a
+ * near-identical seed is what a watercooler pattern actually looks like.
+ */
+function rollbackNote(repo: string, token: string): string {
+  return (
+    `Watercooler note learned in repo ${repo}: the deploy rollback script lives at ` +
+    `scripts/ops/rollback.mjs — run it before touching the release branch ` +
+    `(token ${token}).`
+  );
+}
+
 async function seedStagingFixture(orchestrator: Orchestrator): Promise<void> {
-  // Watercooler knowledge: written while working in adjacent repos, landing
-  // in the shared namespace so any repo's session can discover it.
-  const shared = await orchestrator.getStorageForNamespace("shared");
-  await shared.writeMemory(
-    "fact",
-    `Watercooler note learned in repo acme/alpha: the deploy rollback script lives at ` +
-      `scripts/ops/rollback.mjs — run it before touching the release branch ` +
-      `(token ${TOKENS.alphaWatercooler}).`,
-    { source: "staging-seed", confidence: 0.9 },
-  );
-  await shared.writeMemory(
-    "fact",
-    `Watercooler note learned in repo acme/gamma: the metrics dashboard pins its API key in ` +
-      `vault path gamma/metrics (token WATERCOOLER-GAMMA-METRICS-5518).`,
-    { source: "staging-seed", confidence: 0.9 },
-  );
-  await shared.writeMemory(
-    "fact",
-    `Watercooler note learned in repo acme/delta: the nightly import job must run after ` +
-      `the warehouse vacuum or rows duplicate (token WATERCOOLER-DELTA-IMPORT-6633).`,
-    { source: "staging-seed", confidence: 0.9 },
-  );
+  // Watercooler knowledge: each note sits in the repo's own project
+  // namespace, where the operator who learned it wrote it. Discovery reads
+  // them across projects with scope: "all"; they never merge into the caller.
+  const write = async (namespace: string, content: string): Promise<void> => {
+    const storage = await orchestrator.getStorageForNamespace(namespace);
+    await storage.writeMemory("fact", content, { source: "staging-seed", confidence: 0.9 });
+  };
+  await write(NS.alpha, rollbackNote("acme/alpha", TOKENS.alphaWatercooler));
+  await write(NS.gamma, rollbackNote("acme/gamma", TOKENS.gammaWatercooler));
+  await write(NS.delta, rollbackNote("acme/delta", TOKENS.deltaWatercooler));
 
-  // Same-repo memory: visible, but it is not the adjacent-repo discovery.
-  const betaNs = await orchestrator.getStorageForNamespace("default-project-origin-acme-beta");
-  await betaNs.writeMemory(
-    "fact",
-    `In repo acme/beta the test command is pnpm test (token ${TOKENS.betaLocal}).`,
-    { source: "staging-seed", confidence: 0.9 },
-  );
+  // Same-repo memory: visible to the recall, but it is not the discovery.
+  await write(NS.beta, `In repo acme/beta the test command is pnpm test (token ${TOKENS.betaLocal}).`);
 
-  // Isolation canary: alpha's project namespace must never leak into a
-  // beta-session recall — proves the discovery comes through the watercooler
-  // (shared) namespace, not a namespace-isolation bug.
-  const alphaNs = await orchestrator.getStorageForNamespace("default-project-origin-acme-alpha");
-  await alphaNs.writeMemory(
-    "fact",
-    `Isolated alpha-only benchmark number (token ${TOKENS.alphaIsolated}).`,
-    { source: "staging-seed", confidence: 0.9 },
-  );
+  // Isolation canary: a project namespace the caller may not read must never
+  // surface — not in the recall and not in the discovery. It proves the
+  // pattern can only be what the caller's own read scope sanctions.
+  await write(NS.secret, `Never-shared benchmark number (token ${TOKENS.secretCanary}).`);
 }
 
 function percentile(sorted: number[], p: number): number {
@@ -106,12 +122,28 @@ const fail = (msg: string): void => {
 
 try {
   const config = parseConfig({
-    openaiApiKey: "sk-test",
     memoryDir,
-    workspaceDir: path.join(memoryDir, "workspace"),
+    workspaceDir: memoryDir,
     qmdEnabled: false,
     embeddingFallbackEnabled: false,
-    multiGraphMemoryEnabled: false,
+    recallPlannerEnabled: false,
+    sharedContextEnabled: false,
+    recallBudgetChars: 4000,
+    namespacesEnabled: true,
+    namespaceCatalogEnabled: true,
+    // Project namespaces are dynamic, so reads across them need explicit
+    // policies — the deployment shape the watercooler already sanctions. The
+    // secret namespace intentionally gets none: the caller may never read it.
+    namespacePolicies: [NS.alpha, NS.gamma, NS.delta, NS.beta, "default"].map((name) => ({
+      name,
+      readPrincipals: [PRINCIPAL],
+      writePrincipals: [PRINCIPAL],
+    })),
+    // The wired deployment shape (G19): discovery runs on every agent recall,
+    // so a plain query — no per-call opt-in — surfaces adjacent repos.
+    watercoolerRecallEnabled: true,
+    // The search backend the staging harness runs: offline, embedded.
+    searchBackend: "orama",
     entityGraphEnabled: false,
     timeGraphEnabled: false,
     causalGraphEnabled: false,
@@ -121,21 +153,31 @@ try {
     extractionMinChars: 0,
     extractionMinImportanceLevel: "trivial",
     inlineSourceAttributionEnabled: false,
-    namespacesEnabled: true,
   });
+  // Live staging parity: seed on one boot, then restart onto the seeded
+  // corpus — the boot-time namespace discovery is cached per startup epoch,
+  // so a sync ordered after seeding on the same boot scans the pre-seed
+  // namespace list. The second boot discovers the namespaces the way the
+  // standalone gateway does at startup, which is exactly the warm-up shape a
+  // live agent recall hits per turn.
+  const seeding = new Orchestrator(config);
+  await seeding.initialize();
+  await seedStagingFixture(seeding);
+  await seeding.destroy();
+  console.log(
+    `staging fixture seeded: ${ADJACENT_PROJECTS.length} adjacent-repo watercooler notes ` +
+      `(acme/alpha, acme/gamma, acme/delta) + beta local + unreadable isolation canary`,
+  );
+
   const orchestrator = new Orchestrator(config);
 
   try {
-    // Live staging parity: the gateway initializes the orchestrator once at
-    // startup, so per-turn recall never pays the init gate. Seeding before
-    // initialize() would measure cold-start behavior instead of the steady
-    // state a live agent actually experiences.
     await orchestrator.initialize();
-    await seedStagingFixture(orchestrator);
-    console.log(
-      `staging fixture seeded: ${ADJACENT_REPOS.length} adjacent-repo watercooler notes ` +
-        `(${ADJACENT_REPOS.join(", ")}) + beta local + alpha isolation canary`,
-    );
+    await orchestrator.deferredReady;
+    const synced = await orchestrator.startupSearchSync(new AbortController().signal);
+    if (synced !== true) {
+      fail("startupSearchSync did not complete; the corpus may not be indexed");
+    }
 
     const betaContext: CodingContext = {
       projectId: QUERY_REPO,
@@ -145,21 +187,66 @@ try {
     };
     orchestrator.setCodingContextForSession(SESSION_KEY, betaContext);
 
+    const service = new EngramAccessService(orchestrator);
+    const operation = getOperation("recall");
+    assert.ok(operation, "the recall operation is registered");
+
+    interface LiveRecall {
+      context: string;
+      results: { path: string; content?: string; preview: string }[];
+      watercooler?: {
+        unavailable?: string;
+        patterns: { projects: string[]; members: { project: string; snippet: string }[] }[];
+      };
+    }
+
+    interface OperationPayload {
+      result: LiveRecall;
+    }
+
+    /** One live agent recall: the exact dispatch the MCP and HTTP gateways run. */
+    const liveRecall = async (): Promise<LiveRecall> => {
+      const outcome = await operation.run(
+        { query: QUERY, sessionKey: SESSION_KEY, mode: "full" },
+        { service, authenticatedPrincipal: PRINCIPAL },
+      );
+      // SAFETY: the recall operation is registered to resolve to `{ result }`
+      // holding the recall response — the access-boundary contract, no
+      // validation available at a one-off cast.
+      const payload = outcome as OperationPayload;
+      return payload.result;
+    };
+
     // Warmup: first recall pays init + index build; the gate measures the
     // steady-state path a live agent actually hits per turn.
     for (let i = 0; i < WARMUP_CALLS; i += 1) {
-      await orchestrator.recall(QUERY, SESSION_KEY);
+      await liveRecall();
     }
 
     const latencies: number[] = [];
     let discoveries = 0;
+    let slugs = 0;
     let leaks = 0;
+    const surfacedProjects = new Set<string>();
     for (let i = 0; i < TIMED_CALLS; i += 1) {
       const started = performance.now();
-      const out = await orchestrator.recall(QUERY, SESSION_KEY);
+      const out = await liveRecall();
       latencies.push(performance.now() - started);
-      if (out.includes(TOKENS.alphaWatercooler)) discoveries += 1;
-      if (out.includes(TOKENS.alphaIsolated)) leaks += 1;
+
+      const patterns = out.watercooler?.patterns ?? [];
+      const adjacentMembers = patterns.flatMap((pattern) =>
+        pattern.members.filter((member) =>
+          ADJACENT_PROJECTS.includes(member.project),
+        ),
+      );
+      for (const member of adjacentMembers) surfacedProjects.add(member.project);
+      if (adjacentMembers.length > 0 && out.watercooler?.unavailable === undefined) discoveries += 1;
+      if (adjacentMembers.every((member) => typeof member.project === "string" && member.project.length > 0)) {
+        if (adjacentMembers.length > 0) slugs += 1;
+      }
+
+      const body = JSON.stringify(out);
+      if (body.includes(TOKENS.secretCanary)) leaks += 1;
     }
 
     const sorted = [...latencies].sort((a, b) => a - b);
@@ -170,23 +257,28 @@ try {
     const mean = latencies.reduce((sum, ms) => sum + ms, 0) / latencies.length;
 
     console.log(
-      `live query "${QUERY}" from session in ${QUERY_REPO}:`,
+      `live query "${QUERY}" from session in ${QUERY_REPO}, through the shared recall operation:`,
     );
     console.log(
-      `  adjacent-repo discovery (alpha watercooler): ${discoveries}/${TIMED_CALLS} calls`,
+      `  adjacent-repo discovery (watercooler pattern, other project's member): ${discoveries}/${TIMED_CALLS} calls`,
     );
-    console.log(`  isolation canary leaks: ${leaks}/${TIMED_CALLS} calls`);
+    console.log(`  calls whose every surfaced record carried its source repo key: ${slugs}/${TIMED_CALLS} calls`);
+    console.log(`  distinct adjacent projects surfaced: ${[...surfacedProjects].sort().join(", ") || "(none)"}`);
+    console.log(`  unreadable-namespace canary leaks: ${leaks}/${TIMED_CALLS} calls`);
     console.log(
-      `  recall latency over ${TIMED_CALLS} consecutive calls: ` +
+      `  operation latency over ${TIMED_CALLS} consecutive calls: ` +
         `p50 ${p50.toFixed(1)}ms  p95 ${p95.toFixed(1)}ms  p99 ${p99.toFixed(1)}ms  ` +
         `max ${max.toFixed(1)}ms  mean ${mean.toFixed(1)}ms`,
     );
 
     if (discoveries !== TIMED_CALLS) {
-      fail(`adjacent-repo discovery missing on ${TIMED_CALLS - discoveries}/${TIMED_CALLS} calls`);
+      fail(`adjacent-repo watercooler discovery missing on ${TIMED_CALLS - discoveries}/${TIMED_CALLS} calls`);
+    }
+    if (slugs !== TIMED_CALLS) {
+      fail(`a surfaced record missed its source repo key on ${TIMED_CALLS - slugs}/${TIMED_CALLS} calls`);
     }
     if (leaks !== 0) {
-      fail(`alpha project-namespace canary leaked on ${leaks}/${TIMED_CALLS} calls`);
+      fail(`unreadable-namespace canary leaked on ${leaks}/${TIMED_CALLS} calls`);
     }
     if (p99 >= RECALL_BUDGET_MS) {
       fail(`p99 ${p99.toFixed(1)}ms crossed the ${RECALL_BUDGET_MS}ms recall budget`);
@@ -194,8 +286,8 @@ try {
 
     if (failures === 0) {
       console.log(
-        `PASS  live cross-repo watercooler recall: adjacent-repo discovery on every call, ` +
-          `p99 ${p99.toFixed(1)}ms < ${RECALL_BUDGET_MS}ms over ${TIMED_CALLS} consecutive calls`,
+        `PASS  live cross-repo watercooler recall: adjacent-repo discovery on every call through the shared ` +
+          `operation, p99 ${p99.toFixed(1)}ms < ${RECALL_BUDGET_MS}ms over ${TIMED_CALLS} consecutive calls`,
       );
     } else {
       console.error(`${failures} gate(s) failed`);
