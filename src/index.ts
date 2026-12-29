@@ -1578,6 +1578,7 @@ const pluginDefinition = {
       cleanUserMessage: cleanOpenClawUserMessage,
       hookTimeoutMs: cfg.initGateTimeoutMs,
       shouldSkipRecall: (sk: string) => shouldSkipRecallForSession(sk, cfg),
+      subagentCaptureMode: cfg.subagentCaptureMode,
       cwd: getOpenClawRuntimeWorkspaceDir(api),
       flushOnResetEnabled: cfg.flushOnResetEnabled,
       openclawToolsEnabled: cfg.openclawToolsEnabled,
@@ -3954,6 +3955,7 @@ const pluginDefinition = {
             normalizeOptionalString(ctx.sessionKey) ??
             normalizeOptionalString(event.sessionKey) ??
             "default";
+          if (cfg.subagentCaptureMode === "none" && await isSubagentSessionKeyDetected(sessionKey)) return;
           const inboundMessageKeys = getOpenClawMessageDedupeKeys(event, event, ctx, sessionKey);
           if (inboundMessageKeys.some((key) => observedInboundMessageIds.has(key))) return;
           const metadata = buildOpenClawMessageMetadata(event, event, ctx, cfg);
@@ -4084,6 +4086,7 @@ const pluginDefinition = {
         }
 
         const sessionKey = (ctx?.sessionKey as string) ?? "default";
+        if (cfg.subagentCaptureMode === "none" && await isSubagentSessionKeyDetected(sessionKey)) return;
         const sessionIdentity = resolveSessionIdentity(sessionKey, event, ctx);
         await flushAndForgetCodexThreadOnProviderSwitch(sessionKey, sessionIdentity);
         await flushAndForgetRememberedCodexThreadOnMetadataLoss(
@@ -5525,6 +5528,7 @@ const pluginDefinition = {
             if (!passiveMode && cfg.captureMode !== "explicit") {
               backlogScheduler = wireBacklogScheduler(orchestrator, {
                 ownerId: "openclaw-embedded",
+                minIdleMs: cfg.bufferMaxMinutes * 60_000,
                 stopSettleTimeoutMs: 2_000,
               });
               backlogScheduler.start();

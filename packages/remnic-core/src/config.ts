@@ -2981,6 +2981,7 @@ export function parseConfig(
     scopeProfiles,
     defaultScopeProfile,
     teams,
+    subagentCaptureMode: cfg.subagentCaptureMode === "none" ? "none" : "all",
     cronRecallMode:
       cfg.cronRecallMode === "none"
         ? "none"

@@ -31,6 +31,7 @@
  * globalThis) must still register and start the service independently.
  */
 import test from "node:test";
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -92,17 +93,16 @@ function buildApi(label: string) {
     },
     pluginConfig: { ...BASE_TEST_PLUGIN_CONFIG },
     config: {},
-    registerTool(spec: { name: string }) {
-      registeredToolNames.push(spec.name);
+    registerTool(spec: Record<string, unknown>) {
+      if (typeof spec.name === "string") registeredToolNames.push(spec.name);
     },
     registerCli(_spec: unknown) {
       registeredCliCount++;
     },
-    registerService(spec: { id: string; start: () => Promise<void>; stop: () => Promise<void> }) {
+    registerService(spec: Parameters<OpenClawPluginApi["registerService"]>[0]) {
       registeredServiceIds.push(spec.id);
-      // Capture start/stop for later invocation in tests
-      api._registeredStart = spec.start;
-      api._registeredStop = spec.stop;
+      api._registeredStart = async () => spec.start?.();
+      api._registeredStop = async () => spec.stop?.();
     },
     on(_event: string, _handler: unknown) {},
     registerHook(_events: unknown, _handler: unknown, _opts?: unknown) {},
@@ -353,9 +353,7 @@ test("embedded service drains short sessions at the cap and only its owner stops
         memoryDir, bufferMaxSessions: 3, triggerMode: "every_n", bufferMaxTurns: 10,
         extractionMinChars: 0, extractionMinUserTurns: 1,
       });
-      // SAFETY: buildApi supplies the registration callbacks exercised by this SDK version.
-      const host = api as Parameters<typeof plugin.register>[0];
-      plugin.register(host);
+      plugin.register(api);
     }
     await owner._registeredStart?.();
     await secondary._registeredStart?.();
@@ -375,6 +373,12 @@ test("embedded service drains short sessions at the cap and only its owner stops
       await orch.processTurn("user", "Which widgets does the test project use?", key);
       await orch.processTurn("assistant", "The test project uses blue widgets.", key);
       assert.equal(orch.buffer.getTurns(key).length, 2);
+      if (key === "agent:main:subagent:one") {
+        await orch.buffer.flushPendingSave({ throwOnFailure: true });
+        await scheduler.tickForTest();
+        await scheduler.settleForTest();
+        assert.equal(calls.length, 0, "embedded polling preserves a recent exchange before entry pressure");
+      }
     }
     await orch.buffer.flushPendingSave({ throwOnFailure: true });
     const chat = ["user", "Hello again", "agent:main:chat"] as const;

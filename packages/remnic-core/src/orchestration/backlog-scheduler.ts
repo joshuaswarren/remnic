@@ -68,6 +68,7 @@ export interface BacklogSchedulerDeps {
   maxTurnsPerSession?(): number;
   /** Distinct session limit. Near it, draining entire keys matters more than clearing turns. */
   maxSessions?(): number;
+  isLiveKeyActive?(key: string, now: number): boolean;
 }
 
 export interface BacklogSchedulerOptions {
@@ -403,6 +404,8 @@ export class BacklogScheduler {
     if (this.inFlight.has(candidate.key)) return false;
     // Listed as live, but claimed since: the claim listing owns it now.
     if (candidate.needsClaim && this.deps.claims.isClaimed(candidate.key)) return false;
+    // A new exchange can arrive while a live candidate waits for a free slot.
+    if (candidate.needsClaim && !this.entryPressure && this.deps.isLiveKeyActive?.(candidate.key, this.now())) return false;
     const state = this.keys.get(candidate.key);
     return !(state && this.now() < state.nextAttemptMs);
   }
@@ -562,7 +565,7 @@ const SCHEDULER_LEASE_MS = 120_000;
  *  counts and drain runner — the daemon's single ownership point. */
 export function wireBacklogScheduler(
   orchestrator: Orchestrator,
-  options: BacklogSchedulerOptions = {}
+  { minIdleMs = 0, ...options }: BacklogSchedulerOptions & { minIdleMs?: number } = {}
 ): BacklogScheduler {
   const runner = new BufferDrainRunner(orchestrator);
   return new BacklogScheduler(
@@ -614,6 +617,8 @@ export function wireBacklogScheduler(
       breakerSnapshot: () => orchestrator.getExtractionResilienceStatus().breaker,
       maxTurnsPerSession: () => resolveMaxTurnsPerSession(orchestrator.config.bufferMaxTurnsPerSession),
       maxSessions: () => orchestrator.config.bufferMaxSessions,
+      isLiveKeyActive: (key, now) => minIdleMs > 0 &&
+        orchestrator.buffer.getTurns(key).some((turn) => Date.parse(turn.timestamp) > now - minIdleMs),
     },
     options
   );

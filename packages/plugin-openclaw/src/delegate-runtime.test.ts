@@ -448,6 +448,25 @@ test("delegate agent_end observes exactly the last turn's textual messages", asy
   }
 });
 
+test("delegate subagent capture opt-out sends only main chat turns to observe", async () => {
+  const stub = await startDaemonStub(() => ({ accepted: true, flushed: true }));
+  try {
+    const api = recordingApi();
+    registerDelegateRuntime(api, optionsFor(stub.port, { subagentCaptureMode: "none" }));
+    for (const sessionKey of ["subagent:review", "agent:main:main"]) {
+      await invoke(api, "agent_end", {
+        success: true,
+        messages: [{ role: "assistant", content: "The review is complete." }],
+      }, { sessionKey });
+      await invoke(api, "session_end", {}, { sessionKey });
+    }
+    const observes = stub.calls.filter((call) => call.pathname === "/engram/v1/observe");
+    assert.deepEqual(observes.map((call) => call.body.sessionKey), ["agent:main:main"]);
+  } finally {
+    await stub.close();
+  }
+});
+
 test("delegate flush fires on compaction, reset, and session end", async () => {
   const stub = await startDaemonStub(() => ({ flushed: true }));
   try {

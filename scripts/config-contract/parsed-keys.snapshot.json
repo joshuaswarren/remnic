@@ -1134,6 +1134,7 @@
     "slowLogThresholdMs",
     "standingBlockFreshDays",
     "standingBlockMaxChars",
+    "subagentCaptureMode",
     "subjectClassification",
     "subjectClassification.enabled",
     "subjectGuard",
