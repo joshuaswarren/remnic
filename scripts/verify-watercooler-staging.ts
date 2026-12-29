@@ -15,7 +15,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isIPv4 } from "node:net";
@@ -30,7 +30,8 @@ import { z } from "zod";
 import { watercoolerProjectKey } from "../packages/remnic-core/src/watercooler-recall.js";
 
 export const LATENCY_BUDGET_MS = 1000;
-const LATENCY_SAMPLES = 5;
+/** Consecutive fuzzy recalls the latency gate requires, each answering in budget. */
+export const FUZZY_SAMPLE_COUNT = 50;
 const MIN_SHARED_TERMS = 3;
 const MIN_SEED_REPOS = 3;
 const PRINCIPAL = "staging-agent";
@@ -47,6 +48,18 @@ const SHARED_MEMORY_VARIANTS = [
   "The ingest pipeline of forge-lab retries each failed webhook delivery on a scheduler with exponential backoff between attempts.",
 ];
 
+/** Fuzzy phrasings of the seeded failure-retry lesson; each sample picks one at random. */
+const FUZZY_QUERIES = [
+  "retrying webhook deliveries when the scheduler backs off",
+  "backoff policy for webhook delivery retries",
+  "delivery failures retried with exponential backoff",
+  "webhook retry queue backing off under failure",
+  "scheduler retry attempts for failed deliveries",
+  "exponential backoff after a failed delivery attempt",
+  "capped retry attempts for webhook delivery failures",
+  "ingest pipeline giving up on a delivery after retries",
+];
+
 const UNIQUE_TOPICS = [
   "The palette renderer interpolates canvas gradients in sRGB.",
   "The export screen formats timestamps in the selected time zone.",
@@ -61,6 +74,7 @@ export const STAGE = Object.freeze({
   minRepos: MIN_SEED_REPOS,
   homeSlug: NAMED_REPO_SLUGS[0],
   sharedMemoryVariants: SHARED_MEMORY_VARIANTS,
+  fuzzyQueries: FUZZY_QUERIES,
 });
 
 interface RepoPlan {
@@ -578,6 +592,14 @@ class CheckLog {
   }
 }
 
+/** One consecutive fuzzy recall: what was asked, what came back, how long it took. */
+interface FuzzySample {
+  query: string;
+  status: number;
+  ms: number;
+  discoveries: number;
+}
+
 export interface WatercoolerStagingReport {
   ok: boolean;
   mode: "local" | "external";
@@ -586,7 +608,7 @@ export interface WatercoolerStagingReport {
   query: string;
   projectsSeen: number;
   discoveries: VerifiedDiscovery[];
-  latencyMs: { cold: number; warm: number[]; p50: number };
+  latencyMs: { cold: number; warm: number[]; p50: number; slowest: number };
   checks: Check[];
   failures: string[];
 }
@@ -607,7 +629,7 @@ export function renderReport(report: WatercoolerStagingReport): string[] {
     }
   });
   lines.push(
-    `watercooler staging: latency cold ${report.latencyMs.cold} ms, warm p50 ${report.latencyMs.p50} ms (max ${Math.max(...report.latencyMs.warm, 0)} ms) against the ${LATENCY_BUDGET_MS} ms reference budget`,
+    `watercooler staging: latency cold ${report.latencyMs.cold} ms, ${report.latencyMs.warm.length} fuzzy samples p50 ${report.latencyMs.p50} ms, slowest ${report.latencyMs.slowest} ms against the ${LATENCY_BUDGET_MS} ms reference budget`,
     `watercooler staging: ${report.ok ? "PASS" : "FAIL"}`
   );
   for (const failure of report.failures) lines.push(`  ${failure}`);
@@ -743,9 +765,10 @@ export async function runWatercoolerStagingVerification(
         : `plain recall answered HTTP ${plain.status}`
     );
 
-    const recallWithFlag = async (sessionKey: string) => {
+    const recallWithFlag = async (sessionKey: string, query = recallBody.query) => {
       const result = await call("POST", "/engram/v1/recall", {
         ...recallBody,
+        query,
         sessionKey,
         watercooler: true,
       });
@@ -753,19 +776,21 @@ export async function runWatercoolerStagingVerification(
     };
 
     const cold = await recallWithFlag("staging-watercooler-verify-cold");
-    const warm: number[] = [];
-    const invalidWarm: string[] = [];
-    for (let sample = 0; sample < LATENCY_SAMPLES; sample += 1) {
-      const result = await recallWithFlag(`staging-watercooler-verify-warm-${sample}`);
+    // Consecutive fuzzy recalls, each phrased differently at random: the gate is
+    // every sample, not the median, so a slow phrasing cannot hide behind a fast one.
+    const samples: FuzzySample[] = [];
+    for (let index = 0; index < FUZZY_SAMPLE_COUNT; index += 1) {
+      const query = FUZZY_QUERIES[randomInt(FUZZY_QUERIES.length)]!;
+      const result = await recallWithFlag(`staging-watercooler-verify-sample-${index}`, query);
       const discovery = result.data?.watercooler;
-      if (result.status !== 200 || !discovery?.patterns?.length || discovery.unavailable !== undefined) {
-        invalidWarm.push(`warm sample ${sample + 1}: HTTP ${result.status} without a usable discovery`);
-      } else {
-        warm.push(result.elapsedMs);
+      const answered = result.status === 200 && discovery?.unavailable === undefined;
+      samples.push({ query, status: result.status, ms: result.elapsedMs, discoveries: discovery?.patterns?.length ?? 0 });
+      if (!answered) {
+        console.log(`      sample ${index + 1}: HTTP ${result.status} without a usable discovery for "${query}"`);
       }
     }
-    const p50 = percentile50(warm);
-    const max = Math.max(cold.elapsedMs, ...warm);
+    const usable = samples.filter((sample) => sample.status === 200 && sample.discoveries > 0);
+    const p50 = percentile50(usable.map((sample) => sample.ms));
 
     const discovery = cold.status === 200 && cold.data?.watercooler ? cold.data.watercooler : null;
     log.record(
@@ -778,11 +803,11 @@ export async function runWatercoolerStagingVerification(
           : `${discovery.patterns?.length ?? 0} pattern(s), projectsSeen ${discovery.projectsSeen ?? 0}, inventoryComplete ${discovery.inventoryComplete}`
     );
 
+    const slowest = samples.reduce((worst, sample) => (sample.ms > worst.ms ? sample : worst));
     log.record(
-      "latency-under-budget",
-      invalidWarm.length === 0 && max < options.latencyBudgetMs,
-      invalidWarm.join("; ") ||
-        `round trip max ${max.toFixed(1)} ms against ${options.latencyBudgetMs} ms budget (server latencyMs ${cold.data?.latencyMs ?? "?"})`
+      "fuzzy-sample-latency",
+      samples.length === FUZZY_SAMPLE_COUNT && usable.length === samples.length && slowest.ms < options.latencyBudgetMs,
+      `${usable.length}/${samples.length} consecutive fuzzy samples answered HTTP 200 with a discovery; slowest ${slowest.ms.toFixed(1)} ms ("${slowest.query}") against the ${options.latencyBudgetMs} ms budget`
     );
 
     const readMemory = memoryReader(call, staging?.memoryDir);
@@ -839,8 +864,9 @@ export async function runWatercoolerStagingVerification(
       discoveries,
       latencyMs: {
         cold: Math.round(cold.elapsedMs),
-        warm: warm.map((value) => Math.round(value)),
+        warm: usable.map((sample) => Math.round(sample.ms)),
         p50: Math.round(p50),
+        slowest: Math.round(slowest.ms),
       },
       checks: log.entries,
       failures,
