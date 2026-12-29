@@ -51,7 +51,7 @@ import {
   parseConfig,
   type PluginConfig,
   isOpenaiApiKeyDisabled,
-  resolveEnvVars,
+  resolveOpenaiApiKey,
   resolveRemnicConfigRecord,
   Orchestrator,
   EngramAccessService,
@@ -6170,7 +6170,7 @@ async function cmdDoctor(): Promise<void> {
   let activeOpenclawOpenaiApiKeyError: string | undefined;
   if (hasExplicitOpenclawOpenaiApiKey) {
     try {
-      activeOpenclawConfigHasApiKey = resolveEnvVars(activeOpenclawOpenaiApiKey).trim().length > 0;
+      activeOpenclawConfigHasApiKey = !!resolveOpenaiApiKey(activeOpenclawOpenaiApiKey)?.trim();
     } catch (err) {
       activeOpenclawOpenaiApiKeyError = err instanceof Error ? err.message : String(err);
     }
