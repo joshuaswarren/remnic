@@ -180,12 +180,13 @@ fi
 
 # H1: "# Teardown #<N> — <title>"
 h1="$(awk 'NF { print; exit }' "$rel")"
-h1_re='^# Teardown #([0-9]+) [—-] (.*)$'
+# Alternation, not a bracket: bash 5.3 never matches a multibyte dash inside [...].
+h1_re='^# Teardown #([0-9]+) (—|-) (.*)$'
 teardown_n=""
 title=""
 if [[ "$h1" =~ $h1_re ]]; then
   teardown_n="${BASH_REMATCH[1]}"
-  title="${BASH_REMATCH[2]}"
+  title="${BASH_REMATCH[3]}"
 else
   errors+=("first line must be '# Teardown #<N> — <title>' (got: $h1)")
 fi
