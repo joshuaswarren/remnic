@@ -81,11 +81,10 @@ const SHARED_MEMORY_KNOWLEDGE: readonly (Pick<MemoryWriteRequestBody, "knowledge
 type KnowledgeRecordKind = "know_fact" | "know_fail";
 
 /** The knowledge kind seeded into each named repo's shared memory, by repo slug. */
-const seededKnowledgeBySlug: Record<string, KnowledgeRecordKind | undefined> = {
+export const SEEDED_KNOWLEDGE_BY_SLUG: Readonly<Record<string, KnowledgeRecordKind | undefined>> = Object.freeze({
   [NAMED_REPO_SLUGS[1]]: "know_fact",
   [NAMED_REPO_SLUGS[2]]: "know_fail",
-};
-export const SEEDED_KNOWLEDGE_BY_SLUG = Object.freeze(seededKnowledgeBySlug);
+});
 
 /** The phrase a stored record of `kind` is labelled with. */
 export function knowledgeLabelPattern(kind: KnowledgeRecordKind): RegExp {
@@ -1112,7 +1111,9 @@ export async function runWatercoolerStagingVerification(
     );
 
     // A deployed corpus may hold no knowledge records, so only the seeded stage must bind both kinds.
-    if (!external) {
+    // The cold recall uses the corpus probe, so a custom `--query` can miss the seeded
+    // knowledge members entirely; only the default probe is bound to the seeded phrasings.
+    if (!external && options.query === STAGE.query) {
       const knowledgeProblems = adjacentKnowledgeRecordProblems(repos, discoveries.flatMap((item) => item.members));
       log.record(
         "adjacent-knowledge-records",

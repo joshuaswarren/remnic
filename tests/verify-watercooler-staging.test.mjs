@@ -313,7 +313,7 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   // snippet anywhere in the report.
   assert.ok(report.seededRepos.length >= 3);
   for (const repo of report.seededRepos) {
-    assert.equal(typeof repo.namespace, "string", `${repo.slug} has a project namespace`);
+    assert.ok(repo.namespace, `${repo.slug} has a project namespace`);
   }
   assert.deepEqual(
     adjacentKnowledgeRecordProblems(report.seededRepos, report.discoveries.flatMap((discovery) => discovery.members)),
