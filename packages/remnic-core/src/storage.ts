@@ -216,7 +216,7 @@ import type {
 } from "./types.js";
 import { confidenceTier, SPECULATIVE_TTL_DAYS } from "./types.js";
 import { withEntityCanonicalMutationLock } from "./storage/entity-canonical-id-lock.js";
-import { listStaleEntitySynthesisNames, parseEntitySynthesisQueue } from "./storage/entity-synthesis-queue.js";
+import { listStaleEntitySynthesisNames, parseEntitySynthesisQueue, recoverSynthesisOrder } from "./storage/entity-synthesis-queue.js";
 import {
   collectStructuredSectionFacts,
   compileEntityFacts,
@@ -6351,8 +6351,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   async readEntitySynthesisQueue(): Promise<string[]> {
     try {
-      const raw = await this.readStorageSecureFile(this.entitySynthesisQueuePath);
-      return parseEntitySynthesisQueue(raw);
+      return parseEntitySynthesisQueue(await this.readStorageSecureFile(this.entitySynthesisQueuePath));
     } catch (err) {
       if (err instanceof SecureStoreLockedError) throw err;
       if (!isErrnoCode(err, "ENOENT")) throw err;
@@ -6363,14 +6362,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   /** Without a limit rebuild in evidence order; otherwise take a fair batch for this pass. */
   async refreshEntitySynthesisQueue(attemptLimit?: number): Promise<string[]> {
     if (attemptLimit !== undefined && (!Number.isSafeInteger(attemptLimit) || attemptLimit <= 0)) return [];
-    const revision = this.getEntityMutationVersion();
-    const staleEntityNames = await listStaleEntitySynthesisNames(
-      await this.listEntityNames(),
-      async (entityName) => {
-        const raw = await this.readEntity(entityName);
-        return raw ? parseEntityFile(raw, this.entitySchemas) : null;
-      },
-    );
+    const queueRevision = () => statSync(this.entitySynthesisQueuePath, { bigint: true, throwIfNoEntry: false })?.ctimeNs;
+    const revision = attemptLimit === undefined ? undefined : queueRevision();
+    const staleEntityNames = await listStaleEntitySynthesisNames(await this.listEntityNames(), async (entityName) => {
+      const raw = await this.readEntity(entityName);
+      return raw ? parseEntityFile(raw, this.entitySchemas) : null;
+    });
 
     // EntityStore removes successes under this same lock. Keep scans and model calls outside it.
     await mkdir(this.stateDir, { recursive: true });
@@ -6381,9 +6378,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       }
       // Admit each still-stale name once in waiting order, then new arrivals.
       const pending = new Set(staleEntityNames);
-      const previous = await this.readEntitySynthesisQueue();
+      const previous = await this.readEntitySynthesisQueue()
+        .catch(error => recoverSynthesisOrder(error, this.baseDir, this.resolveWriteKey()));
       // A newer pass admitted work absent from our snapshot. Leave its rotation intact.
-      if (revision !== this.getEntityMutationVersion() && previous.some(name => !pending.has(name))) return [];
+      if (revision !== queueRevision() && previous.some(name => !pending.has(name))) return [];
       const waiting = previous.filter(name => pending.delete(name));
       const queue = waiting.concat([...pending]);
       const batch = queue.slice(0, attemptLimit);

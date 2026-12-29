@@ -21,10 +21,14 @@ import {
   serializeEntityTimelineEntry,
 } from "../packages/remnic-core/src/storage/entity-timeline.js";
 import {
+  SecureStoreDecryptError,
+  SecureStoreLockedError,
   isEncryptedFile,
   readMaybeEncryptedFile,
   writeMaybeEncryptedFile,
 } from "../packages/remnic-core/src/secure-store/secure-fs.js";
+import { buildMetadata } from "../packages/remnic-core/src/secure-store/metadata.js";
+import { buildHeader, writeHeader } from "../packages/remnic-core/src/secure-store/header.js";
 import { rebuildMemoryProjection } from "../packages/remnic-core/src/maintenance/rebuild-memory-projection.js";
 import {
   rewriteProjectedMemoryEntityReference,
@@ -4366,6 +4370,50 @@ test("overlapping synthesis passes rotate once each and recover damaged queue or
     assert.deepEqual(new Set(batches.flat()), new Set(initial.slice(0, 2)));
     assert.deepEqual(await storage.readEntitySynthesisQueue(), [initial[2], initial[0], initial[1]]);
   }
+});
+
+test("a removed queue entry and an unrelated entity write do not block waiting work", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-removed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storage = new StorageManager(dir);
+  await storage.ensureDirectories();
+  await storage.writeEntity("Cedar", "project", ["Pending evidence."], { source: "extraction" });
+  const [cedar] = await storage.refreshEntitySynthesisQueue();
+  await writeFile(path.join(dir, "state", "entity-synthesis-queue.json"), JSON.stringify({ entityNames: ["removed", cedar] }));
+  const list = storage.listEntityNames.bind(storage);
+  t.mock.method(storage, "listEntityNames", async () => {
+    const names = await list();
+    await new StorageManager(dir).writeEntity("Falcon", "project", ["Other evidence."], { source: "extraction" });
+    return names;
+  });
+  assert.deepEqual(await storage.refreshEntitySynthesisQueue(1), [cedar]);
+  assert.deepEqual(await storage.readEntitySynthesisQueue(), [cedar]);
+});
+
+test("only a verified store can rebuild a damaged encrypted synthesis queue", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-secure-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const storage = new StorageManager(dir);
+  await storage.ensureDirectories();
+  await storage.writeEntity("Cedar", "project", ["Pending evidence."], { source: "extraction" });
+  const derivedKey = Buffer.alloc(32, 5);
+  const header = buildHeader({ derivedKey, metadata: buildMetadata({ algorithm: "scrypt", salt: Buffer.alloc(16, 5) }) });
+  await writeHeader(dir, header);
+  await storage.setSecureStoreKeyAndWait(derivedKey);
+  const initial = await storage.refreshEntitySynthesisQueue();
+  const queuePath = path.join(dir, "state", "entity-synthesis-queue.json");
+  const damaged = await readFile(queuePath);
+  damaged[damaged.length - 1] ^= 1;
+  await writeFile(queuePath, damaged);
+  await storage.setSecureStoreKeyAndWait(null);
+  await assert.rejects(storage.refreshEntitySynthesisQueue(1), SecureStoreLockedError);
+  await storage.setSecureStoreKeyAndWait(Buffer.alloc(32, 7));
+  await assert.rejects(storage.refreshEntitySynthesisQueue(1), SecureStoreDecryptError);
+  assert.deepEqual(await readFile(queuePath), damaged);
+  await storage.setSecureStoreKeyAndWait(derivedKey);
+  assert.deepEqual(await storage.refreshEntitySynthesisQueue(1), initial);
+  assert.equal(isEncryptedFile(await readFile(queuePath)), true);
+  assert.deepEqual(await storage.readEntitySynthesisQueue(), initial);
 });
 
 test("an older scan cannot replace a newer rotation that admitted another entity", async (t) => {
