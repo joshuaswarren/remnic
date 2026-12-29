@@ -779,8 +779,10 @@ export async function runWatercoolerStagingVerification(
     // Consecutive fuzzy recalls, each phrased differently at random: the gate is
     // every sample, not the median, so a slow phrasing cannot hide behind a fast one.
     const samples: FuzzySample[] = [];
+    // A corpus reached by `--query` may not answer the seeded webhook lesson at all.
+    const sampleQueries = options.query === STAGE.query ? FUZZY_QUERIES : [options.query];
     for (let index = 0; index < FUZZY_SAMPLE_COUNT; index += 1) {
-      const query = FUZZY_QUERIES[randomInt(FUZZY_QUERIES.length)]!;
+      const query = sampleQueries[randomInt(sampleQueries.length)]!;
       const result = await recallWithFlag(`staging-watercooler-verify-sample-${index}`, query);
       const discovery = result.data?.watercooler;
       const answered = result.status === 200 && discovery?.unavailable === undefined;
@@ -804,9 +806,12 @@ export async function runWatercoolerStagingVerification(
     );
 
     const slowest = samples.reduce((worst, sample) => (sample.ms > worst.ms ? sample : worst));
+    // Gate on the same rounded value the report prints, so a run cannot pass and then read as at-budget.
     log.record(
       "fuzzy-sample-latency",
-      samples.length === FUZZY_SAMPLE_COUNT && usable.length === samples.length && slowest.ms < options.latencyBudgetMs,
+      samples.length === FUZZY_SAMPLE_COUNT &&
+        usable.length === samples.length &&
+        Math.round(slowest.ms) < options.latencyBudgetMs,
       `${usable.length}/${samples.length} consecutive fuzzy samples answered HTTP 200 with a discovery; slowest ${slowest.ms.toFixed(1)} ms ("${slowest.query}") against the ${options.latencyBudgetMs} ms budget`
     );
 
