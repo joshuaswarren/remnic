@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Teardown #2 repro: SelfForge-35B Gen-8.1 on the 42 held-out OptBench-v5h kernels.
+
+See teardowns/2026-12-28-selfforge-gen81-unseen-v5h.md.
+
+Default run (no GPU): checks the committed campaign log and task rows against the
+write-up, recomputes the statistics, then compares the published Hugging Face receipts
+and the pinned task manifest. The two network steps skip loudly when offline.
+
+Live run (CUDA host, model already served by llama-server): add --endpoint. It runs the
+42 tasks through the public SelfForge-Toolkit harness. That executes model-written code,
+so use a disposable machine.
+
+    scripts/repro-teardown-2-selfforge-gen81-unseen-v5h.py
+    scripts/repro-teardown-2-selfforge-gen81-unseen-v5h.py \
+        --endpoint http://127.0.0.1:8080/v1 --out v5h-rows.jsonl
+
+Exit status reflects verification failures only. A live score is reported, never gated.
+"""
+import argparse
+import collections
+import json
+import math
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+STEM = Path(__file__).resolve().parent.parent / "teardowns" / "2026-12-28-selfforge-gen81-unseen-v5h"
+HF = ("https://huggingface.co/joshuaswarren/SelfForge-35B/resolve/"
+      "6b908430f7390882fa17a858bb9ec9c6668eae41/gen8.1/")
+TOOLKIT = "https://github.com/joshuaswarren/SelfForge-Toolkit"
+TOOLKIT_COMMIT = "290fa751dea58133c9970f247ac71e4e9ce58217"
+MANIFEST_SHA256 = "e831a119302622b8fbb6f2116234f7cb86d749c54d6b328faef0643e8fd4cb92"
+WINNER, BASELINE = "moe_ties70_30_d35", "moe_gen6_ctrl"
+
+
+def receipt(msg):
+    print(f"[receipt] {msg}", flush=True)
+
+
+def check(ok, msg):
+    if not ok:
+        print(f"[receipt] FAIL: {msg}", file=sys.stderr)
+        sys.exit(1)
+
+
+def mcnemar(b, c):
+    """Exact two-sided McNemar p-value from the discordant counts."""
+    n = b + c
+    return min(1.0, 2 * sum(math.comb(n, k) for k in range(min(b, c) + 1)) / 2**n)
+
+
+def check_campaign(doc):
+    arms = collections.defaultdict(dict)
+    pattern = r"\[(moe_\w+)\].*?(General-5|Canary-50|OptBench-v4|OptBench-v5h)=(\d+)/"
+    for arm, suite, passed in re.findall(pattern, STEM.with_suffix(".campaign.log").read_text()):
+        arms[arm][suite] = int(passed)
+    check(len(arms) == 7 and all(len(s) == 4 for s in arms.values()), "campaign log is not 7 arms x 4 suites")
+    for arm, s in arms.items():
+        row = (f"| `{arm}` | {s['OptBench-v5h']}/42 | {s['OptBench-v4']}/60 | {s['Canary-50']}/50 "
+               f"| {s['General-5']}/5 | {sum(s.values())}/157 |")
+        check(row in doc, f"write-up is missing the logged row: {row}")
+        receipt(f"campaign log {row}")
+    return arms
+
+
+def check_shipped_file(doc):
+    rows = [json.loads(line) for line in STEM.with_suffix(".q4-tasks.jsonl").read_text().splitlines()]
+    check(len({r["task_id"] for r in rows}) == len(rows) == 42, "shipped-file rows are not 42 distinct tasks")
+    families = collections.defaultdict(list)
+    for r in rows:
+        families[r["family"]].append(r["passed"])
+    for family, passed in families.items():
+        row = f"| `{family}` | {sum(passed)}/{len(passed)} |"
+        check(row in doc, f"write-up is missing the family row: {row}")
+    total = sum(r["passed"] for r in rows)
+    check(f"{total}/42" in doc, f"write-up does not cite {total}/42")
+    receipt(f"shipped Q4_K_M task rows: {total}/42, failed {[r['task_id'] for r in rows if not r['passed']]}")
+    return total
+
+
+def fetch_receipts():
+    try:
+        out = []
+        for name in ("eval_receipt.json", "soup_receipt.json"):
+            with urllib.request.urlopen(HF + name, timeout=30) as r:
+                out.append(json.load(r))
+        return out
+    except urllib.error.HTTPError as exc:
+        # Rate limits and server errors are outages; any other status means the receipt moved.
+        check(exc.code == 429 or exc.code >= 500, f"published receipt is gone: HTTP {exc.code}")
+        receipt(f"SKIP published receipts (Hugging Face HTTP {exc.code})")
+    except OSError as exc:
+        receipt(f"SKIP published receipts (network: {exc})")
+    return None
+
+
+def check_published(arms, q4_total):
+    published = fetch_receipts()
+    if published is None:
+        return
+    evaluation, soup = published
+    lora = evaluation["lora_eval_a100"]
+    check(evaluation["winner"] == WINNER, "published winner changed")
+    check(evaluation["winner_adapter_sha256"] == soup["weights_sha256"], "eval and merge receipts name different weights")
+    check((soup["weights"], soup["density"]) == ([0.7, 0.3], 0.35), "published merge recipe changed")
+    scores = {
+        "optbench_v5h": arms[WINNER]["OptBench-v5h"], "optbench_v4": arms[WINNER]["OptBench-v4"],
+        "coding_canary_50": arms[WINNER]["Canary-50"], "general_5": arms[WINNER]["General-5"],
+        "combined_157": sum(arms[WINNER].values()),
+    }
+    for key, passed in scores.items():
+        check(lora[key].startswith(f"{passed}/"), f"published {key}={lora[key]} but the log says {passed}")
+    check(evaluation["merged_q4_k_m_live_verify"]["optbench_v5h"].startswith(f"{q4_total}/"), "published Q4_K_M score differs")
+    for key, delta in (
+        ("mcnemar_vs_gen6_v5h", arms[WINNER]["OptBench-v5h"] - arms[BASELINE]["OptBench-v5h"]),
+        ("mcnemar_vs_gen6_157", sum(arms[WINNER].values()) - sum(arms[BASELINE].values())),
+    ):
+        m = lora[key]
+        check(m["b"] - m["c"] == delta, f"{key}: b-c does not match the logged score gap")
+        check(round(mcnemar(m["b"], m["c"]), 6) == m["p"], f"{key}: p does not recompute")
+        receipt(f"published {key}: b={m['b']} c={m['c']} p={m['p']} (recomputed, matches the logged gap)")
+    receipt(f"published receipts match the campaign log; adapter sha256 {soup['weights_sha256']}")
+
+
+def git(*args):
+    subprocess.run(["git", *args], check=True, capture_output=True, text=True, timeout=300)
+
+
+def fetch_toolkit(dest):
+    try:
+        git("init", "-q", dest)
+        git("-C", dest, "fetch", "-q", "--depth", "1", TOOLKIT, TOOLKIT_COMMIT)
+        git("-C", dest, "checkout", "-q", "FETCH_HEAD")
+    except (OSError, subprocess.SubprocessError) as exc:
+        receipt(f"SKIP task manifest (cannot fetch SelfForge-Toolkit: {type(exc).__name__})")
+        return None
+    return Path(dest) / "scripts"
+
+
+def check_manifest(scripts):
+    out = subprocess.run([sys.executable, "optbench_v5h.py", "--verify-manifest"],
+                         cwd=scripts, capture_output=True, text=True, check=False)
+    check(out.returncode == 0, f"task manifest check failed: {out.stderr[-400:]}")
+    manifest = json.loads(out.stdout)
+    check(manifest["heldout_manifest_sha256"] == MANIFEST_SHA256 and manifest["tasks"] == 42, "task manifest drifted")
+    receipt(f"task manifest: 42 tasks, 7 families, none shared with the public split, sha256 {MANIFEST_SHA256}")
+
+
+def run_live(scripts, endpoint, model, out_path):
+    sys.path.insert(0, str(scripts))
+    import optbench_v5 as v5
+    import optbench_v5_eval as harness
+    import optbench_v5h
+    import torch
+
+    check(torch.cuda.is_available(), "--endpoint needs CUDA on this host to verify kernels")
+
+    def chat(messages, max_tokens):
+        return harness.chat_with_usage(endpoint, model, messages, max_tokens)
+
+    def verify(source, task):
+        # Naive references in these two families are slow, so time them fewer times.
+        iters = 3 if task.family in ("rotary_partial_apply", "int8_per_channel_gemv") else 10
+        return v5.verify_v5_pair(source, task, device="cuda", timing_iters=iters,
+                                 min_speedup=task.min_speedup, timeout_s=900)
+
+    solved = 0
+    with open(out_path, "x") as fh:
+        for task in optbench_v5h.load_tasks_v5h():
+            row = harness.run_task_eval(task, chat, verify, turns=1, max_tokens=1536)
+            solved += row["solved"]
+            fh.write(json.dumps(row) + "\n")
+            fh.flush()
+            receipt(f"live {row['task_id']} {row['family']}: {row['verdict']} {row['reason'] or ''}")
+    receipt(f"live OptBench-v5h: {solved}/42 on {torch.cuda.get_device_name()}, rows in {out_path}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--endpoint", help="OpenAI-compatible base URL; runs the live CUDA benchmark")
+    ap.add_argument("--model", default="selfforge-35b-gen8.1")
+    ap.add_argument("--out", default="v5h-rows.jsonl", help="new file for the live task rows")
+    args = ap.parse_args()
+
+    receipt("teardown #2 repro start")
+    doc = STEM.with_suffix(".md").read_text()
+    check("\n## honest_negative_results\n" in doc, "honest_negative_results section missing")
+    arms = check_campaign(doc)
+    q4_total = check_shipped_file(doc)
+
+    soups = [a for a in arms if "_ties" in a]
+    p = mcnemar(11, 0)
+    corrected = p * len(soups)
+    check(f"{p:.6f}" in doc and f"{corrected:.4f}" in doc, "write-up does not cite the recomputed p-values")
+    receipt(f"exact McNemar b=11 c=0: p={p:.6f}; Bonferroni over {len(soups)} merges: p={corrected:.4f}")
+
+    check_published(arms, q4_total)
+    with tempfile.TemporaryDirectory() as tmp:
+        scripts = fetch_toolkit(tmp)
+        if scripts:
+            check_manifest(scripts)
+        if args.endpoint:
+            check(scripts is not None, "--endpoint needs SelfForge-Toolkit")
+            run_live(scripts, args.endpoint, args.model, args.out)
+        else:
+            receipt("SKIP live benchmark (pass --endpoint on a CUDA host)")
+    receipt("teardown #2 repro complete")
+
+
+if __name__ == "__main__":
+    main()

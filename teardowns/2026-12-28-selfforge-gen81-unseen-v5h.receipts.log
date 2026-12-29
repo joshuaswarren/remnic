@@ -1,0 +1,16 @@
+[receipt] teardown #2 repro start
+[receipt] campaign log | `moe_gen6_ctrl` | 30/42 | 47/60 | 49/50 | 5/5 | 131/157 |
+[receipt] campaign log | `moe_gen7_ctrl` | 30/42 | 48/60 | 50/50 | 4/5 | 132/157 |
+[receipt] campaign log | `moe_gen81_raw` | 36/42 | 45/60 | 49/50 | 5/5 | 135/157 |
+[receipt] campaign log | `moe_ties85_15_d30` | 39/42 | 47/60 | 50/50 | 4/5 | 140/157 |
+[receipt] campaign log | `moe_ties80_20_d35` | 36/42 | 49/60 | 50/50 | 4/5 | 139/157 |
+[receipt] campaign log | `moe_ties70_30_d35` | 41/42 | 48/60 | 50/50 | 4/5 | 143/157 |
+[receipt] campaign log | `moe_sftbase_ties80_20_d35` | 40/42 | 48/60 | 50/50 | 4/5 | 142/157 |
+[receipt] shipped Q4_K_M task rows: 39/42, failed ['v5-hld-020', 'v5-hld-022', 'v5-hld-023']
+[receipt] exact McNemar b=11 c=0: p=0.000977; Bonferroni over 4 merges: p=0.0039
+[receipt] published mcnemar_vs_gen6_v5h: b=11 c=0 p=0.000977 (recomputed, matches the logged gap)
+[receipt] published mcnemar_vs_gen6_157: b=15 c=3 p=0.007538 (recomputed, matches the logged gap)
+[receipt] published receipts match the campaign log; adapter sha256 8a1894e8669c109d1e262cb67c39d352d594712528aa4c0d9bd3d0f7c50211a5
+[receipt] task manifest: 42 tasks, 7 families, none shared with the public split, sha256 e831a119302622b8fbb6f2116234f7cb86d749c54d6b328faef0643e8fd4cb92
+[receipt] SKIP live benchmark (pass --endpoint on a CUDA host)
+[receipt] teardown #2 repro complete

@@ -1,6 +1,7 @@
 # Teardowns
 
-Raw-receipt teardowns are forensic audits of remnic subsystems. Read them on the
+Raw-receipt teardowns are forensic audits of remnic subsystems and related open-source
+projects. Read them on the
 [public teardown site](https://joshuaswarren.github.io/remnic/teardowns/).
 
 The rule is simple: every claim needs a durable receipt — a merged PR, a passing
@@ -50,3 +51,4 @@ Open <http://127.0.0.1:8000/remnic/teardowns/>.
 | # | Date | Teardown | Repro script |
 | --- | --- | --- | --- |
 | 1 | 2026-12-24 | [Forensic audit of background maintenance cost](./2026-12-24-forensic-audit.md) | `scripts/repro-teardown-1-dec24-audit.sh` |
+| 2 | 2026-12-28 | [SelfForge-35B Gen-8.1 solves 41 of 42 unseen GPU kernels](./2026-12-28-selfforge-gen81-unseen-v5h.md) | `scripts/repro-teardown-2-selfforge-gen81-unseen-v5h.py` |

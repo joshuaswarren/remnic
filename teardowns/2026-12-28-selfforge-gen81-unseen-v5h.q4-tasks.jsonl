@@ -1,0 +1,42 @@
+{"task_id": "v5-hld-001", "family": "embed_lookup_scale", "passed": true, "speedup": 6.4335, "reason": null}
+{"task_id": "v5-hld-002", "family": "embed_lookup_scale", "passed": true, "speedup": 14.0095, "reason": null}
+{"task_id": "v5-hld-003", "family": "embed_lookup_scale", "passed": true, "speedup": 27.4607, "reason": null}
+{"task_id": "v5-hld-004", "family": "embed_lookup_scale", "passed": true, "speedup": 54.3493, "reason": null}
+{"task_id": "v5-hld-005", "family": "embed_lookup_scale", "passed": true, "speedup": 103.63, "reason": null}
+{"task_id": "v5-hld-006", "family": "embed_lookup_scale", "passed": true, "speedup": 16.9682, "reason": null}
+{"task_id": "v5-hld-007", "family": "silu_and_mul_gate", "passed": true, "speedup": 1727.572, "reason": null}
+{"task_id": "v5-hld-008", "family": "silu_and_mul_gate", "passed": true, "speedup": 1502.4964, "reason": null}
+{"task_id": "v5-hld-009", "family": "silu_and_mul_gate", "passed": true, "speedup": 845.1914, "reason": null}
+{"task_id": "v5-hld-010", "family": "silu_and_mul_gate", "passed": true, "speedup": 2365.8864, "reason": null}
+{"task_id": "v5-hld-011", "family": "silu_and_mul_gate", "passed": true, "speedup": 2995.0933, "reason": null}
+{"task_id": "v5-hld-012", "family": "silu_and_mul_gate", "passed": true, "speedup": 1274.3428, "reason": null}
+{"task_id": "v5-hld-013", "family": "paged_kv_gather", "passed": true, "speedup": 12.7786, "reason": null}
+{"task_id": "v5-hld-014", "family": "paged_kv_gather", "passed": true, "speedup": 14.6159, "reason": null}
+{"task_id": "v5-hld-015", "family": "paged_kv_gather", "passed": true, "speedup": 47.1308, "reason": null}
+{"task_id": "v5-hld-016", "family": "paged_kv_gather", "passed": true, "speedup": 94.2522, "reason": null}
+{"task_id": "v5-hld-017", "family": "paged_kv_gather", "passed": true, "speedup": 91.2044, "reason": null}
+{"task_id": "v5-hld-018", "family": "paged_kv_gather", "passed": true, "speedup": 27.0632, "reason": null}
+{"task_id": "v5-hld-019", "family": "rotary_partial_apply", "passed": true, "speedup": 199.1825, "reason": null}
+{"task_id": "v5-hld-020", "family": "rotary_partial_apply", "passed": false, "speedup": null, "reason": "uniform: runtime error: RuntimeError: The size of tensor a (2) must match the size of tensor b (32) at non-singleton dimension 0"}
+{"task_id": "v5-hld-021", "family": "rotary_partial_apply", "passed": true, "speedup": 5140.3034, "reason": null}
+{"task_id": "v5-hld-022", "family": "rotary_partial_apply", "passed": false, "speedup": null, "reason": "uniform: runtime error: RuntimeError: The size of tensor a (8) must match the size of tensor b (128) at non-singleton dimension 0"}
+{"task_id": "v5-hld-023", "family": "rotary_partial_apply", "passed": false, "speedup": null, "reason": "uniform: max_abs_err=3.345e+00 > tol=1e-05"}
+{"task_id": "v5-hld-024", "family": "rotary_partial_apply", "passed": true, "speedup": 539.7243, "reason": null}
+{"task_id": "v5-hld-025", "family": "gdn_decay_gate", "passed": true, "speedup": 7.6909, "reason": null}
+{"task_id": "v5-hld-026", "family": "gdn_decay_gate", "passed": true, "speedup": 17.5601, "reason": null}
+{"task_id": "v5-hld-027", "family": "gdn_decay_gate", "passed": true, "speedup": 27.9089, "reason": null}
+{"task_id": "v5-hld-028", "family": "gdn_decay_gate", "passed": true, "speedup": 54.7267, "reason": null}
+{"task_id": "v5-hld-029", "family": "gdn_decay_gate", "passed": true, "speedup": 109.1989, "reason": null}
+{"task_id": "v5-hld-030", "family": "gdn_decay_gate", "passed": true, "speedup": 19.5285, "reason": null}
+{"task_id": "v5-hld-031", "family": "expert_offsets_cumsum", "passed": true, "speedup": 2.5598, "reason": null}
+{"task_id": "v5-hld-032", "family": "expert_offsets_cumsum", "passed": true, "speedup": 5.469, "reason": null}
+{"task_id": "v5-hld-033", "family": "expert_offsets_cumsum", "passed": true, "speedup": 20.8613, "reason": null}
+{"task_id": "v5-hld-034", "family": "expert_offsets_cumsum", "passed": true, "speedup": 73.9082, "reason": null}
+{"task_id": "v5-hld-035", "family": "expert_offsets_cumsum", "passed": true, "speedup": 41.2077, "reason": null}
+{"task_id": "v5-hld-036", "family": "expert_offsets_cumsum", "passed": true, "speedup": 11.4321, "reason": null}
+{"task_id": "v5-hld-037", "family": "int8_per_channel_gemv", "passed": true, "speedup": 25986.0715, "reason": null}
+{"task_id": "v5-hld-038", "family": "int8_per_channel_gemv", "passed": true, "speedup": 90473.5292, "reason": null}
+{"task_id": "v5-hld-039", "family": "int8_per_channel_gemv", "passed": true, "speedup": 359818.4953, "reason": null}
+{"task_id": "v5-hld-040", "family": "int8_per_channel_gemv", "passed": true, "speedup": 424542.9398, "reason": null}
+{"task_id": "v5-hld-041", "family": "int8_per_channel_gemv", "passed": true, "speedup": 550197.9937, "reason": null}
+{"task_id": "v5-hld-042", "family": "int8_per_channel_gemv", "passed": true, "speedup": 26201.5214, "reason": null}
