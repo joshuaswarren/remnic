@@ -1,0 +1,67 @@
+{
+  "winner": "moe_ties70_30_d35",
+  "winner_adapter_sha256": "8a1894e8669c109d1e262cb67c39d352d594712528aa4c0d9bd3d0f7c50211a5",
+  "lora_eval_a100": {
+    "python_bpb": 1.20821,
+    "general_5": "4/5",
+    "coding_canary_50": "50/50",
+    "optbench_v4": "48/60 (21.733x)",
+    "optbench_v5h": "41/42 (329.694x)",
+    "combined_157": "143/157",
+    "tokens_per_solved_157": 308.2,
+    "mcnemar_vs_gen6_v5h": {
+      "b": 11,
+      "c": 0,
+      "p": 0.000977
+    },
+    "mcnemar_vs_gen6_157": {
+      "b": 15,
+      "c": 3,
+      "p": 0.007538
+    }
+  },
+  "merged_q4_k_m_live_verify": {
+    "general_5": "4/5",
+    "coding_canary_50": "50/50",
+    "optbench_v4": "46/60 (17.488x)",
+    "optbench_v5h": "39/42 (229.753x)",
+    "combined_157": "139/157",
+    "decode_tok_s": 229.3,
+    "tokens_per_solved_157": 315.9
+  },
+  "merged_q6_k_sanity": {
+    "canary_50": "50/50",
+    "general_5": "4/5",
+    "decode_tok_s": 210.35
+  },
+  "merged_q8_0_sanity": {
+    "general_5": "4/5",
+    "decode_tok_s": 197.46
+  },
+  "files": {
+    "SelfForge-35B-Gen8.1-F16-LoRA.gguf": {
+      "size_bytes": 13768288,
+      "size_mb": 13.77,
+      "size_gb": 0.01,
+      "sha256": "ab7f08598a0b6069db56b7df941d065c8c6cecbd2d68ae7bb7035dcd2e9c8f9a"
+    },
+    "SelfForge-35B-Gen8.1-Q4_K_M.gguf": {
+      "size_bytes": 36064675136,
+      "size_mb": 36064.68,
+      "size_gb": 36.06,
+      "sha256": "d4c95f4f75d79f4b7f93b3b5d3a88eae40f3c7ce4c3b3ba1ceb08907f609e7a5"
+    },
+    "SelfForge-35B-Gen8.1-Q6_K.gguf": {
+      "size_bytes": 51295238720,
+      "size_mb": 51295.24,
+      "size_gb": 51.3,
+      "sha256": "3eea4f23068c34a0970d0c1d11ce2d7f1f84cdb697b17d7bd268e264b3fcaf73"
+    },
+    "SelfForge-35B-Gen8.1-Q8_0.gguf": {
+      "size_bytes": 59979714944,
+      "size_mb": 59979.71,
+      "size_gb": 59.98,
+      "sha256": "04ce4e24773d1df267b42fbfeec1be360377c496bd8b544d9fefb6a372f05da0"
+    }
+  }
+}

@@ -32,8 +32,8 @@ families, none shared with the public OptBench-v5 split.
 | --- | --- | --- |
 | Release write-up, 2026-12-25 | post | [41 of 42 unseen GPU kernels](https://joshuawarren.com/blog/selfforge-35b-gen81-release-ties-gguf-mlx/) |
 | Why Gen-8.1 was held, 2026-12-24 | post | [Unseen holdouts and two eval bugs](https://joshuawarren.com/blog/selfforge-gen81-held-back-unseen-holdout-eval-bugs/) |
-| Scores and paired tests | JSON | [eval_receipt.json](https://huggingface.co/joshuaswarren/SelfForge-35B/blob/6b908430f7390882fa17a858bb9ec9c6668eae41/gen8.1/eval_receipt.json) |
-| Merge recipe and weight hash | JSON | [soup_receipt.json](https://huggingface.co/joshuaswarren/SelfForge-35B/blob/6b908430f7390882fa17a858bb9ec9c6668eae41/gen8.1/soup_receipt.json) |
+| Scores and paired tests | JSON | [eval_receipt.json](./2026-12-28-selfforge-gen81-unseen-v5h.eval_receipt.json), byte-exact copy of the [published file](https://huggingface.co/joshuaswarren/SelfForge-35B/blob/6b908430f7390882fa17a858bb9ec9c6668eae41/gen8.1/eval_receipt.json) |
+| Merge recipe and weight hash | JSON | [soup_receipt.json](./2026-12-28-selfforge-gen81-unseen-v5h.soup_receipt.json), byte-exact copy of the [published file](https://huggingface.co/joshuaswarren/SelfForge-35B/blob/6b908430f7390882fa17a858bb9ec9c6668eae41/gen8.1/soup_receipt.json) |
 | Benchmark tasks and verifier | code | [optbench_v5h.py](https://github.com/joshuaswarren/SelfForge-Toolkit/blob/290fa751dea58133c9970f247ac71e4e9ce58217/scripts/optbench_v5h.py) |
 | Benchmark scripts, byte-exact | sha256 | [toolkit-scripts.sha256](./2026-12-28-selfforge-gen81-unseen-v5h.toolkit-scripts.sha256) |
 | Seven-arm score lines | log | [campaign.log](./2026-12-28-selfforge-gen81-unseen-v5h.campaign.log) |
@@ -138,10 +138,12 @@ Run it from the root of a Remnic checkout. It needs Python 3.10 or newer and `gi
 ./scripts/repro-teardown-2-selfforge-gen81-unseen-v5h.py
 ```
 
-It checks both tables against the committed logs, recomputes the p-values, compares the
-published Hugging Face receipts, fetches the seven benchmark scripts at the pinned toolkit
-commit and checks each against its committed SHA-256, and verifies the hash of the 42-task
-manifest. The three network steps skip with a receipt when the network is down. No GPU is
+It checks both tables against the committed logs, recomputes the p-values, checks the scores
+and paired counts against the committed receipt JSON, compares that JSON byte for byte with
+Hugging Face, fetches the seven benchmark scripts at the pinned toolkit commit
+(`290fa751dea58133c9970f247ac71e4e9ce58217`) and checks each against its committed SHA-256,
+and verifies the hash of the 42-task manifest. The three network steps (Hugging Face,
+benchmark scripts, task manifest) skip with a receipt when the network is down. No GPU is
 needed. The second output line names the commit and Python that ran; the committed log was
 captured from a fresh clone of this branch. To check the scripts by hand, run
 `sha256sum -c` on that file from the root of a toolkit checkout at the pinned commit.

@@ -3,8 +3,8 @@
 
 See teardowns/2026-12-28-selfforge-gen81-unseen-v5h.md.
 
-Default run (no GPU): checks the committed campaign log and task rows against the
-write-up, recomputes the statistics, then compares the published Hugging Face receipts,
+Default run (no GPU): checks the committed campaign log, task rows and receipt JSON against
+the write-up, recomputes the statistics, compares the receipt JSON with Hugging Face,
 fetches the benchmark scripts at the pinned toolkit commit and checks each against its
 committed SHA-256, and verifies the pinned task manifest. The three network steps skip
 loudly when offline. The second output line names the checkout and Python that ran it.
@@ -112,20 +112,25 @@ def check_shipped_file(doc):
     return total, {r["task_id"]: r["family"] for r in rows}
 
 
-def fetch_receipts():
-    try:
-        out = []
-        for name in ("eval_receipt.json", "soup_receipt.json"):
+def load_receipts():
+    """Read the committed receipt copies; when online, require the published bytes to match."""
+    out = []
+    for name in ("eval_receipt.json", "soup_receipt.json"):
+        raw = STEM.with_suffix(f".{name}").read_bytes()
+        out.append(json.loads(raw))
+        try:
             with urllib.request.urlopen(HF + name, timeout=30) as r:
-                out.append(json.load(r))
-        return out
-    except urllib.error.HTTPError as exc:
-        # Rate limits and server errors are outages; any other status means the receipt moved.
-        check(exc.code == 429 or exc.code >= 500, f"published receipt is gone: HTTP {exc.code}")
-        receipt(f"SKIP published receipts (Hugging Face HTTP {exc.code})")
-    except OSError as exc:
-        receipt(f"SKIP published receipts (network: {exc})")
-    return None
+                published = r.read()
+        except urllib.error.HTTPError as exc:
+            # Rate limits and server errors are outages; any other status means the receipt moved.
+            check(exc.code == 429 or exc.code >= 500, f"published {name} is gone: HTTP {exc.code}")
+            receipt(f"SKIP comparing {name} with Hugging Face (HTTP {exc.code})")
+        except OSError as exc:
+            receipt(f"SKIP comparing {name} with Hugging Face (network: {exc})")
+        else:
+            check(published == raw, f"committed {name} differs from the published file")
+            receipt(f"committed {name} is byte-identical to Hugging Face, sha256 {hashlib.sha256(raw).hexdigest()}")
+    return out
 
 
 def check_headline(doc, arms):
@@ -149,11 +154,7 @@ def check_headline(doc, arms):
 
 
 def check_published(arms, q4_total, paired_tests):
-    published = fetch_receipts()
-    if published is None:
-        receipt("SKIP exact paired counts (only the published receipt has them)")
-        return
-    evaluation, soup = published
+    evaluation, soup = load_receipts()
     lora = evaluation["lora_eval_a100"]
     check(evaluation["winner"] == WINNER, "published winner changed")
     check(evaluation["winner_adapter_sha256"] == soup["weights_sha256"], "eval and merge receipts name different weights")
@@ -169,7 +170,7 @@ def check_published(arms, q4_total, paired_tests):
     for key, stated in paired_tests.items():
         found = tuple(lora[key][k] for k in ("b", "c", "p"))
         check(found == stated, f"published {key} is {found}, but the write-up says {stated}")
-    receipt(f"published scores and paired counts match the log and write-up; adapter sha256 {soup['weights_sha256']}")
+    receipt(f"receipt JSON scores and paired counts match the log and write-up; adapter sha256 {soup['weights_sha256']}")
 
 
 def git(*args):
