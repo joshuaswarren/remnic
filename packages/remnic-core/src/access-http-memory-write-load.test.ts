@@ -35,10 +35,12 @@ test("concurrent HTTP fact captures keep the listener live and acknowledge durab
     memoryId: z.string().min(1),
     idempotencyReplay: z.boolean().optional(),
   });
+  const burstLimitMs = 30_000;
+  const probeLimitMs = 2_000;
   const post = async (i: number) => {
     const content = `Synthetic capture number ${i} for the write load test`;
     const response = await fetch(`${base}/memories`, {
-      method: "POST", headers,
+      method: "POST", headers, signal: AbortSignal.timeout(burstLimitMs),
       body: JSON.stringify({ content, category: "fact", namespace: "global", idempotencyKey: `capture-${i}` }),
     });
     const payload = await response.json();
@@ -56,15 +58,17 @@ test("concurrent HTTP fact captures keep the listener live and acknowledge durab
     const file = path.join(memoryDir, "state", "fact-hashes.txt");
     const prefix = await readFile(file);
     const publish = index.saveMergingWithDisk.bind(index);
-    const probes: { status: number; acknowledged: number }[] = [];
+    const probes: { status: number; acknowledged: number; elapsedMs: number }[] = [];
     let acknowledged = 0;
+    const probeLive = async () => {
+      const start = performance.now();
+      const live = await fetch(`${base}/live`, { headers, signal: AbortSignal.timeout(probeLimitMs) });
+      await live.text();
+      probes.push({ status: live.status, acknowledged, elapsedMs: performance.now() - start });
+    };
     index.saveMergingWithDisk = async () => {
-      if (probes.length === 0) {
-        const live = await fetch(`${base}/live`, { headers });
-        await live.text();
-        probes.push({ status: live.status, acknowledged });
-      }
-      await publish();
+      // Start the clock before publish so a synchronous stall counts against the probe.
+      await Promise.all([probeLive(), publish()]);
     };
     lag.enable();
     const started = performance.now();
@@ -76,8 +80,13 @@ test("concurrent HTTP fact captures keep the listener live and acknowledge durab
     const elapsed = performance.now() - started;
     lag.disable();
     t.diagnostic(`8 concurrent POSTs: ${elapsed.toFixed(0)} ms, max event-loop delay ${(lag.max / 1e6).toFixed(1)} ms`);
-    assert.deepEqual(probes, [{ status: 200, acknowledged: 0 }], "listener responds before the first publish");
-    assert.ok(elapsed < 30_000, "the burst must finish within a client timeout");
+    assert.equal(probes.length, writes.length, "probe each publish in the burst");
+    assert.equal(probes[0].acknowledged, 0, "listener responds before the first acknowledgement");
+    for (const { status, elapsedMs } of probes) {
+      assert.equal(status, 200);
+      assert.ok(elapsedMs < probeLimitMs, `/live took ${elapsedMs.toFixed(1)} ms during publish`);
+    }
+    assert.ok(elapsed < burstLimitMs, "the burst must finish within a client timeout");
     const published = await readFile(file);
     assert.ok(published.subarray(0, prefix.length).equals(prefix), "existing rows must not be rebuilt per POST");
     const disk = new ContentHashIndex(path.dirname(file));
