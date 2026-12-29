@@ -92,7 +92,9 @@ export function createProjectionReadPool<Schema>(options: ReadPoolOptions<Schema
 
   function keepSweeperAlive(): void {
     if (sweeper) return;
-    sweeper = setInterval(sweepIdleHandles, IDLE_SWEEP_INTERVAL_MS);
+    // A shorter idle lifetime than the default cadence must still be enforced.
+    const sweepMs = maxIdleMs > 0 ? Math.min(IDLE_SWEEP_INTERVAL_MS, maxIdleMs) : IDLE_SWEEP_INTERVAL_MS;
+    sweeper = setInterval(sweepIdleHandles, sweepMs);
     sweeper.unref();
   }
 

@@ -5,7 +5,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 
 import { projectionPublishTiming, publishProjection } from "./maintenance/projection-publish.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
@@ -211,7 +210,8 @@ test("a failed schema-version probe cannot publish a permanently checked-out lea
     await rm(memoryDir, { recursive: true, force: true });
   }
 });
-test("an idle handle closes once its idle lifetime runs out, without a read coming in", SERIAL, async () => {
+test("an idle handle closes once its idle lifetime runs out, without a read coming in", SERIAL, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
   const dir = await mkdtemp(path.join(tmpdir(), "remnic-projection-pool-idle-"));
   try {
     const dbPath = path.join(dir, "projection.sqlite");
@@ -223,7 +223,10 @@ test("an idle handle closes once its idle lifetime runs out, without a read comi
     const pool = createProjectionReadPool<string>({
       open: (openPath) => {
         opens += 1;
-        return openBetterSqlite3(openPath, { readonly: true, fileMustExist: true });
+        const db = openBetterSqlite3(openPath, { readonly: true, fileMustExist: true });
+        // The pool's opener contract: the connection starts inside its read transaction.
+        db.exec("BEGIN");
+        return db;
       },
       readSchema: () => "schema",
       onSetupFailure: () => {},
@@ -236,7 +239,9 @@ test("an idle handle closes once its idle lifetime runs out, without a read comi
     assert.equal(lease.db.open, true, "the handle stays open while it is only idle");
 
     // No read comes in, so the lazy check on acquire cannot do this: the sweeper must.
-    await sleep(300);
+    t.mock.timers.tick(49);
+    assert.equal(lease.db.open, true, "the handle stays open before its idle lifetime runs out");
+    t.mock.timers.tick(1);
     assert.equal(lease.db.open, false, "the sweeper closed the idle handle");
 
     const next = pool.acquire(dbPath, dir);
