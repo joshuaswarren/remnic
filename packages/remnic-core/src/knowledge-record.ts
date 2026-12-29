@@ -50,11 +50,17 @@ export interface StoredKnowledgeRecord {
  * True when `content` already carries the composed record for `kind`: the
  * access boundary re-validates a transport-parsed envelope, and the folded
  * record shape must re-parse as the same record instead of reading as a bare
- * reserved tag.
+ * reserved tag. Both values must be non-empty — the same rule the raw
+ * `knowledge`/`evidence` fields enforce — and the content must be exactly the
+ * two labelled lines, so extra text cannot ride in under the reserved tag.
  */
 export function isComposedKnowledgeRecord(kind: KnowledgeKind, content: string): boolean {
   const label = LABELS[kind];
-  return content.startsWith(`${label.claim}: `) && content.includes(`\n${label.evidence}: `);
+  const [claim, evidence, extra] = content.split("\n");
+  if (extra !== undefined) return false;
+  const claimValue = claim?.startsWith(`${label.claim}: `) ? claim.slice(label.claim.length + 2).trim() : "";
+  const evidenceValue = evidence?.startsWith(`${label.evidence}: `) ? evidence.slice(label.evidence.length + 2).trim() : "";
+  return claimValue !== "" && evidenceValue !== "";
 }
 
 export function composeKnowledgeRecord(record: KnowledgeRecordInput): StoredKnowledgeRecord {

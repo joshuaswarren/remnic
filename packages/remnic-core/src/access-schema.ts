@@ -475,9 +475,14 @@ const memoryStoreRequestFields = z.object({
   }
   // Readers trust these tags, so only a complete record of that kind may carry one —
   // either a raw knowledge+evidence write or the folded record the boundary re-parses.
+  // The folded exception applies only when `knowledge` is absent: an explicit
+  // kind always tags its own kind, never a conflicting one.
   if (
     KnowledgeKindSchema.options.some(
-      (kind) => kind !== request.knowledge && request.tags?.includes(kind) && !isComposedKnowledgeRecord(kind, request.content)
+      (kind) =>
+        request.tags?.includes(kind) &&
+        kind !== request.knowledge &&
+        (request.knowledge !== undefined || !isComposedKnowledgeRecord(kind, request.content)),
     )
   ) {
     refuse("tags", "know_fact and know_fail are reserved tags: they are set by a matching knowledge value with evidence");

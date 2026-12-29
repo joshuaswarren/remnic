@@ -52,6 +52,18 @@ test("the parsed envelope re-parses unchanged: the access boundary re-validates 
   if (second.success) assert.deepEqual(second.data, first);
 });
 
+test("a conflicting explicit kind cannot borrow a composed record's reserved tag", () => {
+  const reserved = /tags: know_fact and know_fail are reserved/;
+  const content = `Verified fact: ${CLAIM}\nEvidence for this verified fact: import a.gz -> 40 rows`;
+  assert.match(issues({ content, knowledge: "know_fail", evidence: "bad magic", tags: ["know_fact"] }).join(), reserved);
+});
+
+test("a folded record needs non-empty claim and evidence values", () => {
+  const reserved = /tags: know_fact and know_fail are reserved/;
+  assert.match(issues({ content: "Verified fact: \nEvidence for this verified fact: seen", tags: ["know_fact"] }).join(), reserved);
+  assert.match(issues({ content: `Verified fact: ${CLAIM}\nEvidence for this verified fact:   `, tags: ["know_fact"] }).join(), reserved);
+});
+
 test("a record sent again with its own tag is the same record", () => {
   const record = { content: CLAIM, knowledge: "know_fail" as const, evidence: "bad magic", tags: ["importer"] };
   const first = memoryStoreRequestSchema.parse(record);
