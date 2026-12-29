@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { yieldToEventLoop } from "../recall-qos.js";
 import type { EntityFile } from "../types.js";
 import {
@@ -44,15 +45,14 @@ export async function listStaleEntitySynthesisNames(
     .map(({ entityName }) => entityName);
 }
 
-/** The queue is derived. A damaged ordering hint never replaces or hides source evidence. */
+const queueSchema = z.object({ entityNames: z.array(z.string().catch("")) });
+
+/** A damaged ordering hint never replaces or hides source evidence. */
 export function parseEntitySynthesisQueue(raw: string): string[] {
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && "entityNames" in parsed && Array.isArray(parsed.entityNames)) {
-      return parsed.entityNames.filter((name): name is string => typeof name === "string");
-    }
+    return queueSchema.safeParse(JSON.parse(raw)).data?.entityNames.filter(Boolean) ?? [];
   } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
+    if (error instanceof SyntaxError) return [];
+    throw error;
   }
-  return [];
 }
