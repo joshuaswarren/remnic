@@ -10,6 +10,7 @@ import {
   MIN_QUERY_SCOPES,
   SCOPED_RECALL_QUERIES,
   STAGE,
+  adjacentKnowledgeRecordProblems,
   assertScopedAdjacentRecall,
   parseArgs,
   redactKeyMaterial,
@@ -308,14 +309,11 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
       assert.match(m.namespace, /project-origin-/, `${m.namespace} is a project namespace`);
     }
   }
-  const snippets = report.discoveries.flatMap((discovery) => discovery.members.map((m) => m.snippet));
-  assert.ok(
-    snippets.some((snippet) => /verified fact/i.test(snippet)),
-    "an adjacent repo's breakthrough (know_fact) comes back labelled"
-  );
-  assert.ok(
-    snippets.some((snippet) => /ruled out/i.test(snippet)),
-    "an adjacent repo's dead end (know_fail) comes back labelled"
+  // Each label must come from the repo seeded with that kind, not from any
+  // snippet anywhere in the report.
+  assert.deepEqual(
+    adjacentKnowledgeRecordProblems(report.repos, report.discoveries.flatMap((discovery) => discovery.members)),
+    []
   );
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.p95 < LATENCY_BUDGET_MS);
@@ -325,6 +323,46 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   assert.equal(report.latencyMs.samples.length, FUZZY_SAMPLE_COUNT);
   assert.ok(report.latencyMs.samples.every((sample) => sample.status === 200 && sample.discoveries > 0));
   assert.ok(report.latencyMs.samples.every((sample) => STAGE.fuzzyQueries.includes(sample.query)));
+});
+
+test("adjacentKnowledgeRecordProblems binds each label to the repo seeded with it", () => {
+  const repos = [
+    { slug: "forge-api", namespace: "ns-api", sharedMemory: "api stores the plain fact." },
+    { slug: "forge-web", namespace: "ns-web", sharedMemory: "web shares the lesson." },
+    { slug: "forge-docs", namespace: "ns-docs", sharedMemory: "docs records the lesson." },
+  ];
+  const swapped = [
+    {
+      namespace: "ns-web",
+      snippet: "Ruled out: web shares the lesson.\nEvidence this is ruled out: seen",
+      verified: true,
+    },
+    {
+      namespace: "ns-docs",
+      snippet: "Verified fact: docs records the lesson.\nEvidence for this verified fact: seen",
+      verified: true,
+    },
+  ];
+  const problems = adjacentKnowledgeRecordProblems(repos, swapped).join("\n");
+  assert.match(problems, /forge-web has no verified member carrying its seeded know_fact label/);
+  assert.match(problems, /forge-web returned a record labelled know_fail/);
+  assert.match(problems, /forge-docs has no verified member carrying its seeded know_fail label/);
+  assert.match(problems, /forge-docs returned a record labelled know_fact/);
+  assert.deepEqual(
+    adjacentKnowledgeRecordProblems(repos, [
+      {
+        namespace: "ns-web",
+        snippet: "Verified fact: web shares the lesson.\nEvidence for this verified fact: seen",
+        verified: true,
+      },
+      {
+        namespace: "ns-docs",
+        snippet: "Ruled out: docs records the lesson.\nEvidence this is ruled out: seen",
+        verified: true,
+      },
+    ]),
+    []
+  );
 });
 
 test("the CI staging job writes the G19 verification artifact", async () => {

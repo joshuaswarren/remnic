@@ -78,6 +78,55 @@ const SHARED_MEMORY_KNOWLEDGE: readonly (Pick<MemoryWriteRequestBody, "knowledge
   },
 ];
 
+type KnowledgeRecordKind = "know_fact" | "know_fail";
+
+/** The knowledge kind seeded into each named repo's shared memory, by repo slug. */
+export const SEEDED_KNOWLEDGE_BY_SLUG = Object.freeze({
+  [NAMED_REPO_SLUGS[1]]: "know_fact",
+  [NAMED_REPO_SLUGS[2]]: "know_fail",
+}) as Readonly<Record<string, KnowledgeRecordKind | undefined>>;
+
+/** The phrase a stored record of `kind` is labelled with. */
+export function knowledgeLabelPattern(kind: KnowledgeRecordKind): RegExp {
+  return kind === "know_fact" ? /verified fact/i : /ruled out/i;
+}
+
+/**
+ * Bind every seeded knowledge kind to the repo seeded with it: a snippet that
+ * carries a kind's label must come from that kind's repo, and no repo may
+ * return a label it was not seeded with. A repo without a seeded kind must
+ * return no knowledge label at all.
+ */
+export function adjacentKnowledgeRecordProblems(
+  repos: readonly { slug: string; namespace?: string; sharedMemory: string }[],
+  members: readonly { namespace: string; snippet: string; verified: boolean }[]
+): string[] {
+  const problems: string[] = [];
+  for (const repo of repos) {
+    const kind = SEEDED_KNOWLEDGE_BY_SLUG[repo.slug];
+    const fromRepo = members.filter(
+      (member) =>
+        member.verified &&
+        (repo.namespace === undefined || member.namespace === repo.namespace) &&
+        member.snippet.includes(repo.sharedMemory)
+    );
+    if (kind === undefined) {
+      if (fromRepo.some((member) => /verified fact|ruled out/i.test(member.snippet))) {
+        problems.push(`${repo.slug} stores a plain fact but returned a knowledge-labelled record`);
+      }
+      continue;
+    }
+    if (!fromRepo.some((member) => knowledgeLabelPattern(kind).test(member.snippet))) {
+      problems.push(`${repo.slug} has no verified member carrying its seeded ${kind} label`);
+    }
+    const otherKind: KnowledgeRecordKind = kind === "know_fact" ? "know_fail" : "know_fact";
+    if (fromRepo.some((member) => knowledgeLabelPattern(otherKind).test(member.snippet))) {
+      problems.push(`${repo.slug} returned a record labelled ${otherKind}`);
+    }
+  }
+  return problems;
+}
+
 const UNIQUE_TOPICS = [
   "The palette renderer interpolates canvas gradients in sRGB.",
   "The export screen formats timestamps in the selected time zone.",
@@ -1059,15 +1108,15 @@ export async function runWatercoolerStagingVerification(
           : "the home namespace does not map to a project key"
     );
 
-    // A deployed corpus may hold no knowledge records, so only the seeded stage must return both kinds.
+    // A deployed corpus may hold no knowledge records, so only the seeded stage must bind both kinds.
     if (!external) {
-      const snippets = discoveries.flatMap((item) => item.members.filter((m) => m.verified).map((m) => m.snippet));
-      const breakthroughs = snippets.filter((snippet) => /verified fact/i.test(snippet)).length;
-      const deadEnds = snippets.filter((snippet) => /ruled out/i.test(snippet)).length;
+      const knowledgeProblems = adjacentKnowledgeRecordProblems(repos, discoveries.flatMap((item) => item.members));
       log.record(
         "adjacent-knowledge-records",
-        breakthroughs > 0 && deadEnds > 0,
-        `${breakthroughs} breakthrough (know_fact) and ${deadEnds} dead-end (know_fail) record(s) returned from adjacent repos`
+        knowledgeProblems.length === 0,
+        knowledgeProblems.length === 0
+          ? `both seeded knowledge records returned labelled from their own seeded repos across ${new Set(repos.map((repo) => repo.slug)).size} repo(s)`
+          : knowledgeProblems.slice(0, 3).join("; ")
       );
     }
 
