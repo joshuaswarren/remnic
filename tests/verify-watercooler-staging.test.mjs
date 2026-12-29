@@ -319,8 +319,8 @@ test("the CI staging job writes the G19 verification artifact", async () => {
   const workflow = await readFile(new URL("../.github/workflows/ci-staging.yml", import.meta.url), "utf8");
   assert.match(workflow, /^ {2}ci-staging:/m);
   assert.ok(
-    workflow.includes(`--report ${G19_VERIFICATION_ARTIFACT_PATH}`),
-    "the job passes the G19 verification path to the staging harness"
+    workflow.includes(`pnpm run verify:watercooler-staging --report ${G19_VERIFICATION_ARTIFACT_PATH}`),
+    "the job passes the G19 verification path to the staging harness without an extra argument separator"
   );
   assert.ok(workflow.includes(`path: ${G19_VERIFICATION_ARTIFACT_PATH}`), "the job uploads that exact artifact");
 });
