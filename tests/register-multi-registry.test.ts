@@ -93,8 +93,9 @@ function buildApi(label: string) {
     },
     pluginConfig: { ...BASE_TEST_PLUGIN_CONFIG },
     config: {},
-    registerTool(spec: Record<string, unknown>) {
-      if (typeof spec.name === "string") registeredToolNames.push(spec.name);
+    registerTool(spec: { name?: string }) {
+      assert.ok(spec.name);
+      registeredToolNames.push(spec.name);
     },
     registerCli(_spec: unknown) {
       registeredCliCount++;

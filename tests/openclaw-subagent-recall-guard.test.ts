@@ -21,7 +21,7 @@ const ORCHESTRATOR_KEY = "__openclawEngramOrchestrator::openclaw-remnic";
 
 async function withRegistration(
   fn: (context: SubagentGuardContext) => Promise<void> | void,
-  pluginConfig: Record<string, unknown> = {},
+  subagentCaptureMode?: "all" | "none",
 ) {
   const memoryDir = fs.mkdtempSync(path.join(os.tmpdir(), "remnic-openclaw-subagent-"));
   const saved = saveAndResetOpenClawRegistrationGlobals();
@@ -37,7 +37,9 @@ async function withRegistration(
         modelSource: "gateway",
         qmdEnabled: false,
         debug: true,
-        ...pluginConfig,
+        subagentCaptureMode,
+        openclawMessageReceivedCaptureEnabled: true,
+        transcriptEnabled: true,
       },
     });
     (plugin as { register(api: unknown): void }).register(capture.api);
@@ -107,7 +109,7 @@ for (const mode of [undefined, "none"] as const) {
       const expected = mode === "none" ? [main] : [child, main];
       assert.deepEqual(buffered, expected);
       assert.deepEqual(transcripts, expected.flatMap((key) => [key, key]));
-    }, { subagentCaptureMode: mode, openclawMessageReceivedCaptureEnabled: true, transcriptEnabled: true });
+    }, mode);
   });
 }
 
