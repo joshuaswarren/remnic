@@ -1,5 +1,5 @@
 [receipt] teardown #3 repro start
-[receipt] git HEAD: 1feaa437d
+[receipt] git HEAD: 0aadae5ea
 [receipt] node: v24.24.0
 [receipt] map-ops corpus=hub nodes=5000 queries=6 legacy=662330 fast=0
 [receipt] map-ops corpus=sparse nodes=5000 queries=24 legacy=323210 fast=0

@@ -30,3 +30,24 @@ jobs:
       # Without dependencies, teardown #1 skips its contradiction-scan pass.
       - run: pnpm install --frozen-lockfile
       - run: node scripts/check-teardown-scripts.mjs
+
+  graph-recall-pagerank-receipts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Each run fails unless its results match the pinned receipts.log. `shell: bash`
+      # turns on pipefail, so tee cannot hide that failure.
+      - run: ./teardowns/graph-recall-pagerank/run.sh | tee "$RUNNER_TEMP/first.log"
+        shell: bash
+      - run: ./teardowns/graph-recall-pagerank/run.sh | tee "$RUNNER_TEMP/second.log"
+        shell: bash
+      - run: cmp "$RUNNER_TEMP/first.log" "$RUNNER_TEMP/second.log"

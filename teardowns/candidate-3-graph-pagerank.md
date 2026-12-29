@@ -37,13 +37,22 @@ remove from recall, and only its tests and harness options are worth keeping.
 
 ```bash
 pnpm install --frozen-lockfile
-./scripts/repro-teardown-3-graph-pagerank.sh
+./teardowns/graph-recall-pagerank/run.sh
 ```
+
+[`run.sh`](./graph-recall-pagerank/run.sh) runs `scripts/repro-teardown-3-graph-pagerank.sh`
+and fails unless every result matches the pinned log. Only the commit and Node version may
+differ. CI runs it twice on every pull request.
 
 Counts go to stdout and repeat exactly. Timings and the CPU model go to stderr.
 
-[Raw reproduction log](./candidate-3-graph-pagerank.receipts.log) — captured from a clean
-tree at `1feaa437d`, run twice with identical stdout. Its counts are the table below.
+Both raw logs come from one run on a clean tree at `0aadae5ea`. A second run printed
+identical stdout.
+
+- [`receipts.log`](./graph-recall-pagerank/receipts.log): stdout, with the counts in the
+  table below.
+- [`timings.log`](./graph-recall-pagerank/timings.log): stderr. One repetition on a busy
+  shared host, so nothing checks these timings and they should not be quoted as speedups.
 
 | Graph | Nodes | `legacy` | `fast` |
 | --- | ---: | ---: | ---: |
