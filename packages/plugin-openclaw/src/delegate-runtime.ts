@@ -111,6 +111,7 @@ export interface DelegateRuntimeOptions {
    * `cronRecallMode`). Sessions keyed as spawned subagents are excluded in
    * this runtime regardless of this predicate (issue #3142). */
   shouldSkipRecall: (sessionKey: string) => boolean;
+  subagentCaptureMode?: "all" | "none";
   /** Embedded parity (issue #569): working dir for daemon git-context scoping. */
   cwd?: string;
   /** Embedded parity (issue #569): non-git project tag scoping. */
@@ -477,6 +478,7 @@ export function registerDelegateRuntime(
       return;
     }
     const sessionKey = sessionKeyFrom(event, ctx);
+    if (options.subagentCaptureMode === "none" && await isSubagentSessionKeyDetected(sessionKey)) return;
     const turn = extractLastTurn(event.messages as Array<Record<string, unknown>>)
       // Embedded parity: the 10-char noise gate applies to the RAW extracted
       // text BEFORE envelope cleaning (a short question in a long envelope
@@ -828,6 +830,7 @@ export interface MaybeRegisterDelegateOptions {
   hookTimeoutMs: number;
   /** Embedded parity: cron recall policy predicate. */
   shouldSkipRecall: (sessionKey: string) => boolean;
+  subagentCaptureMode?: "all" | "none";
   /** Embedded parity (#569): daemon git-context working dir. */
   cwd?: string;
   /** Embedded parity (#569): non-git project tag. */
@@ -1116,6 +1119,7 @@ export function maybeRegisterDelegateRuntime(
     cleanUserMessage: options.cleanUserMessage,
     hookTimeoutMs: options.hookTimeoutMs,
     shouldSkipRecall: options.shouldSkipRecall,
+    subagentCaptureMode: options.subagentCaptureMode,
     cwd: options.cwd,
     projectTag: options.projectTag,
     flushOnResetEnabled: options.flushOnResetEnabled,

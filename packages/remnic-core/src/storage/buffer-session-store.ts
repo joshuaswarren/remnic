@@ -39,8 +39,9 @@ export interface BufferSessionStore {
   loadReadOnly(): Promise<BufferState>;
   /** Count-only read-only inspection for backlog polling: per-key pending
    *  turn counts. The WAL backend answers without decrypting row bodies;
-   *  the file backend counts the parsed entries. */
-  peekCounts(): Promise<Map<string, BufferEntryCounts>>;
+   *  the file backend counts the parsed entries. Optionally collect activity
+   *  times (epoch ms) alongside counts for idle-aware discovery. */
+  peekCounts(activity?: Map<string, number>): Promise<Map<string, BufferEntryCounts>>;
   reconcile(state: BufferState): Promise<void>;
   saveAdmissionIdempotency(state: BufferState): Promise<void>;
 }

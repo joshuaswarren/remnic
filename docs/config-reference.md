@@ -31,6 +31,7 @@ defaults. Four optional tuning presets provide starting points.
 | `memoryDir` | `~/.openclaw/workspace/memory/local` | Memory storage root |
 | `workspaceDir` | `~/.openclaw/workspace` | Workspace root (IDENTITY.md location) |
 | `captureMode` | `implicit` | Memory write policy: `implicit`, `explicit`, or `hybrid` |
+| `subagentCaptureMode` | `all` | Set to `none` to skip automatic transcript and extraction capture for new OpenClaw subagent turns. Main chats and previously buffered turns are unaffected. |
 | `debug` | `false` | Enable debug logging |
 | `inlineSourceAttributionEnabled` | `false` | Append inline source markers on persisted facts. |
 | `inlineSourceAttributionFormat` | `[Source: agent={agent}, session={sessionId}, ts={ts}]` | Template for those markers. |
@@ -278,7 +279,7 @@ Access-layer safety notes:
 | `bufferMaxTurnsPerSession` | `2000` | Retained turns admitted per session before live backpressure (#3415 bound). A full session refuses new turns (retryable) instead of growing without bound during an outage; extraction still drains it. |
 | `extractionQueueConcurrency` | `2` | How many background extraction tasks may run at once. Tasks sharing a buffer/session key never run concurrently. The serving daemon reserves a foreground slot when parallel; the standalone `remnic-worker` has no listener and can use all configured slots for independent claims. A single worker alternates live work and claim-backed recovery when both are runnable. The per-process model limiter is unchanged. Must be a positive integer. Applied at process start. |
 | `extractionQueueMaxDepth` | `256` | Normal pending-task limit (#10689). At capacity, one extra claim-backed recovery task may enter if none is already waiting, without evicting any task or admitting more live work. This keeps durable recovery runnable under sustained load. Refusing a live extraction task does not undo an accepted observe capture. Front (flush/preempt) tasks still bypass the limit. Must be a positive integer. Applied at daemon start. |
-| `bufferMaxMinutes` | `15` | Max minutes before forced extraction |
+| `bufferMaxMinutes` | `15` | Max minutes before forced extraction. The embedded backlog scheduler waits this long after the newest turn unless session entries are at least 80% full. |
 | `bufferSaveDebounceMs` | `3000` | Debounce (ms) for persisting the smart buffer to `state/buffer/` (one file per session) on a trailing edge; `0` = save every turn. Extraction trigger/clear and shutdown force an immediate flush. Under sustained activity a pending save is forced after at most 5× this window so the crash-loss window stays bounded. Must be an integer in `[0, 2147483647]` (Node's 32-bit `setTimeout` limit); out-of-range / non-integer / non-numeric values are rejected at config load. |
 | `bufferSessionWalEnabled` | `false` | Persist per-session buffer state in an append-only SQLite WAL store (`state/buffer/sessions.sqlite`) instead of rewriting one whole JSON file per session on every save (issue #3867). Existing `buffer.json`/per-session files fold into rows on first load (rows win); drain-claim files stay on disk. Falls back to the file backend when better-sqlite3 is unavailable. |
 | `highSignalPatterns` | `[]` | Additional regex patterns for immediate extraction |

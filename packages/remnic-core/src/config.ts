@@ -2981,6 +2981,8 @@ export function parseConfig(
     scopeProfiles,
     defaultScopeProfile,
     teams,
+    // OpenClaw can materialize the schema default over an operator's opt-out.
+    subagentCaptureMode: cfg.subagentCaptureMode === "none" || rawOperatorConfig?.subagentCaptureMode === "none" ? "none" : "all",
     cronRecallMode:
       cfg.cronRecallMode === "none"
         ? "none"

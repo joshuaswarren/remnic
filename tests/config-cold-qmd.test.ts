@@ -2,6 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseConfig } from "@remnic/core/config";
 
+test("subagent capture defaults on but schema defaults cannot erase a file opt-out", () => {
+  assert.equal(parseConfig({}).subagentCaptureMode, "all");
+  assert.equal(parseConfig({ subagentCaptureMode: "all" }, { subagentCaptureMode: "none" }).subagentCaptureMode, "none");
+  assert.equal(parseConfig({ subagentCaptureMode: "none" }, { subagentCaptureMode: "all" }).subagentCaptureMode, "none");
+});
+
 test("parseConfig sets cold QMD tier defaults", () => {
   const cfg = parseConfig({ openaiApiKey: "sk-test" });
   assert.equal(cfg.qmdColdTierEnabled, false);

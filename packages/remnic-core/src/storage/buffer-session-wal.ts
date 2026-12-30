@@ -753,7 +753,7 @@ export class BufferSessionWal {
    *  populates the columns and the row leaves the fallback forever. An idle
    *  session never saves again, so its count is remembered by revision:
    *  a poller would otherwise parse every such body on every poll. */
-  private async readRowCounts(db: BetterSqlite3Database): Promise<Map<string, BufferEntryCounts>> {
+  private async readRowCounts(db: BetterSqlite3Database, activity?: Map<string, number>): Promise<Map<string, BufferEntryCounts>> {
     // SAFETY: pragma("table_info") returns row objects whose `name` is the
     // column name string; only `name` is read here.
     const cols = db.pragma("table_info(sessions)") as { name: string }[];
@@ -785,6 +785,8 @@ export class BufferSessionWal {
     const seen = new Map<string, RevisionCounts>();
     for (const row of rows) {
       if (claimedKeys.has(row.key) && !(row.updated_ms > (claimedAt.get(row.key) ?? 0))) continue;
+      // Use the last write as a conservative idle bound without decrypting turn bodies.
+      activity?.set(row.key, row.updated_ms);
       if (row.turn_count !== null) {
         counts.set(row.key, {
           turns: row.turn_count,
@@ -1000,25 +1002,19 @@ export class BufferSessionWal {
    * tombstones hide stale pre-claim rows, and unmigrated legacy files still
    * contribute keys the WAL does not have.
    */
-  async peekCounts(): Promise<Map<string, BufferEntryCounts>> {
+  async peekCounts(activity?: Map<string, number>): Promise<Map<string, BufferEntryCounts>> {
+    // WAL activity supersedes legacy files for keys present in both stores.
+    const legacy = await this.legacyFiles.peekCounts(activity);
     const counts = new Map<string, BufferEntryCounts>();
     const insp = this.inspectionDatabase();
     if (insp !== null) {
       try {
-        for (const [key, c] of await this.readRowCounts(insp)) counts.set(key, c);
+        for (const [key, c] of await this.readRowCounts(insp, activity)) counts.set(key, c);
       } finally {
         insp.close();
       }
     }
-    const legacy = await this.legacyFiles.loadReadOnly();
-    for (const [key, entry] of Object.entries(legacy.entries ?? {})) {
-      if (!counts.has(key)) {
-        counts.set(key, {
-          turns: entry.turns.length,
-          retainedTurns: entry.retainedTurns?.length ?? 0,
-        });
-      }
-    }
+    for (const [key, held] of legacy) if (!counts.has(key)) counts.set(key, held);
     return counts;
   }
 

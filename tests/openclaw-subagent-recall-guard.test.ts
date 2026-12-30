@@ -19,7 +19,10 @@ interface SubagentGuardContext {
 
 const ORCHESTRATOR_KEY = "__openclawEngramOrchestrator::openclaw-remnic";
 
-async function withRegistration(fn: (context: SubagentGuardContext) => Promise<void> | void) {
+async function withRegistration(
+  fn: (context: SubagentGuardContext) => Promise<void> | void,
+  subagentCaptureMode?: "all" | "none",
+) {
   const memoryDir = fs.mkdtempSync(path.join(os.tmpdir(), "remnic-openclaw-subagent-"));
   const saved = saveAndResetOpenClawRegistrationGlobals();
   const previousMigration = disableRegisterMigrationForCaptureTest();
@@ -34,6 +37,9 @@ async function withRegistration(fn: (context: SubagentGuardContext) => Promise<v
         modelSource: "gateway",
         qmdEnabled: false,
         debug: true,
+        subagentCaptureMode,
+        openclawMessageReceivedCaptureEnabled: true,
+        transcriptEnabled: true,
       },
     });
     (plugin as { register(api: unknown): void }).register(capture.api);
@@ -82,6 +88,29 @@ function turnText(
 ): string {
   if (!builder) return injectedText(hookResult);
   return (builder({ sessionKey }) ?? []).join("\n");
+}
+
+for (const mode of [undefined, "none"] as const) {
+  test(`subagent capture ${mode ?? "defaults to all"} leaves main chat capture intact`, async () => {
+    await withRegistration(async ({ capture, orchestrator }) => {
+      const buffered: string[] = [];
+      const transcripts: string[] = [];
+      orchestrator.processTurn = async (_role: string, _content: string, key: string) => buffered.push(key);
+      orchestrator.transcript.append = async ({ sessionKey }: { sessionKey: string }) => transcripts.push(sessionKey);
+      const child = "agent:reviewer:subagent:abc123";
+      const main = "agent:main:main";
+      for (const sessionKey of [child, main]) {
+        await registeredHook(capture, "message_received")({ content: "Please review this change." }, { sessionKey });
+        await registeredHook(capture, "agent_end")({
+          success: true,
+          messages: [{ role: "assistant", content: "The review is complete." }],
+        }, { sessionKey });
+      }
+      const expected = mode === "none" ? [main] : [child, main];
+      assert.deepEqual(buffered, expected);
+      assert.deepEqual(transcripts, expected.flatMap((key) => [key, key]));
+    }, mode);
+  });
 }
 
 test("before_prompt_build never recalls for spawned subagent sessions (#3142)", async () => {

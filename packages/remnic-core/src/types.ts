@@ -1828,6 +1828,7 @@ export interface PluginConfig
   scopeProfiles: Record<string, ScopeProfileConfig>;
   defaultScopeProfile: string | undefined;
   teams: Record<string, ScopeTeamConfig>;
+  subagentCaptureMode?: "all" | "none";
   cronRecallMode: CronRecallMode;
   cronRecallAllowlist: string[];
   cronRecallPolicyEnabled: boolean;

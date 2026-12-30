@@ -31,6 +31,7 @@
  * globalThis) must still register and start the service independently.
  */
 import test from "node:test";
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -40,6 +41,9 @@ import { join, dirname } from "node:path";
 import { createServer } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { clearAuthTokenSecretCache } from "../packages/remnic-core/src/resolve-auth-token.js";
+import { BacklogScheduler } from "@remnic/core/orchestration/backlog-scheduler.js";
+import { Orchestrator } from "@remnic/core/orchestrator";
+import { stubExtraction, singleFactResult } from "../packages/remnic-core/src/testing/orchestrator-lite.js";
 
 // ============================================================================
 // Shared constants — must match src/index.ts
@@ -89,17 +93,17 @@ function buildApi(label: string) {
     },
     pluginConfig: { ...BASE_TEST_PLUGIN_CONFIG },
     config: {},
-    registerTool(spec: { name: string }) {
+    registerTool(spec: { name?: string }) {
+      assert.ok(spec.name);
       registeredToolNames.push(spec.name);
     },
     registerCli(_spec: unknown) {
       registeredCliCount++;
     },
-    registerService(spec: { id: string; start: () => Promise<void>; stop: () => Promise<void> }) {
+    registerService(spec: Parameters<OpenClawPluginApi["registerService"]>[0]) {
       registeredServiceIds.push(spec.id);
-      // Capture start/stop for later invocation in tests
-      api._registeredStart = spec.start;
-      api._registeredStop = spec.stop;
+      api._registeredStart = async () => spec.start?.();
+      api._registeredStop = async () => spec.stop?.();
     },
     on(_event: string, _handler: unknown) {},
     registerHook(_events: unknown, _handler: unknown, _opts?: unknown) {},
@@ -331,6 +335,68 @@ test("register() calls registerService on every api object, not just the first o
     await awaitPendingMigration();
     restoreRegisterMigrationEnv(previousDisableMigration);
     restoreGlobals(saved);
+  }
+});
+
+test("embedded service drains short sessions at the cap and only its owner stops the drain", async (t) => {
+  const memoryDir = await mkdtemp(join(tmpdir(), "remnic-embedded-drain-"));
+  const saved = saveAndResetGlobals();
+  const previousDisableMigration = disableRegisterMigrationForTest();
+  const owner = buildApi("owner").api;
+  const secondary = buildApi("secondary").api;
+  try {
+    // Load the plugin only after isolating the host registry globals.
+    const { default: plugin } = await import("../src/index.js");
+    const starts = t.mock.method(BacklogScheduler.prototype, "start");
+    const stops = t.mock.method(BacklogScheduler.prototype, "stop");
+    for (const api of [owner, secondary]) {
+      Object.assign(api.pluginConfig, {
+        memoryDir, bufferMaxSessions: 3, triggerMode: "every_n", bufferMaxTurns: 10,
+        extractionMinChars: 0, extractionMinUserTurns: 1,
+      });
+      plugin.register(api);
+    }
+    await owner._registeredStart?.();
+    await secondary._registeredStart?.();
+    assert.equal(starts.mock.callCount(), 1);
+    const scheduler = starts.mock.calls[0].this;
+    assert.ok(scheduler instanceof BacklogScheduler);
+    await scheduler.tickForTest();
+    await secondary._registeredStop?.();
+    assert.equal(stops.mock.callCount(), 0);
+
+    const registry: typeof globalThis & { [ORCH_KEY]?: unknown } = globalThis;
+    const orch = registry[ORCH_KEY];
+    assert.ok(orch instanceof Orchestrator);
+    const calls = stubExtraction(orch, () => singleFactResult("The test project uses blue widgets."));
+    // The default sentinel occupies one slot. Neither short exchange triggers extraction.
+    for (const key of ["agent:main:subagent:one", "agent:main:cron:two"]) {
+      await orch.processTurn("user", "Which widgets does the test project use?", key);
+      await orch.processTurn("assistant", "The test project uses blue widgets.", key);
+      assert.equal(orch.buffer.getTurns(key).length, 2);
+      if (key === "agent:main:subagent:one") {
+        await orch.buffer.flushPendingSave({ throwOnFailure: true });
+        await scheduler.tickForTest();
+        await scheduler.settleForTest();
+        assert.equal(calls.length, 0, "embedded polling preserves a recent exchange before entry pressure");
+      }
+    }
+    await orch.buffer.flushPendingSave({ throwOnFailure: true });
+    const chat = ["user", "Hello again", "agent:main:chat"] as const;
+    await assert.rejects(orch.processTurn(...chat), { name: "BufferAdmissionRefusedError" });
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.equal(calls.length, 1, "subagent reaches the model; cron follows existing core policy");
+    await orch.processTurn(...chat);
+    assert.equal(orch.buffer.getTurns("agent:main:chat").length, 1);
+    await owner._registeredStop?.();
+    assert.equal(stops.mock.callCount(), 1);
+  } finally {
+    await safeStop(owner, secondary);
+    await awaitPendingMigration();
+    restoreRegisterMigrationEnv(previousDisableMigration);
+    restoreGlobals(saved);
+    await rm(memoryDir, { recursive: true, force: true });
   }
 });
 

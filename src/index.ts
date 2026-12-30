@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import { HOURLY_SUMMARY_CRON_TZ, parseConfig } from "@remnic/core/config";
 import { initLogger, log } from "@remnic/core/logger";
+import { wireBacklogScheduler, type BacklogScheduler } from "@remnic/core/orchestration/backlog-scheduler.js";
 import {
   detectSdkCapabilities,
   type OpenClawRegistrationMode,
@@ -1577,6 +1578,7 @@ const pluginDefinition = {
       cleanUserMessage: cleanOpenClawUserMessage,
       hookTimeoutMs: cfg.initGateTimeoutMs,
       shouldSkipRecall: (sk: string) => shouldSkipRecallForSession(sk, cfg),
+      subagentCaptureMode: cfg.subagentCaptureMode,
       cwd: getOpenClawRuntimeWorkspaceDir(api),
       flushOnResetEnabled: cfg.flushOnResetEnabled,
       openclawToolsEnabled: cfg.openclawToolsEnabled,
@@ -3953,6 +3955,7 @@ const pluginDefinition = {
             normalizeOptionalString(ctx.sessionKey) ??
             normalizeOptionalString(event.sessionKey) ??
             "default";
+          if (cfg.subagentCaptureMode === "none" && await isSubagentSessionKeyDetected(sessionKey)) return;
           const inboundMessageKeys = getOpenClawMessageDedupeKeys(event, event, ctx, sessionKey);
           if (inboundMessageKeys.some((key) => observedInboundMessageIds.has(key))) return;
           const metadata = buildOpenClawMessageMetadata(event, event, ctx, cfg);
@@ -4083,6 +4086,7 @@ const pluginDefinition = {
         }
 
         const sessionKey = (ctx?.sessionKey as string) ?? "default";
+        if (cfg.subagentCaptureMode === "none" && await isSubagentSessionKeyDetected(sessionKey)) return;
         const sessionIdentity = resolveSessionIdentity(sessionKey, event, ctx);
         await flushAndForgetCodexThreadOnProviderSwitch(sessionKey, sessionIdentity);
         await flushAndForgetRememberedCodexThreadOnMetadataLoss(
@@ -5308,6 +5312,7 @@ const pluginDefinition = {
     // (not secondary registries whose start() was a no-op, nor registries whose
     // start() threw before successfully initializing).
     let didCountStart = false;
+    let backlogScheduler: BacklogScheduler | undefined;
     api.registerService({
       id: serviceId,
       start: async () => {
@@ -5518,7 +5523,21 @@ const pluginDefinition = {
               "gateway_start",
               getOpenClawRuntimeWorkspaceDir(api),
             );
+            // Only the registry owning the embedded service drains. Short sessions
+            // and replies arriving after a smart trigger may never get another turn.
+            if (!passiveMode && cfg.captureMode !== "explicit") {
+              backlogScheduler = wireBacklogScheduler(orchestrator, {
+                ownerId: "openclaw-embedded",
+                minIdleMs: cfg.bufferMaxMinutes * 60_000,
+                stopSettleTimeoutMs: 2_000,
+              });
+              backlogScheduler.start();
+            }
           } catch (err) {
+            if (backlogScheduler) {
+              await backlogScheduler.stop();
+              backlogScheduler = undefined;
+            }
             // Unsubscribe Opik exporter if it was subscribed before the failure so
             // a retry from another registry doesn't accumulate multiple subscribers.
             try {
@@ -5592,6 +5611,13 @@ const pluginDefinition = {
         const initPromiseAtStopEntry = (globalThis as any)[
           keys.INIT_PROMISE
         ] as Promise<void> | null;
+
+        // Stop this registry's poller before tearing down the queue and storage.
+        if (backlogScheduler) {
+          const scheduler = backlogScheduler;
+          backlogScheduler = undefined;
+          await scheduler.stop();
+        }
 
         // Wait for the deferred initialization (QMD probe, warmup, cron) to
         // settle before tearing down. Without this, fire-and-forget tasks

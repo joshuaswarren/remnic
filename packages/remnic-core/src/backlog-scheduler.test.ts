@@ -508,6 +508,88 @@ test("stop aborts in-flight drains; a fresh start resumes the still-claimed back
 
 // ── Real wiring: scheduler over a real orchestrator (native claim path) ────
 
+test("reclaimable empty entries do not put an active chat under entry pressure", async () => {
+  const state: StubState = {
+    counts: new Map(["default", "done", "idle", "chat"].map((key) => [key, { turns: key === "chat" ? 1 : 0, retainedTurns: 0 }])),
+    claimed: new Set(), claimTurns: new Map(), claimedThisRun: new Set(), outcomes: [], drained: [],
+  };
+  const scheduler = new BacklogScheduler({
+    ...makeDeps(state, new ExtractionQueueCoordinator(1)),
+    maxSessions: () => 5,
+    isLiveKeyActive: () => true,
+  });
+  scheduler.start();
+  try {
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.equal(state.drained.length, 0);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
+for (const bufferSessionWalEnabled of [false, true]) {
+  test(`idle drain respects a persisted-only exchange after initial load (WAL=${bufferSessionWalEnabled})`, async () => {
+    const memoryDir = await mkTempMemoryDir("backlog-sched-external");
+    const orch = new Orchestrator(makeHarmonicLifecycleConfig(memoryDir, { bufferSessionWalEnabled }));
+    const calls = stubExtraction(orch, () => singleFactResult("The project uses blue widgets."));
+    let now = Date.now();
+    const scheduler = wireBacklogScheduler(orch, { minIdleMs: 60_000, now: () => now });
+    try {
+      await orch.buffer.load();
+      await orch.storage.saveBufferSession("external", {
+        turns: [turn("The project uses blue widgets.", "external", new Date(now).toISOString())],
+        lastExtractionAt: null, extractionCount: 0,
+      });
+      assert.equal(orch.buffer.getTurns("external").length, 0);
+      scheduler.start();
+      await scheduler.tickForTest();
+      await scheduler.settleForTest();
+      assert.equal(calls.length, 0);
+      now = Date.now() + 60_000;
+      await scheduler.tickForTest();
+      await scheduler.settleForTest();
+      assert.equal(calls.length, 1);
+    } finally {
+      await scheduler.stop();
+      await orch.destroy();
+      await cleanupDir(memoryDir);
+    }
+  });
+}
+
+test("idle drain waits a full window after the newest turn, then batches both exchanges", async () => {
+  const memoryDir = await mkTempMemoryDir("backlog-sched-idle");
+  const orch = new Orchestrator(makeHarmonicLifecycleConfig(memoryDir));
+  const calls = stubExtraction(orch, () => singleFactResult("The project uses blue widgets."));
+  const key = "agent:main:chat";
+  let now = Date.now();
+  const scheduler = wireBacklogScheduler(orch, { minIdleMs: 60_000, now: () => now });
+  try {
+    const earlier = new Date(now - 90_000).toISOString();
+    const latest = new Date(now).toISOString();
+    await orch.buffer.addTurn(key, turn("Which widgets does the project use?", key, earlier));
+    await orch.buffer.addTurn(key, { ...turn("Blue widgets.", key, earlier), role: "assistant" });
+    await orch.buffer.addTurn(key, turn("How many?", key, latest));
+    await orch.buffer.addTurn(key, { ...turn("Three.", key, latest), role: "assistant" });
+    await orch.buffer.save();
+    now += 59_999;
+    scheduler.start();
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.equal(calls.length, 0);
+    now += 1;
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].length, 4);
+  } finally {
+    await scheduler.stop();
+    await orch.destroy();
+    await cleanupDir(memoryDir);
+  }
+});
+
 test("a wired scheduler drains real backlog and resumes after tombstone-consuming ingress", async () => {
   const memoryDir = await mkTempMemoryDir("backlog-sched-wired");
   let orchestrator: Orchestrator | undefined;

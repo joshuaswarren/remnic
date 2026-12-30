@@ -5526,7 +5526,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    *  legacy files in memory — never migrates, retires, or creates the WAL db. */
   async peekBuffer(): Promise<BufferState> { return createBufferSessionStore(this, { readOnly: true }).loadReadOnly(); }
   /** Count-only twin of peekBuffer: WAL answers from row metadata, no body decrypt. */
-  async peekBufferCounts(): Promise<Map<string, BufferEntryCounts>> { return createBufferSessionStore(this, { readOnly: true }).peekCounts(); }
+  async peekBufferCounts(activity?: Map<string, number>): Promise<Map<string, BufferEntryCounts>> { return createBufferSessionStore(this, { readOnly: true }).peekCounts(activity); }
   /** Claims view paired with peekBuffer: file-based claim ops only, so the
    *  read-only store's claims are identical without opening the WAL db. */
   peekBufferClaims(): BufferDrainClaims { return createBufferSessionStore(this, { readOnly: true }).claims; }
