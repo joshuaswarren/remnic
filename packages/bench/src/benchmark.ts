@@ -177,8 +177,8 @@ export async function runBenchmark(
   // defaultOffFlag runs only when that config key resolves true. Absent,
   // false, and boolean-like string/numeric forms are verified in the
   // colocated tests. Callers whose runtime profile isolates execution from
-  // the user's config (baseline) carry the selection-time opt-in explicitly
-  // via defaultOffFlags; an explicit false keeps the gate closed.
+  // the user's config (baseline and local-lab) carry the selection-time opt-in
+  // explicitly via defaultOffFlags; an explicit false keeps the gate closed.
   const gateFlag = registeredBenchmark.meta.defaultOffFlag;
   if (
     gateFlag &&

@@ -5,7 +5,9 @@
 import fs from "node:fs";
 
 import { resolveRemnicConfigRecord } from "@remnic/core";
+import { resolveRemnicPluginEntry } from "@remnic/core/plugin-id.js";
 import { resolveConfigPath } from "./config-path.js";
+import { readOpenclawConfig } from "./openclaw-config.js";
 
 /**
  * Boolean-like config flag coercion for the --all expansion gate (mirrors
@@ -53,10 +55,34 @@ export function benchFlagGateRecord(cliPath?: string): Record<string, unknown> {
   return resolveRemnicConfigRecord(JSON.parse(raw));
 }
 
+// JSON.parse output is untyped; this type guard IS the boundary decoder for
+// the plain-object shape before the config record is read.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  // SAFETY: the object/non-array check is exactly the plain JSON object shape
+  // this boundary accepts; no narrower domain contract is implied.
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Extract the Remnic plugin config exactly like openclaw-chain execution. */
+// raw is the parsed OpenClaw document; resolveRemnicPluginEntry is its boundary decoder.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type
+export function remnicConfigRecordFromOpenclawConfig(raw: unknown): Record<string, unknown> {
+  const config = resolveRemnicPluginEntry(raw)?.["config"];
+  return isPlainRecord(config) ? { ...config } : {};
+}
+
+/** Read the OpenClaw plugin config used by the openclaw-chain execution profile. */
+// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
+export function openclawBenchFlagGateRecord(configPath: string): Record<string, unknown> {
+  return remnicConfigRecordFromOpenclawConfig(readOpenclawConfig(configPath));
+}
+
 /**
  * Map every default-off gate flag among `entries` to its resolved boolean in
- * `record`. RunBenchmark callers on config-isolated profiles (baseline) pass
- * the result as `defaultOffFlags` so selection and execution agree.
+ * `record`. RunBenchmark callers on config-isolated profiles pass the result
+ * as `defaultOffFlags` so selection and execution agree.
  */
 export function resolveDefaultOffFlagsFor(
   // The resolved record is JSON.parse output of the user's remnic config;
@@ -78,36 +104,44 @@ export function resolveDefaultOffFlagsFor(
 
 /**
  * Selection-time opt-in for execution: resolves the same config file the
- * gate reads (`--remnic-config` or discovery) and maps every registered
- * default-off flag to its boolean, for profiles that isolate execution from
+ * gate reads (`--remnic-config` or discovery) and maps only the selected
+ * benchmark's default-off flag, for profiles that isolate execution from
  * the user config.
  */
-export async function resolveDefaultOffFlags(
+export function resolveDefaultOffFlags(
   cliPath: string | undefined,
-  loadDefinitions: () => Promise<ReadonlyArray<{ meta: { defaultOffFlag?: string } }> | null | undefined>,
+  definition: { meta?: { defaultOffFlag?: string } },
   runtimeProfile: string,
-): Promise<Record<string, boolean> | undefined> {
-  // Only config-isolated profiles (baseline builds a synthetic config) need
-  // the explicit opt-in; other profiles read the flag from remnicConfig.
-  if (runtimeProfile !== "baseline") return undefined;
-  const definitions = await loadDefinitions();
-  return definitions ? resolveDefaultOffFlagsFor(benchFlagGateRecord(cliPath), definitions) : {};
+): Record<string, boolean> | undefined {
+  // Only config-isolated profiles need the explicit opt-in; other profiles
+  // read the flag from the effective remnicConfig at execution time.
+  if (runtimeProfile !== "baseline" && runtimeProfile !== "local-lab") return undefined;
+  const flag = definition.meta?.defaultOffFlag;
+  if (!flag) return undefined;
+  return { [flag]: remnicConfigFlagOn(benchFlagGateRecord(cliPath), flag) };
 }
 
 /**
- * Predicate for the --all expansion gate: keeps only entries whose
- * defaultOffFlag (if any) resolves true in the user's remnic config.
- * Default-off alpha gates: a definition that declares defaultOffFlag is
- * excluded from --all expansion unless its flag resolves true, so the
- * all-benchmark selection cannot sweep an opt-in family into a run.
+ * Expand runnable package benchmarks into benchmark/profile work items using
+ * the gate record for each execution profile. The result stays benchmark-major,
+ * matching createBenchWorkItems ordering for explicit benchmark selections.
  */
-export function defaultOffFlagGate(
-  // The resolved record is JSON.parse output of the user's remnic config;
-  // remnicConfigFlagOn above is the boundary that gives values their contract.
+export function selectDefaultOffWorkItems<TProfile extends string>(
+  entries: ReadonlyArray<{ id: string; runnerAvailable?: boolean; meta: { defaultOffFlag?: string } }>,
+  runtimeProfiles: readonly TProfile[],
   // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
-  configRecord: Record<string, unknown>,
-): (entry: { meta: { defaultOffFlag?: string } }) => boolean {
-  return (entry) =>
-    !entry.meta.defaultOffFlag ||
-    remnicConfigFlagOn(configRecord, entry.meta.defaultOffFlag);
+  recordForProfile: (runtimeProfile: TProfile) => Record<string, unknown>,
+): Array<{ benchmarkId: string; runtimeProfile: TProfile }> {
+  const runnableEntries = entries.filter((entry) => entry.runnerAvailable);
+  const flagsByProfile = new Map(runtimeProfiles.map((runtimeProfile) => [
+    runtimeProfile,
+    resolveDefaultOffFlagsFor(recordForProfile(runtimeProfile), runnableEntries),
+  ]));
+  return runnableEntries
+    .flatMap((entry) => runtimeProfiles
+      .filter((runtimeProfile) => {
+        const flag = entry.meta.defaultOffFlag;
+        return !flag || flagsByProfile.get(runtimeProfile)?.[flag] === true;
+      })
+      .map((runtimeProfile) => ({ benchmarkId: entry.id, runtimeProfile })));
 }
