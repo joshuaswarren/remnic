@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
 
 import { EXIT_CODES, egressReceipt, isOutbound, wholeCalls } from "../scripts/airgap-smoke.mjs";
 
@@ -84,6 +85,33 @@ test("only a counted zero from a run that succeeded passes", () => {
   assert.deepEqual(judge({ status: 1, outbound: [] }), ["fail", 0, 1]);
   assert.deepEqual(judge({ status: null, outbound: [] }), ["fail", 0, 1]);
   assert.deepEqual(judge({ error: "no completed trace" }), ["unproven", null, 2]);
+});
+
+test("the reusable smoke returns the measured receipt, including a failed or uncounted run", (t) => {
+  const workflow = parse(readFileSync(new URL("../.github/workflows/airgap-smoke.yml", import.meta.url), "utf8"));
+  const job = workflow.jobs["airgap-smoke"];
+  const checkout = job.steps.find((s) => s.uses?.startsWith("actions/checkout@"));
+  assert.match(checkout.with.repository, /'joshuaswarren\/remnic'/);
+  assert.equal(checkout.with.ref, "${{ inputs.revision }}");
+  assert.equal(workflow.on.workflow_call.outputs.receipt.value, "${{ jobs.airgap-smoke.outputs.receipt }}");
+  assert.equal(job.outputs.receipt, "${{ steps.export.outputs.receipt }}");
+  const step = job.steps.find((s) => s.id === "export");
+  assert.match(step.if, /always\(\)|!cancelled\(\)/);
+
+  const dir = mkdtempSync(path.join(os.tmpdir(), "airgap-output-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const output = path.join(dir, "output");
+  for (const run of [{ status: 0, outbound: [] }, { status: 0, outbound: [inet("192.0.2.1")] }, { error: "no trace" }]) {
+    const receipt = egressReceipt({ workload: "test", ...run });
+    writeFileSync(path.join(dir, "airgap-egress-receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`);
+    writeFileSync(output, "");
+    const result = spawnSync("bash", ["-ec", step.run], {
+      env: { ...process.env, RUNNER_TEMP: dir, GITHUB_OUTPUT: output },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(output, "utf8"), `receipt=${JSON.stringify(receipt)}\n`);
+  }
 });
 
 test("a run that cannot count replaces an earlier receipt and does not claim zero", () => {
