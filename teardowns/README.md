@@ -52,6 +52,11 @@ different stdout the second time. Check locally with `node scripts/check-teardow
 From the repository root, run `uvx --from mkdocs==1.6.1 mkdocs serve`.
 Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
+## Queued candidate
+
+Teardown #6: [does recall deduplication hide a changed fact?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/claim-dedup/README.md)
+It is a scaffold with a pinned receipt stub, not a published teardown.
+
 ## Index
 
 | # | Date | Teardown | Repro script |
