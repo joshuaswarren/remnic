@@ -8,7 +8,7 @@
  *
  * - a verified discovery came from a repo scope different from the recall's home scope;
  * - a verified dead-end (`know_fail`, labelled "Ruled out") was discovered;
- * - the live agent query latency was below 1,000 ms.
+ * - the measured watercooler query latency was below 1,000 ms.
  *
  * Usage: node scripts/live-cross-repo-watercooler-receipt.mjs <report.json> [receipt.json]
  * Prints the receipt as `RECEIPT=<json>` and exits nonzero when any assertion fails.
@@ -129,7 +129,7 @@ export function buildLiveCrossRepoWatercoolerReceipt(input, generatedAt = new Da
     discoveredRecordFromDifferentRepoScope: crossRepoRecord?.differentRepoScope === true,
     deadEndRecordDiscovered: deadEndRecord !== null,
     queryLatencyUnder1000Ms:
-      queryLatencyMs !== null && queryLatencyMs < LIVE_WATERCOOLER_LATENCY_BUDGET_MS,
+      queryLatencyMs !== null && queryLatencyMs >= 0 && queryLatencyMs < LIVE_WATERCOOLER_LATENCY_BUDGET_MS,
   };
 
   return {

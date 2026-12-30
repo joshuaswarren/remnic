@@ -101,6 +101,14 @@ test("the exact one-second boundary fails because the latency must be below 1000
   assert.equal(receipt.assertions.queryLatencyUnder1000Ms, false);
 });
 
+test("a negative latency is not accepted as a valid measurement", () => {
+  const report = passingReport();
+  report.agentQuery.ms = -1;
+  const receipt = buildLiveCrossRepoWatercoolerReceipt(report);
+  assert.equal(receipt.ok, false);
+  assert.equal(receipt.assertions.queryLatencyUnder1000Ms, false);
+});
+
 test("a same-scope-only discovery and a missing dead end fail their explicit assertions", () => {
   const report = passingReport();
   report.discoveries[0].members = [
@@ -151,9 +159,10 @@ test("the receipt CLI prints RECEIPT JSON, writes the artifact, and follows the 
 test("the shell smoke runs the staging harness and then emits the receipt", async () => {
   const shell = await readFile(new URL("../scripts/live-cross-repo-watercooler.sh", import.meta.url), "utf8");
   assert.match(shell, /^#!\/usr\/bin\/env bash/);
-  assert.ok(shell.includes("pnpm run verify:watercooler-staging"));
+  assert.ok(shell.includes("pnpm exec tsx scripts/verify-watercooler-staging.ts"));
   assert.ok(shell.includes("node scripts/live-cross-repo-watercooler-receipt.mjs"));
   assert.ok(shell.includes("REMNIC_WATERCOOLER_STAGING_URL"), "deployed staging can be targeted explicitly");
+  assert.ok(!shell.includes("--token \"$staging_token\""), "the bearer token stays out of process arguments");
   assert.ok(!shell.includes("echo \"$staging_token\""), "the bearer token is never printed");
 });
 

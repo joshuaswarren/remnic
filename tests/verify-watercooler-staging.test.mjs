@@ -143,7 +143,7 @@ test("parseArgs validates the staging target and seed-set shape", () => {
   assert.equal(parseArgs([]).options.repos, 3);
   assert.equal(parseArgs(["--repos", "4"]).options.repos, 4);
   assert.throws(() => parseArgs(["--repos", "2"]), /at least 3/);
-  assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1"]), /--token is required/);
+  assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1"]), /--token or REMNIC_WATERCOOLER_STAGING_TOKEN is required/);
   assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1", "--token", "t"]), /--home-namespace is required/);
   assert.throws(() => parseArgs(["--token", "t"]), /only valid with --url/);
   assert.throws(() => parseArgs(["--format"]), /unknown flag/);
@@ -163,6 +163,19 @@ test("parseArgs validates the staging target and seed-set shape", () => {
   ]);
   assert.equal(external.url, "http://127.0.0.1:1");
   assert.equal(external.homeNamespace, "project-x");
+
+  const envExternal = parseArgs(
+    ["--url", "http://127.0.0.1:1", "--home-namespace", "project-x"],
+    { REMNIC_WATERCOOLER_STAGING_TOKEN: "env-token" }
+  );
+  assert.equal(envExternal.token, "env-token", "deployed staging can receive its bearer token through the environment");
+  assert.throws(
+    () =>
+      parseArgs(["--url", "http://127.0.0.1:1", "--home-namespace", "project-x"], {
+        REMNIC_WATERCOOLER_STAGING_TOKEN: "bad token",
+      }),
+    /REMNIC_WATERCOOLER_STAGING_TOKEN needs a valid bearer token/
+  );
 });
 
 test("deployed staging requires HTTPS outside loopback", () => {

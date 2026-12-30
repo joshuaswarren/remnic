@@ -194,7 +194,7 @@ function parsePositiveInteger(flag: string, value: string | undefined): number {
   return parsed;
 }
 
-export function parseArgs(argv: readonly string[]) {
+export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = process.env) {
   let token: string | undefined;
   const options: CliOptions = {
     repos: MIN_SEED_REPOS,
@@ -269,7 +269,16 @@ export function parseArgs(argv: readonly string[]) {
     throw new Error(`--repos must be at least ${MIN_SEED_REPOS}`);
   }
   if (options.url !== undefined && token === undefined) {
-    throw new Error("--token is required with --url");
+    const envToken = env.REMNIC_WATERCOOLER_STAGING_TOKEN ?? env.WATERCOOLER_STAGING_TOKEN;
+    if (envToken !== undefined) {
+      if (!/^[A-Za-z0-9._~+/-]+=*$/.test(envToken)) {
+        throw new Error("REMNIC_WATERCOOLER_STAGING_TOKEN needs a valid bearer token");
+      }
+      token = envToken;
+    }
+  }
+  if (options.url !== undefined && token === undefined) {
+    throw new Error("--token or REMNIC_WATERCOOLER_STAGING_TOKEN is required with --url");
   }
   if (options.url !== undefined && options.homeNamespace === undefined) {
     throw new Error("--home-namespace is required with --url so the adjacency check has a home project");
