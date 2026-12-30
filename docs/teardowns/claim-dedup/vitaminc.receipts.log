@@ -1,0 +1,8 @@
+vitaminc sha256=7ad1808dbc30c62e0a1427a53022d0dfaff668a1fde3c4b612a2d266edd753ad
+vitaminc pairs=4955 median-tokens=13
+vitaminc threshold=0.50 changed-merged=4858/4955
+vitaminc threshold=0.60 changed-merged=4804/4955
+vitaminc threshold=0.72 changed-merged=4515/4955 production
+vitaminc threshold=0.80 changed-merged=3804/4955
+vitaminc threshold=0.90 changed-merged=2063/4955
+vitaminc threshold=1.00 changed-merged=1229/4955

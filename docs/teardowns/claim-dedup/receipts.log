@@ -1,0 +1,54 @@
+[receipt] claim-dedup repro start
+[receipt] git HEAD: fe60ad44d
+[receipt] claims pair port changed=merged restated=merged
+[receipt] claims pair region changed=merged restated=merged
+[receipt] claims pair owner changed=merged restated=merged
+[receipt] claims pair weekday changed=merged restated=kept
+[receipt] claims pair negation changed=merged restated=merged
+[receipt] claims pair database changed=merged restated=kept
+[receipt] claims pair retention changed=merged restated=kept
+[receipt] claims pair editor changed=merged restated=merged
+[receipt] claims pair version changed=merged restated=kept
+[receipt] claims pair allergy changed=merged restated=kept
+[receipt] claims pair flag changed=merged restated=merged
+[receipt] claims pair budget changed=merged restated=kept
+[receipt] claims pair language changed=merged restated=kept
+[receipt] claims pair direction changed=merged restated=merged
+[receipt] claims pair meeting changed=merged restated=merged
+[receipt] claims pair approver changed=merged restated=kept
+[receipt] claims pair format changed=merged restated=merged
+[receipt] claims pair limit changed=merged restated=merged
+[receipt] claims pair city changed=merged restated=merged
+[receipt] claims pair branch changed=merged restated=merged
+[receipt] claims threshold=0.50 changed-merged=20/20 restated-merged=20/20 unrelated-merged=0/190
+[receipt] claims threshold=0.60 changed-merged=20/20 restated-merged=18/20 unrelated-merged=0/190
+[receipt] claims threshold=0.72 changed-merged=20/20 restated-merged=12/20 unrelated-merged=0/190 production
+[receipt] claims threshold=0.80 changed-merged=6/20 restated-merged=3/20 unrelated-merged=0/190
+[receipt] claims threshold=0.90 changed-merged=5/20 restated-merged=2/20 unrelated-merged=0/190
+[receipt] claims threshold=1.00 changed-merged=4/20 restated-merged=0/20 unrelated-merged=0/190
+[receipt] paws sha256=009d7242cbb0ce37cdf8354c949f18553575f30c02a945fbd3bc0a9438b436cd
+[receipt] paws threshold=0.50 different-merged=4458/4464 same-merged=3533/3536
+[receipt] paws threshold=0.60 different-merged=4458/4464 same-merged=3533/3536
+[receipt] paws threshold=0.72 different-merged=4440/4464 same-merged=3531/3536 production
+[receipt] paws threshold=0.80 different-merged=4191/4464 same-merged=3376/3536
+[receipt] paws threshold=0.90 different-merged=2483/4464 same-merged=1909/3536
+[receipt] paws threshold=1.00 different-merged=1542/4464 same-merged=1095/3536
+[receipt] recall default question-quotes=older older-only=19 newer-only=1 both=0 neither=0
+[receipt] recall default question-quotes=older preferences-section editor=both
+[receipt] recall default question-quotes=older exception direction=newer-only
+[receipt] recall default question-quotes=newer older-only=0 newer-only=20 both=0 neither=0
+[receipt] recall default question-quotes=newer preferences-section editor=both
+[receipt] recall mmr-lambda-1 question-quotes=older older-only=19 newer-only=1 both=0 neither=0
+[receipt] recall mmr-lambda-1 question-quotes=older preferences-section editor=both
+[receipt] recall mmr-lambda-1 question-quotes=older exception direction=newer-only
+[receipt] recall mmr-lambda-1 question-quotes=newer older-only=0 newer-only=20 both=0 neither=0
+[receipt] recall mmr-lambda-1 question-quotes=newer preferences-section editor=both
+[receipt] recall mmr-and-dedup-off question-quotes=older older-only=0 newer-only=0 both=20 neither=0
+[receipt] recall mmr-and-dedup-off question-quotes=older preferences-section editor=both
+[receipt] recall mmr-and-dedup-off question-quotes=newer older-only=0 newer-only=0 both=20 neither=0
+[receipt] recall mmr-and-dedup-off question-quotes=newer preferences-section editor=both
+[receipt] alert default rules-shown=newer-only contradiction-alert=no
+[receipt] alert mmr-lambda-1 rules-shown=newer-only contradiction-alert=no
+[receipt] alert mmr-and-dedup-off rules-shown=both contradiction-alert=yes
+[receipt] claim-dedup repro complete
+[receipt] results match docs/teardowns/claim-dedup/receipts.log
