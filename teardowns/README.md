@@ -52,10 +52,12 @@ different stdout the second time. Check locally with `node scripts/check-teardow
 From the repository root, run `uvx --from mkdocs==1.6.1 mkdocs serve`.
 Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
-## Queued candidate
+## Next candidates
 
-Teardown #6: [does recall deduplication hide a changed fact?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/claim-dedup/README.md)
-It is a scaffold with a pinned receipt stub, not a published teardown.
+These are scaffolds with a pinned receipt stub, not published teardowns.
+
+- Teardown #5: [does Remnic's HNSW index miss true top-10 memories?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/hnsw-recall/README.md)
+- Teardown #6: [does recall deduplication hide a changed fact?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/claim-dedup/README.md)
 
 ## Index
 
