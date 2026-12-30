@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   ci-staging:
-    name: G19 fuzzy watercooler recall latency
+    name: G19 live agent watercooler smoke on staging
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -39,7 +39,7 @@ jobs:
       - name: Rebuild native modules
         run: pnpm rebuild better-sqlite3
 
-      - name: Record 50 consecutive fuzzy watercooler recalls
+      - name: Run live agent watercooler smoke on staging
         run: |
           mkdir -p docs/verification
           pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json
@@ -68,11 +68,11 @@ jobs:
         with:
           node-version: '22.13.0'
 
-      - name: Download the staging latency report
+      - name: Download the staging smoke report
         uses: actions/download-artifact@v4
         with:
           name: g19-fuzzy-recall-latency-staging
           path: staging-latency
 
-      - name: Assert p99 and sample count over 50 consecutive fuzzy recalls
+      - name: Assert live agent watercooler smoke and p99 latency under 1s
         run: node scripts/check-watercooler-latency.mjs staging-latency/g19-fuzzy-recall-latency.json
