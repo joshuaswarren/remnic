@@ -1,5 +1,5 @@
 [receipt] hnsw-recall repro start (scaffold: synthetic vectors)
-[receipt] git HEAD: provisional
+[receipt] git HEAD: 9371c6215
 [receipt] recall uniform n=1000 ef=10 found=362/500 complete-queries=3/50
 [receipt] recall uniform n=1000 ef=20 found=438/500 complete-queries=17/50
 [receipt] recall uniform n=1000 ef=40 found=485/500 complete-queries=37/50
@@ -21,3 +21,4 @@
 [receipt] recall clustered n=4000 ef=80 found=500/500 complete-queries=50/50 production
 [receipt] recall clustered n=4000 ef=160 found=500/500 complete-queries=50/50
 [receipt] hnsw-recall repro complete
+[receipt] results match docs/teardowns/hnsw-recall/receipts.log

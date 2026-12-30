@@ -9,7 +9,7 @@
 | Paper | Malkov and Yashunin, [Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs](https://arxiv.org/abs/1603.09320) |
 | Baseline | Exact scan with the production scorer, [`embedding-cosine.ts`](../../../packages/remnic-core/src/embedding-cosine.ts) |
 | Target hardware | One CPU process on Node, no GPU |
-| Run script | [`run.sh`](./run.sh), which runs [`bench.mts`](./bench.mts) |
+| Run script | [`run.sh`](./run.sh), which runs [`bench.mts`](./bench.mts) and checks its counts against [`receipts.log`](./receipts.log) |
 
 ## Question
 
@@ -28,7 +28,7 @@ vectors with 32 dimensions.
 ## The one ablation
 
 Change only `ef`, the number of candidates kept during the search. Production uses
-`max(64, limit * 8)`, which is 80 for a top 10. The stub compares 10, 20, 40, 80 and 160
+`max(64, limit * 8)`, which is 80 for a top 10. The scaffold compares 10, 20, 40, 80 and 160
 with the same graph, vectors and queries.
 
 It counts results instead of timing them:
@@ -41,16 +41,22 @@ It counts results instead of timing them:
 From the repository root, after `pnpm install`:
 
 ```bash
-./docs/teardowns/hnsw-recall/run.sh              # 1,000 and 4,000 vectors
-./docs/teardowns/hnsw-recall/run.sh 20000        # any other sizes
+./docs/teardowns/hnsw-recall/run.sh
 ```
 
-Counts go to stdout and repeat exactly. Timings go to stderr. The script fails if the
-benchmark fails, but it does not check the counts against a pinned log yet.
+Counts go to stdout and repeat exactly. Timings go to stderr. The script fails when the
+benchmark fails, and when its counts differ from [`receipts.log`](./receipts.log), the
+pinned log. CI runs it twice on every pull request. To try other sizes, call
+[`bench.mts`](./bench.mts) directly:
+`node --import tsx docs/teardowns/hnsw-recall/bench.mts 20000`.
 
-## First stub output
+A change to `bench.mts` or to the kernel changes the counts. Recapture the log in the same
+pull request.
 
-At the production width, `ef=80`:
+## Pinned output
+
+[`receipts.log`](./receipts.log) is the script's stdout from a clean tree, run twice with
+identical output. At the production width, `ef=80`, it shows:
 
 | Vectors | Count | `found` | `complete-queries` |
 | --- | ---: | ---: | ---: |
@@ -67,7 +73,6 @@ script can detect a loss. They do not show how often real recall loses a memory.
 - [ ] Run real embeddings from a public dataset at their native dimension.
 - [ ] Run at least 20,000 vectors, and several seeds per size.
 - [ ] Count distance calculations per query, so each `ef` has a cost beside its recall.
-- [ ] Pin the output in `receipts.log` and make `run.sh` fail when it differs.
 - [ ] Write the page from [`TEMPLATE.md`](../../../teardowns/TEMPLATE.md), including
       `honest_negative_results`, and add it to the index.
 

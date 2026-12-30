@@ -52,6 +52,10 @@ different stdout the second time. Check locally with `node scripts/check-teardow
 From the repository root, run `uvx --from mkdocs==1.6.1 mkdocs serve`.
 Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
+## Next candidate
+
+Teardown #5: [does Remnic's HNSW index miss true top-10 memories?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/hnsw-recall/README.md).
+
 ## Index
 
 | # | Date | Teardown | Repro script |
