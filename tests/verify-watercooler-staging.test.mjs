@@ -4,6 +4,8 @@ import { createServer } from "node:http";
 import test from "node:test";
 
 import {
+  BREAKTHROUGH_TAG,
+  DEAD_END_TAG,
   FUZZY_SAMPLE_COUNT,
   G19_VERIFICATION_ARTIFACT_PATH,
   LATENCY_BUDGET_MS,
@@ -16,6 +18,7 @@ import {
   redactKeyMaterial,
   renderReport,
   runWatercoolerStagingVerification,
+  surfacedKnowledgeTags,
   verifyDiscoveries,
 } from "../scripts/verify-watercooler-staging.ts";
 
@@ -286,6 +289,19 @@ test("renderReport prints PASS or FAIL plus every failure line", () => {
   };
   const passed = renderReport({ ...base, failures: [] }).join("\n");
   assert.match(passed, /watercooler staging: PASS/);
+  const withAgentQuery = renderReport({
+    ...base,
+    failures: [],
+    agentQuery: {
+      status: 200,
+      ms: 20,
+      adjacentMembers: 2,
+      slugs: ["project-origin-a", "project-origin-b"],
+      breakthroughSlugs: ["project-origin-a"],
+      deadEndSlugs: ["project-origin-b"],
+    },
+  }).join("\n");
+  assert.match(withAgentQuery, /agent query surfaced 1 record\(s\) tagged "breakthrough" \(project-origin-a\) and 1 tagged "dead-end" \(project-origin-b\)/);
   const failed = renderReport({
     ...base,
     ok: false,
@@ -331,6 +347,15 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   for (const slug of report.agentQuery.slugs) {
     assert.match(slug, /project-origin-/, `${slug} is the source repo slug`);
   }
+  // G19 done-when: the plain live agent query surfaces at least one adjacent
+  // record tagged breakthrough and one tagged dead-end; the tags are the ones
+  // the store carries, read back through the memory API.
+  assert.equal(report.checks.find((check) => check.name === "agent-recall-breakthrough-dead-end")?.passed, true);
+  assert.ok(report.agentQuery.breakthroughSlugs.length > 0, `a surfaced record tagged ${BREAKTHROUGH_TAG}`);
+  assert.ok(report.agentQuery.deadEndSlugs.length > 0, `a surfaced record tagged ${DEAD_END_TAG}`);
+  for (const slug of [...report.agentQuery.breakthroughSlugs, ...report.agentQuery.deadEndSlugs]) {
+    assert.match(slug, /project-origin-/, `${slug} is an adjacent source repo slug`);
+  }
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.p95 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.slowest < LATENCY_BUDGET_MS);
@@ -339,6 +364,51 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   assert.equal(report.latencyMs.samples.length, FUZZY_SAMPLE_COUNT);
   assert.ok(report.latencyMs.samples.every((sample) => sample.status === 200 && sample.discoveries > 0));
   assert.ok(report.latencyMs.samples.every((sample) => STAGE.fuzzyQueries.includes(sample.query)));
+});
+
+test("surfacedKnowledgeTags counts only verified members the store itself tags", () => {
+  const members = [
+    { project: "project-web", namespace: "ns-web", path: "/memories/fact.md", verified: true },
+    { project: "project-docs", namespace: "ns-docs", path: "/memories/fail.md", verified: true },
+    { project: "project-lab", namespace: "ns-lab", path: "/memories/plain.md", verified: true },
+    { project: "project-ghost", namespace: "ns-ghost", path: "/memories/ghost.md", verified: false },
+  ];
+  const tags = {
+    "ns-web/memories/fact.md": ["staging-seed", "know_fact", BREAKTHROUGH_TAG],
+    "ns-docs/memories/fail.md": ["staging-seed", "know_fail", DEAD_END_TAG],
+    "ns-lab/memories/plain.md": ["staging-seed"],
+  };
+  const tagsFor = (namespace, memoryPath) => tags[`${namespace}${memoryPath}`];
+
+  const both = surfacedKnowledgeTags(members, tagsFor);
+  assert.deepEqual(both.problems, []);
+  assert.deepEqual(both.breakthroughSlugs, ["project-web"]);
+  assert.deepEqual(both.deadEndSlugs, ["project-docs"]);
+
+  // Without the dead-end record surfaced, the pair is incomplete and named.
+  const missingDeadEnd = surfacedKnowledgeTags(
+    members.filter((member) => member.namespace !== "ns-docs"),
+    tagsFor
+  );
+  assert.match(missingDeadEnd.problems.join("; "), new RegExp(`"${DEAD_END_TAG}"`));
+  assert.deepEqual(missingDeadEnd.deadEndSlugs, []);
+
+  const missingBreakthrough = surfacedKnowledgeTags(
+    members.filter((member) => member.namespace !== "ns-web"),
+    tagsFor
+  );
+  assert.match(missingBreakthrough.problems.join("; "), new RegExp(`"${BREAKTHROUGH_TAG}"`));
+
+  // A member the store cannot verify cannot carry a tag into the count, even
+  // when the read claims the tag is present.
+  const unverified = surfacedKnowledgeTags([members[3]], () => [BREAKTHROUGH_TAG, DEAD_END_TAG]);
+  assert.equal(unverified.problems.length, 2);
+  assert.deepEqual(unverified.breakthroughSlugs, []);
+  assert.deepEqual(unverified.deadEndSlugs, []);
+
+  // A record the memory GET cannot read back (no tagsFor entry) cannot count either.
+  const unreadable = surfacedKnowledgeTags([members[0]], () => undefined);
+  assert.match(unreadable.problems.join("; "), new RegExp(`"${BREAKTHROUGH_TAG}"`));
 });
 
 test("adjacentKnowledgeRecordProblems binds members by namespace, not by content alone", () => {

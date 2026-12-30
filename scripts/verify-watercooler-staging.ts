@@ -17,7 +17,10 @@
  * scopes: a fixed set of seeded queries is asked from at least two distinct
  * repos. Each response must include verified adjacent memories up to the
  * per-pattern member cap, and the responses together must cover every repo
- * (#17607 G19).
+ * (#17607 G19). The plain live agent query must additionally surface at least
+ * one verified adjacent record the store tags `breakthrough` and one it tags
+ * `dead-end` — the G19 done-when; the tags are read back through the memory
+ * API, never inferred from snippet text.
  */
 
 import { spawnSync } from "node:child_process";
@@ -68,13 +71,33 @@ const FUZZY_QUERIES = [
   "ingest pipeline giving up on a delivery after retries",
 ];
 
-/** What the first two adjacent repos checked: a breakthrough and a dead end. The rest store plain facts. */
-const SHARED_MEMORY_KNOWLEDGE: readonly (Pick<MemoryWriteRequestBody, "knowledge" | "evidence"> | undefined)[] = [
+/**
+ * The tags the stage binds to the two knowledge kinds. The G19 done-when reads
+ * these exact tags off the records the plain agent query surfaces, so a label
+ * inside a snippet cannot stand in for the tag the store carries.
+ */
+export const BREAKTHROUGH_TAG = "breakthrough";
+export const DEAD_END_TAG = "dead-end";
+
+/**
+ * What the first two adjacent repos checked: a breakthrough and a dead end. The
+ * rest store plain facts. Each entry also carries the tag the G19 done-when
+ * reads off the surfaced record.
+ */
+const SHARED_MEMORY_KNOWLEDGE: readonly (
+  | (Pick<MemoryWriteRequestBody, "knowledge" | "evidence"> & { knowledgeTag: string })
+  | undefined
+)[] = [
   undefined,
-  { knowledge: "know_fact", evidence: "load test: webhook deliveries that fail recover after exponential backoff" },
+  {
+    knowledge: "know_fact",
+    evidence: "load test: webhook deliveries that fail recover after exponential backoff",
+    knowledgeTag: BREAKTHROUGH_TAG,
+  },
   {
     knowledge: "know_fail",
     evidence: "load test: fixed interval retries of failed webhook deliveries overran the scheduler",
+    knowledgeTag: DEAD_END_TAG,
   },
 ];
 
@@ -89,6 +112,46 @@ export const SEEDED_KNOWLEDGE_BY_SLUG: Readonly<Record<string, KnowledgeRecordKi
 /** The phrase a stored record of `kind` is labelled with. */
 export function knowledgeLabelPattern(kind: KnowledgeRecordKind): RegExp {
   return kind === "know_fact" ? /verified fact/i : /ruled out/i;
+}
+
+/**
+ * Judge the plain agent query's surfaced members by the tags the store carries:
+ * the G19 done-when needs at least one verified adjacent record tagged
+ * `breakthrough` and at least one tagged `dead-end`. Tags come from `tagsFor`,
+ * what the memory GET returned for each surfaced record — never from snippet
+ * text, so only a record the store itself labels can count.
+ */
+export function surfacedKnowledgeTags(
+  members: readonly { project: string; namespace: string; path: string; verified: boolean }[],
+  tagsFor: (namespace: string, memoryPath: string) => readonly string[] | undefined
+): SurfacedKnowledgeTags {
+  const result: SurfacedKnowledgeTags = { breakthroughSlugs: [], deadEndSlugs: [], problems: [] };
+  for (const member of members) {
+    if (!member.verified) continue;
+    const tags = tagsFor(member.namespace, member.path);
+    if (tags?.includes(BREAKTHROUGH_TAG) && !result.breakthroughSlugs.includes(member.project)) {
+      result.breakthroughSlugs.push(member.project);
+    }
+    if (tags?.includes(DEAD_END_TAG) && !result.deadEndSlugs.includes(member.project)) {
+      result.deadEndSlugs.push(member.project);
+    }
+  }
+  if (result.breakthroughSlugs.length === 0) {
+    result.problems.push(`no verified adjacent record carries the "${BREAKTHROUGH_TAG}" tag`);
+  }
+  if (result.deadEndSlugs.length === 0) {
+    result.problems.push(`no verified adjacent record carries the "${DEAD_END_TAG}" tag`);
+  }
+  return result;
+}
+
+export interface SurfacedKnowledgeTags {
+  /** Repo slugs of the verified adjacent records the store tags `breakthrough`. */
+  breakthroughSlugs: string[];
+  /** Repo slugs of the verified adjacent records the store tags `dead-end`. */
+  deadEndSlugs: string[];
+  /** Why the pair the done-when requires is missing, when it is. */
+  problems: string[];
 }
 
 /**
@@ -495,7 +558,17 @@ const browseResponseSchema = z.object({
 const memoryGetResponseSchema = z.object({
   namespace: z.string(),
   found: z.boolean(),
-  memory: z.object({ id: z.string(), path: z.string(), content: z.string() }).optional(),
+  memory: z
+    .object({
+      id: z.string(),
+      path: z.string(),
+      content: z.string(),
+      // Frontmatter tags are how the store identifies a knowledge record
+      // (knowledge-record.ts); the staging harness reads them off the records
+      // the plain agent query surfaces.
+      frontmatter: z.object({ tags: z.array(z.string()).optional() }).optional(),
+    })
+    .optional(),
 });
 
 const watercoolerMemberSchema = z.object({
@@ -712,20 +785,28 @@ function fileExistsUnderStore(memoryDir: string, memberPath: string): boolean {
   }
 }
 
+/** The stored text and frontmatter tags of one memory, read through the public API. */
+export interface StoredMemoryRecord {
+  content: string;
+  tags: readonly string[];
+}
+
+export type MemoryRecordReader = (namespace: string, memoryPath: string) => Promise<StoredMemoryRecord | null>;
+
 /**
  * Read a member through the public API. The browse response must list the
  * exact reported path in the exact reported namespace; the memory GET then
- * supplies full stored text. Local mode first requires the reported file to
- * exist under the staged store.
+ * supplies full stored text and frontmatter tags. Local mode first requires
+ * the reported file to exist under the staged store.
  */
-function memoryReader(
+function memoryRecordReader(
   call: (
     method: "GET" | "POST",
     route: string,
     body?: MemoryWriteRequestBody | RecallRequestBody
   ) => Promise<EndpointResult>,
   memoryDir?: string
-): MemoryReader {
+): MemoryRecordReader {
   return async (namespace, memoryPath) => {
     if (memoryDir !== undefined && !fileExistsUnderStore(memoryDir, memoryPath)) return null;
     const query = new URLSearchParams({ namespace, q: path.basename(memoryPath), limit: "100" });
@@ -747,13 +828,25 @@ function memoryReader(
           result.found &&
           result.memory?.id === member.id &&
           result.memory.path === memoryPath
-          ? result.memory.content
+          ? { content: result.memory.content, tags: result.memory.frontmatter?.tags ?? [] }
           : null;
       }
       offset += listed.memories.length;
       if (offset >= listed.total || listed.memories.length === 0) return null;
     }
   };
+}
+
+function memoryReader(
+  call: (
+    method: "GET" | "POST",
+    route: string,
+    body?: MemoryWriteRequestBody | RecallRequestBody
+  ) => Promise<EndpointResult>,
+  memoryDir?: string
+): MemoryReader {
+  const readRecord = memoryRecordReader(call, memoryDir);
+  return async (namespace, memoryPath) => (await readRecord(namespace, memoryPath))?.content ?? null;
 }
 
 /** Nearest-rank percentile, matching the other recall stress probes. Returns 0 for an empty list. */
@@ -824,6 +917,9 @@ export interface WatercoolerStagingReport {
     ms: number;
     adjacentMembers: number;
     slugs: string[];
+    /** Adjacent repo slugs of the surfaced records the store tags `breakthrough` / `dead-end` — the G19 done-when pair. */
+    breakthroughSlugs: string[];
+    deadEndSlugs: string[];
   };
   scopedRecall?: ScopedAdjacentRecallResult;
   latencyMs: {
@@ -848,7 +944,8 @@ export function renderReport(report: WatercoolerStagingReport): string[] {
   ];
   if (report.agentQuery) {
     lines.push(
-      `watercooler staging: agent query answered HTTP ${report.agentQuery.status} in ${report.agentQuery.ms.toFixed(1)} ms with ${report.agentQuery.adjacentMembers} adjacent-repo member(s) from ${report.agentQuery.slugs.join(", ") || "none"}`
+      `watercooler staging: agent query answered HTTP ${report.agentQuery.status} in ${report.agentQuery.ms.toFixed(1)} ms with ${report.agentQuery.adjacentMembers} adjacent-repo member(s) from ${report.agentQuery.slugs.join(", ") || "none"}`,
+      `watercooler staging: agent query surfaced ${report.agentQuery.breakthroughSlugs.length} record(s) tagged "${BREAKTHROUGH_TAG}" (${report.agentQuery.breakthroughSlugs.join(", ") || "none"}) and ${report.agentQuery.deadEndSlugs.length} tagged "${DEAD_END_TAG}" (${report.agentQuery.deadEndSlugs.join(", ") || "none"})`
     );
   }
   if (report.scopedRecall) {
@@ -916,14 +1013,15 @@ export async function runWatercoolerStagingVerification(
       let seedWritesOk = true;
       for (const [repoIndex, repo] of repos.entries()) {
         for (const [index, content] of [repo.sharedMemory, repo.uniqueMemory].entries()) {
+          const knowledge = index === 0 ? SHARED_MEMORY_KNOWLEDGE[repoIndex] : undefined;
           const write = await call("POST", "/engram/v1/memories", {
             content,
             category: "fact",
             cwd: repo.dir,
             sessionKey: `staging-seed-${repo.slug}`,
             idempotencyKey: `watercooler-staging-${repo.slug}-${index}`,
-            tags: ["staging-seed", repo.slug],
-            ...(index === 0 ? SHARED_MEMORY_KNOWLEDGE[repoIndex] : undefined),
+            tags: ["staging-seed", repo.slug, ...(knowledge ? [knowledge.knowledgeTag] : [])],
+            ...(knowledge ? { knowledge: knowledge.knowledge, evidence: knowledge.evidence } : undefined),
           });
           const stored = parseResponse(memoryWriteResponseSchema, write.raw);
           if (
@@ -1077,6 +1175,7 @@ export async function runWatercoolerStagingVerification(
     );
 
     const readMemory = memoryReader(call, staging?.memoryDir);
+    const readRecord = memoryRecordReader(call, staging?.memoryDir);
     const homeProject = watercoolerProjectKey(homeNamespace);
     const discoveries = discovery ? await verifyDiscoveries(discovery, { readMemory, homeProject }) : [];
     // G19 done-when: a plain agent query — no watercooler flag — against the
@@ -1096,11 +1195,23 @@ export async function runWatercoolerStagingVerification(
       const adjacent = members.filter((member) => member.verified);
       const slugless = members.filter((member) => member.project.length === 0);
       const slugs = [...new Set(adjacent.map((member) => member.project))].sort();
+      // The done-when reads the tags the STORE carries on each surfaced record,
+      // fetched back through the public API — a snippet label is not a tag.
+      const recordTags = new Map<string, readonly string[]>();
+      for (const member of members) {
+        const record = await readRecord(member.namespace, member.path);
+        if (record) recordTags.set(`${member.namespace}${member.path}`, record.tags);
+      }
+      const surfacedTags = surfacedKnowledgeTags(members, (namespace, memoryPath) =>
+        recordTags.get(`${namespace}${memoryPath}`)
+      );
       agentQuery = {
         status: plain.status,
         ms: plain.elapsedMs,
         adjacentMembers: adjacent.length,
         slugs,
+        breakthroughSlugs: surfacedTags.breakthroughSlugs,
+        deadEndSlugs: surfacedTags.deadEndSlugs,
       };
       log.record(
         "agent-recall-adjacent-repo",
@@ -1120,6 +1231,20 @@ export async function runWatercoolerStagingVerification(
             : "; every surfaced record carries its source repo slug",
         ].join("")
       );
+      // G19 done-when: the plain live agent query must surface at least one
+      // verified adjacent record tagged `breakthrough` and one tagged
+      // `dead-end`. Like the knowledge binding below, the seeded-tag pair is
+      // judged only on the default corpus probe: a custom `--query` can miss
+      // the seeded members entirely.
+      if (options.query === STAGE.query) {
+        log.record(
+          "agent-recall-breakthrough-dead-end",
+          surfacedTags.problems.length === 0,
+          surfacedTags.problems.length === 0
+            ? `plain agent query surfaced ${surfacedTags.breakthroughSlugs.length} record(s) tagged "${BREAKTHROUGH_TAG}" from ${surfacedTags.breakthroughSlugs.join(", ")} and ${surfacedTags.deadEndSlugs.length} tagged "${DEAD_END_TAG}" from ${surfacedTags.deadEndSlugs.join(", ")}`
+            : `plain agent query did not surface the seeded knowledge pair: ${surfacedTags.problems.join("; ")}`
+        );
+      }
     }
     let scopedRecall: ScopedAdjacentRecallResult | undefined;
     if (!external) {

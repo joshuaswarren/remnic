@@ -209,6 +209,7 @@ It also asks 50 consecutive fuzzy recalls, each phrased differently at random. E
 The CI staging job writes the machine-readable result to `docs/verification/g19-fuzzy-recall-latency.json` and uploads it as the `g19-fuzzy-recall-latency-staging` artifact.
 The `staging-watercooler-latency-gate` job then recomputes p99 from the raw samples in that artifact. It fails when p99 is above 1,000 ms, when fewer than 50 usable samples were recorded, or when the report is missing, and it warns when p99 is above 900 ms.
 One adjacent repo stores a breakthrough (`know_fact`) and another a dead end (`know_fail`); both must come back labelled.
+The plain live agent query must also surface at least one adjacent record tagged `breakthrough` and one tagged `dead-end` — the harness seeds those tags and reads them back through the memory store, so the run exits nonzero when either is missing.
 
 Use `--repos 4` to test four repos.
 For deployed staging, pass `--url`, `--token`, and `--home-namespace` with an already seeded corpus.
