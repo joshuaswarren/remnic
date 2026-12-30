@@ -1,0 +1,24 @@
+[receipt] hnsw-recall repro start (scaffold: synthetic vectors)
+[receipt] git HEAD: 9371c6215
+[receipt] recall uniform n=1000 ef=10 found=362/500 complete-queries=3/50
+[receipt] recall uniform n=1000 ef=20 found=438/500 complete-queries=17/50
+[receipt] recall uniform n=1000 ef=40 found=485/500 complete-queries=37/50
+[receipt] recall uniform n=1000 ef=80 found=499/500 complete-queries=49/50 production
+[receipt] recall uniform n=1000 ef=160 found=500/500 complete-queries=50/50
+[receipt] recall uniform n=4000 ef=10 found=270/500 complete-queries=1/50
+[receipt] recall uniform n=4000 ef=20 found=354/500 complete-queries=4/50
+[receipt] recall uniform n=4000 ef=40 found=443/500 complete-queries=12/50
+[receipt] recall uniform n=4000 ef=80 found=491/500 complete-queries=41/50 production
+[receipt] recall uniform n=4000 ef=160 found=499/500 complete-queries=49/50
+[receipt] recall clustered n=1000 ef=10 found=494/500 complete-queries=44/50
+[receipt] recall clustered n=1000 ef=20 found=500/500 complete-queries=50/50
+[receipt] recall clustered n=1000 ef=40 found=500/500 complete-queries=50/50
+[receipt] recall clustered n=1000 ef=80 found=500/500 complete-queries=50/50 production
+[receipt] recall clustered n=1000 ef=160 found=500/500 complete-queries=50/50
+[receipt] recall clustered n=4000 ef=10 found=457/500 complete-queries=22/50
+[receipt] recall clustered n=4000 ef=20 found=487/500 complete-queries=39/50
+[receipt] recall clustered n=4000 ef=40 found=500/500 complete-queries=50/50
+[receipt] recall clustered n=4000 ef=80 found=500/500 complete-queries=50/50 production
+[receipt] recall clustered n=4000 ef=160 found=500/500 complete-queries=50/50
+[receipt] hnsw-recall repro complete
+[receipt] results match docs/teardowns/hnsw-recall/receipts.log
