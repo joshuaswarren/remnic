@@ -1,0 +1,22 @@
+[
+  { "id": "port", "claim": "The staging gateway listens on port 8080", "changed": "The staging gateway listens on port 9090", "restated": "Port 8080 is where the staging gateway listens" },
+  { "id": "region", "claim": "Customer backups are stored in the Oslo region", "changed": "Customer backups are stored in the Lima region", "restated": "We keep customer backups in the Oslo region" },
+  { "id": "owner", "claim": "Priya owns the billing export job", "changed": "Marcus owns the billing export job", "restated": "The billing export job belongs to Priya" },
+  { "id": "weekday", "claim": "The team deploys the API every Tuesday morning", "changed": "The team deploys the API every Thursday morning", "restated": "API deploys happen on Tuesday mornings" },
+  { "id": "negation", "claim": "The nightly import job is safe to retry after a timeout", "changed": "The nightly import job is not safe to retry after a timeout", "restated": "Retrying the nightly import job after a timeout is safe" },
+  { "id": "database", "claim": "The analytics service reads from the Postgres replica", "changed": "The analytics service reads from the Postgres primary", "restated": "Analytics queries go to the Postgres replica" },
+  { "id": "retention", "claim": "Audit logs are deleted after 30 days", "changed": "Audit logs are deleted after 90 days", "restated": "We delete audit logs once they are 30 days old" },
+  { "id": "editor", "claim": "The user prefers dark mode in the code editor", "changed": "The user prefers light mode in the code editor", "restated": "In the code editor the user likes dark mode" },
+  { "id": "version", "claim": "The mobile app requires Node version 22 to build", "changed": "The mobile app requires Node version 24 to build", "restated": "Building the mobile app needs Node version 22" },
+  { "id": "allergy", "claim": "Dana is allergic to peanuts and carries medication", "changed": "Dana is allergic to shellfish and carries medication", "restated": "Dana carries medication because of a peanut allergy" },
+  { "id": "flag", "claim": "The new search ranking is enabled for internal accounts", "changed": "The new search ranking is disabled for internal accounts", "restated": "Internal accounts have the new search ranking turned on" },
+  { "id": "budget", "claim": "The monthly cloud budget for the research team is 400 dollars", "changed": "The monthly cloud budget for the research team is 900 dollars", "restated": "The research team can spend 400 dollars on cloud each month" },
+  { "id": "language", "claim": "The payment worker is written in Rust", "changed": "The payment worker is written in Go", "restated": "Rust is the language of the payment worker" },
+  { "id": "direction", "claim": "The sync job copies contacts from the CRM to the warehouse", "changed": "The sync job copies contacts from the warehouse to the CRM", "restated": "Contacts are copied out of the CRM into the warehouse by the sync job" },
+  { "id": "meeting", "claim": "The design review meeting starts at 3 pm on Wednesday", "changed": "The design review meeting starts at 4 pm on Wednesday", "restated": "On Wednesday the design review meeting begins at 3 pm" },
+  { "id": "approver", "claim": "Production database migrations need approval from the platform team", "changed": "Production database migrations need approval from the security team", "restated": "The platform team must approve production database migrations" },
+  { "id": "format", "claim": "Weekly reports should be sent as PDF attachments", "changed": "Weekly reports should be sent as CSV attachments", "restated": "Send the weekly reports as PDF attachments" },
+  { "id": "limit", "claim": "The public API allows 100 requests per minute for each key", "changed": "The public API allows 500 requests per minute for each key", "restated": "Each key gets 100 requests per minute on the public API" },
+  { "id": "city", "claim": "The user moved to Austin last spring with two dogs", "changed": "The user moved to Denver last spring with two dogs", "restated": "Last spring the user and two dogs relocated to Austin" },
+  { "id": "branch", "claim": "Release builds are cut from the stable branch on Friday", "changed": "Release builds are cut from the main branch on Friday", "restated": "On Friday we cut release builds from the stable branch" }
+]
