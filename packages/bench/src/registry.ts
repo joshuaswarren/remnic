@@ -140,6 +140,10 @@ import {
   runContradictionDetectionBenchmark,
 } from "./benchmarks/remnic/contradiction-detection/runner.js";
 import {
+  internalCoherenceDefinition,
+  runInternalCoherenceBenchmark,
+} from "./benchmarks/remnic/internal-coherence/runner.js";
+import {
   retentionAgedDatasetDefinition,
   runRetentionAgedDatasetBenchmark,
 } from "./benchmarks/remnic/retention-aged-dataset/runner.js";
@@ -300,6 +304,10 @@ const REGISTERED_BENCHMARKS: RegisteredBenchmark[] = [
   {
     ...contradictionDetectionDefinition,
     run: runContradictionDetectionBenchmark,
+  },
+  {
+    ...internalCoherenceDefinition,
+    run: runInternalCoherenceBenchmark,
   },
   {
     ...retentionAgedDatasetDefinition,

@@ -2430,6 +2430,7 @@ export function parseConfig(
       typeof cfg.conversationRecallTimeoutMs === "number" ? cfg.conversationRecallTimeoutMs : 800,
     evalHarnessEnabled: cfg.evalHarnessEnabled === true,
     evalShadowModeEnabled: cfg.evalShadowModeEnabled === true,
+    internalCoherenceBenchEnabled: coerceBooleanLike(cfg.internalCoherenceBenchEnabled) === true,
     benchmarkBaselineSnapshotsEnabled: cfg.benchmarkBaselineSnapshotsEnabled === true,
     benchmarkDeltaReporterEnabled: cfg.benchmarkDeltaReporterEnabled === true,
     benchmarkStoredBaselineEnabled: cfg.benchmarkStoredBaselineEnabled === true,

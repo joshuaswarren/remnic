@@ -277,6 +277,14 @@ export interface BenchmarkMeta {
    * integrity hashes against these values.
    */
   integrity?: BenchmarkIntegrityMeta;
+  /**
+   * Config key that must resolve true before this benchmark may run. The
+   * execution dispatcher refuses gated benchmarks whose flag is absent or
+   * false (default-off alpha behavior per docs/releases.md), and the CLI's
+   * --all expansion skips them. The catalog may still list the entry so the
+   * family stays discoverable.
+   */
+  defaultOffFlag?: string;
 }
 
 export type { BenchmarkIntegrityMeta, BenchmarkSplitType } from "./integrity/types.js";
@@ -316,6 +324,13 @@ export interface RunBenchmarkOptions {
   internalProvider?: ProviderConfig | null;
   remnicConfig?: Record<string, unknown>;
   benchmarkOptions?: Record<string, unknown>;
+  /**
+   * Selection-time default-off gate opt-in, carried by callers whose runtime
+   * profile isolates execution from the user config (baseline). When present
+   * for a gate key it wins over `remnicConfig`; an explicit false keeps the
+   * gate closed.
+   */
+  defaultOffFlags?: Record<string, boolean>;
   drainTimeoutMs?: number;
   amaBenchJudgeProtocol?: AmaBenchJudgeProtocol;
   amaBenchCrossJudge?: import("./adapters/types.js").BenchJudge;

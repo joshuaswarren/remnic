@@ -48,6 +48,13 @@ import * as childProcess from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import {
+  benchFlagGateRecord,
+  openclawBenchFlagGateRecord,
+  resolveDefaultOffFlags,
+  selectDefaultOffWorkItems,
+} from "./bench-flag-gate.js";
+import { readOpenclawConfig, resolveOpenclawConfigPath, resolveOpenclawStateDir } from "./openclaw-config.js";
+import {
   parseConfig,
   type PluginConfig,
   isOpenaiApiKeyDisabled,
@@ -587,7 +594,7 @@ type PackageBenchTaskSelector = {
 type PackageBenchModule = {
   getBenchmark?: (id: string) => {
     runnerAvailable?: boolean;
-    meta?: { category?: string };
+    meta?: { category?: string; defaultOffFlag?: string };
   } | undefined;
   resolveBenchRuntimeProfile?: (
     options: ResolveBenchRuntimeProfileOptions,
@@ -610,6 +617,7 @@ type PackageBenchModule = {
     judgeProvider?: PackageBenchProviderConfig | null;
     internalProvider?: PackageBenchProviderConfig | null;
     remnicConfig?: Record<string, unknown>;
+    defaultOffFlags?: Record<string, boolean>;
     benchmarkOptions?: Record<string, unknown>;
     amaBenchJudgeProtocol?: "default" | "recommended";
     amaBenchCrossJudge?: unknown;
@@ -1216,14 +1224,20 @@ async function loadBenchDefinitionsFromPackage(): Promise<BenchmarkDefinition[] 
 const MISSING_BENCH_RUNTIME_HINT =
   "@remnic/bench. Build the workspace packages (or install @remnic/bench) and retry.";
 
-async function resolveAllBenchmarks(): Promise<string[]> {
+async function resolveAllBenchmarkWorkItems(
+  parsed: ParsedBenchArgs,
+  runtimeProfiles: readonly BenchRuntimeProfile[],
+): Promise<{
+  workItems: Array<{ benchmarkId: string; runtimeProfile: BenchRuntimeProfile }>;
+  profileErrors: Array<{ runtimeProfile: BenchRuntimeProfile; message: string }>;
+}> {
   const packageBenchmarks = await loadBenchDefinitionsFromPackage();
-  if (packageBenchmarks) {
-    return packageBenchmarks
-      .filter((entry) => entry.runnerAvailable)
-      .map((entry) => entry.id);
-  }
-  return [];
+  if (!packageBenchmarks) return { workItems: [], profileErrors: [] };
+  return selectDefaultOffWorkItems(packageBenchmarks, runtimeProfiles, (runtimeProfile) =>
+    runtimeProfile === "openclaw-chain"
+      ? openclawBenchFlagGateRecord(resolveExistingBenchOpenclawConfigPath(parsed.openclawConfigPath))
+      : benchFlagGateRecord(parsed.remnicConfigPath),
+  );
 }
 
 async function resolveKnownBenchmarkIds(): Promise<Set<string>> {
@@ -2976,6 +2990,7 @@ async function runBenchViaPackage(
   );
 
   try {
+    const defaultOffFlags = resolveDefaultOffFlags(parsed.remnicConfigPath, definition, plan.runtime.profile);
     const amaBenchProtocol = buildAmaBenchProtocolOptions(
       benchModule,
       parsed,
@@ -3012,6 +3027,8 @@ async function runBenchViaPackage(
       judgeProvider: plan.runtime.judgeProvider,
       internalProvider: plan.runtime.internalProvider,
       remnicConfig: plan.runtime.effectiveRemnicConfig,
+      // Config-isolated profiles carry only the selected benchmark's selection-time opt-in.
+      defaultOffFlags,
       drainTimeoutMs: plan.runtime.adapterOptions.drainTimeoutMs,
       // Issue #1573 PR1: judge-result cache controls from the CLI flags.
       ...(parsed.noJudgeCache ? { noJudgeCache: true } : {}),
@@ -3933,58 +3950,6 @@ function resolveFlagStrict(args: string[], flag: string): string | undefined {
  */
 const REMNIC_OPENCLAW_LEGACY_PLUGIN_ID = "openclaw-engram";
 
-function resolveOpenclawStateDir(): string {
-  const configuredStateDir = process.env.OPENCLAW_STATE_DIR?.trim();
-  return configuredStateDir
-    ? path.resolve(expandTilde(configuredStateDir))
-    : path.join(resolveHomeDir(), ".openclaw");
-}
-
-// Primary env var takes precedence; legacy env var is checked as fallback.
-// This matches the priority convention in readCompatEnv() (primary > legacy > default).
-const DEFAULT_OPENCLAW_CONFIG_PATHS_FOR_DOCTOR = [
-  process.env.OPENCLAW_CONFIG_PATH,
-  process.env.OPENCLAW_ENGRAM_CONFIG_PATH,
-  path.join(resolveOpenclawStateDir(), "openclaw.json"),
-].filter(Boolean) as string[];
-
-function resolveOpenclawConfigPath(cliPath?: string): string {
-  if (cliPath) return path.resolve(expandTilde(cliPath));
-
-  // Env-var paths are always honoured regardless of whether the file exists yet
-  // (a first-time install needs to create the file at the configured location).
-  // Only fall through to existence-probing when no env var is set.
-  // Apply expandTilde so values like ~/openclaw.json work correctly.
-  const envPath =
-    process.env.OPENCLAW_CONFIG_PATH || process.env.OPENCLAW_ENGRAM_CONFIG_PATH;
-  if (envPath) return path.resolve(expandTilde(envPath));
-
-  // No env var: return the first existing default path, or the canonical default.
-  for (const candidate of DEFAULT_OPENCLAW_CONFIG_PATHS_FOR_DOCTOR) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return path.join(resolveOpenclawStateDir(), "openclaw.json");
-}
-
-function readOpenclawConfig(configPath: string): Record<string, unknown> {
-  if (!fs.existsSync(configPath)) return {};
-  const raw = fs.readFileSync(configPath, "utf-8");
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    throw new Error(
-      `OpenClaw config at ${configPath} contains invalid JSON — refusing to overwrite.\n` +
-      `Fix the file manually, then re-run.\nParse error: ${(err as Error).message}`,
-    );
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error(
-      `OpenClaw config at ${configPath} is not a JSON object (got ${Array.isArray(parsed) ? "array" : typeof parsed}) — refusing to overwrite.`,
-    );
-  }
-  return parsed as Record<string, unknown>;
-}
 
 function parseOpenclawPluginState(
   existingConfig: Record<string, unknown>,
@@ -10499,9 +10464,14 @@ async function cmdBench(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
-  let selectedBenchmarks = parsed.all
-    ? await resolveAllBenchmarks()
-    : parsed.benchmarks;
+  const runtimeProfiles = resolveBenchRunProfiles(parsed);
+  const allSelection = parsed.all ? await resolveAllBenchmarkWorkItems(parsed, runtimeProfiles) : undefined;
+  let selectedWorkItems = allSelection?.workItems ?? createBenchWorkItems(parsed.benchmarks, runtimeProfiles);
+  const selectionProfileErrors = allSelection?.profileErrors ?? [];
+  for (const profileError of selectionProfileErrors) {
+    console.error(`  [ERROR] runtime profile "${profileError.runtimeProfile}" skipped during --all selection: ${profileError.message}`);
+  }
+  let selectedBenchmarks = [...new Set(selectedWorkItems.map((item) => item.benchmarkId))];
   if (selectedBenchmarks.length === 0) {
     console.error(
       parsed.all
@@ -10512,8 +10482,6 @@ async function cmdBench(rest: string[]): Promise<void> {
   }
 
   const taskSelector = loadPinnedLoCoMoTaskSelector(parsed);
-  const runtimeProfiles = resolveBenchRunProfiles(parsed);
-  let selectedWorkItems = createBenchWorkItems(selectedBenchmarks, runtimeProfiles);
 
   // Validate benchmark IDs before resume/retry-failed filtering so unknown
   // names are caught early instead of being silently dropped by the filter.
@@ -10650,6 +10618,9 @@ async function cmdBench(rest: string[]): Promise<void> {
   });
   if (failures.size > 0) {
     console.error(`\nFailed benchmarks: ${[...failures].join(", ")}`);
+    process.exitCode = 1;
+  }
+  if (selectionProfileErrors.length > 0) {
     process.exitCode = 1;
   }
 }
