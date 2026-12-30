@@ -1,30 +1,42 @@
 #!/usr/bin/env bash
-# Stub repro for the HNSW recall teardown. Spec: docs/teardowns/hnsw-recall/README.md.
+# Reruns the HNSW recall scaffold and fails unless its counts match receipts.log.
 #
-# Usage: ./docs/teardowns/hnsw-recall/run.sh [vectors...]   (default: 1000 4000)
-#   Run pnpm install first. Counts go to stdout and repeat exactly; timings and host
-#   details go to stderr.
+# Usage: ./docs/teardowns/hnsw-recall/run.sh   (after pnpm install)
+#   Counts go to stdout and repeat exactly. Timings and host details go to stderr.
+#   For other sizes, call bench.mts directly:
+#   node --import tsx docs/teardowns/hnsw-recall/bench.mts 20000
 #
-# Before publishing: raise the default sizes, add real embeddings, and compare stdout
-# with a pinned receipts.log, as teardowns/graph-recall-pagerank/run.sh does.
+# Spec: docs/teardowns/hnsw-recall/README.md. The pin follows
+# teardowns/graph-recall-pagerank/run.sh.
 set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
-if [ "$#" -eq 0 ]; then set -- 1000 4000; fi
+HERE="docs/teardowns/hnsw-recall"
+PINNED="$HERE/receipts.log"
 
 receipt() { printf '[receipt] %s\n' "$*"; }
-
-receipt "hnsw-recall repro start (stub: synthetic vectors, no pinned results)"
-receipt "git HEAD: $(git rev-parse --short HEAD)"
-if [ ! -x node_modules/.bin/tsx ]; then
-  receipt "SKIP recall: tsx is not installed; run pnpm install"
-  exit 0
-fi
-receipt "node: $(node --version), $(uname -sm)" >&2
-
-out="$(node --import tsx docs/teardowns/hnsw-recall/bench.mts "$@")" || {
-  receipt "FAIL: bench.mts failed" >&2
+fail() {
+  receipt "FAIL: $*" >&2
   exit 1
 }
-while IFS= read -r line; do receipt "$line"; done <<<"$out"
-receipt "hnsw-recall repro complete"
+# The commit and the verdict lines say where a log was captured and that it
+# matched. Neither is a result.
+results() { grep -vE '^\[receipt\] (git HEAD: |results match )'; }
+
+commit="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+[ -x node_modules/.bin/tsx ] || fail "tsx is not installed; run pnpm install"
+receipt "node: $(node --version), $(uname -sm)" >&2
+
+run="$(
+  receipt "hnsw-recall repro start (scaffold: synthetic vectors)"
+  receipt "git HEAD: $commit"
+  out="$(node --import tsx "$HERE/bench.mts" 1000 4000)" || exit 1
+  while IFS= read -r line; do receipt "$line"; done <<<"$out"
+  receipt "hnsw-recall repro complete"
+)" || fail "bench.mts failed"
+printf '%s\n' "$run"
+
+if ! diff -u <(results <"$PINNED") <(results <<<"$run") >&2; then
+  fail "results differ from $PINNED"
+fi
+receipt "results match $PINNED"
