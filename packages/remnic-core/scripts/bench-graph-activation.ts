@@ -625,7 +625,8 @@ for (const [corpus, queries, legacyAdj, indexed] of [
   });
   if (opts.variants.length === 2) {
     const identical = results.fast.filter((result, i) => isDeepStrictEqual(result, results.legacy[i])).length;
-    console.log(`accuracy ${label} results=${results.legacy.length} identical=${identical}`);
+    const total = Math.max(results.legacy.length, results.fast.length);
+    console.log(`accuracy ${label} results=${total} identical=${identical}`);
   }
   printReceipt("results-sha256", (variant) =>
     createHash("sha256")
