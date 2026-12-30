@@ -157,19 +157,38 @@ describe("bench-flag-gate helpers", () => {
       { id: "unavailable", runnerAvailable: false, meta: {} },
     ];
 
-    const items = selectDefaultOffWorkItems(
+    const selection = selectDefaultOffWorkItems(
       entries,
       ["baseline", "real", "local-lab", "openclaw-chain"] as const,
       (runtimeProfile) => runtimeProfile === "local-lab" || runtimeProfile === "openclaw-chain" ? { enabled: true } : {},
     );
 
-    assert.deepEqual(items, [
-      { benchmarkId: "ungated", runtimeProfile: "baseline" },
-      { benchmarkId: "ungated", runtimeProfile: "real" },
-      { benchmarkId: "ungated", runtimeProfile: "local-lab" },
-      { benchmarkId: "ungated", runtimeProfile: "openclaw-chain" },
-      { benchmarkId: "gated", runtimeProfile: "local-lab" },
-      { benchmarkId: "gated", runtimeProfile: "openclaw-chain" },
-    ]);
+    assert.deepEqual(selection, {
+      workItems: [
+        { benchmarkId: "ungated", runtimeProfile: "baseline" },
+        { benchmarkId: "ungated", runtimeProfile: "real" },
+        { benchmarkId: "ungated", runtimeProfile: "local-lab" },
+        { benchmarkId: "ungated", runtimeProfile: "openclaw-chain" },
+        { benchmarkId: "gated", runtimeProfile: "local-lab" },
+        { benchmarkId: "gated", runtimeProfile: "openclaw-chain" },
+      ],
+      profileErrors: [],
+    });
+  });
+
+  it("selectDefaultOffWorkItems isolates a failed profile without dropping valid profiles", () => {
+    const selection = selectDefaultOffWorkItems(
+      [{ id: "ungated", runnerAvailable: true, meta: {} }],
+      ["baseline", "openclaw-chain"] as const,
+      (runtimeProfile) => {
+        if (runtimeProfile === "openclaw-chain") throw new Error("missing OpenClaw config");
+        return {};
+      },
+    );
+
+    assert.deepEqual(selection, {
+      workItems: [{ benchmarkId: "ungated", runtimeProfile: "baseline" }],
+      profileErrors: [{ runtimeProfile: "openclaw-chain", message: "missing OpenClaw config" }],
+    });
   });
 });

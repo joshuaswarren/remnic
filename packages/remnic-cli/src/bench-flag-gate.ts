@@ -121,6 +121,11 @@ export function resolveDefaultOffFlags(
   return { [flag]: remnicConfigFlagOn(benchFlagGateRecord(cliPath), flag) };
 }
 
+export interface DefaultOffWorkItemSelection<TProfile extends string> {
+  workItems: Array<{ benchmarkId: string; runtimeProfile: TProfile }>;
+  profileErrors: Array<{ runtimeProfile: TProfile; message: string }>;
+}
+
 /**
  * Expand runnable package benchmarks into benchmark/profile work items using
  * the gate record for each execution profile. The result stays benchmark-major,
@@ -131,17 +136,32 @@ export function selectDefaultOffWorkItems<TProfile extends string>(
   runtimeProfiles: readonly TProfile[],
   // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
   recordForProfile: (runtimeProfile: TProfile) => Record<string, unknown>,
-): Array<{ benchmarkId: string; runtimeProfile: TProfile }> {
+): DefaultOffWorkItemSelection<TProfile> {
   const runnableEntries = entries.filter((entry) => entry.runnerAvailable);
-  const flagsByProfile = new Map(runtimeProfiles.map((runtimeProfile) => [
-    runtimeProfile,
-    resolveDefaultOffFlagsFor(recordForProfile(runtimeProfile), runnableEntries),
-  ]));
-  return runnableEntries
-    .flatMap((entry) => runtimeProfiles
-      .filter((runtimeProfile) => {
-        const flag = entry.meta.defaultOffFlag;
-        return !flag || flagsByProfile.get(runtimeProfile)?.[flag] === true;
-      })
-      .map((runtimeProfile) => ({ benchmarkId: entry.id, runtimeProfile })));
+  const flagsByProfile = new Map<TProfile, Record<string, boolean>>();
+  const profileErrors: Array<{ runtimeProfile: TProfile; message: string }> = [];
+  for (const runtimeProfile of runtimeProfiles) {
+    try {
+      flagsByProfile.set(
+        runtimeProfile,
+        resolveDefaultOffFlagsFor(recordForProfile(runtimeProfile), runnableEntries),
+      );
+    } catch (error) {
+      profileErrors.push({
+        runtimeProfile,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  const selectableProfiles = runtimeProfiles.filter((runtimeProfile) => flagsByProfile.has(runtimeProfile));
+  return {
+    workItems: runnableEntries
+      .flatMap((entry) => selectableProfiles
+        .filter((runtimeProfile) => {
+          const flag = entry.meta.defaultOffFlag;
+          return !flag || flagsByProfile.get(runtimeProfile)?.[flag] === true;
+        })
+        .map((runtimeProfile) => ({ benchmarkId: entry.id, runtimeProfile }))),
+    profileErrors,
+  };
 }

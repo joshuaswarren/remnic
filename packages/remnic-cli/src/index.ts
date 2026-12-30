@@ -1227,9 +1227,12 @@ const MISSING_BENCH_RUNTIME_HINT =
 async function resolveAllBenchmarkWorkItems(
   parsed: ParsedBenchArgs,
   runtimeProfiles: readonly BenchRuntimeProfile[],
-): Promise<Array<{ benchmarkId: string; runtimeProfile: BenchRuntimeProfile }>> {
+): Promise<{
+  workItems: Array<{ benchmarkId: string; runtimeProfile: BenchRuntimeProfile }>;
+  profileErrors: Array<{ runtimeProfile: BenchRuntimeProfile; message: string }>;
+}> {
   const packageBenchmarks = await loadBenchDefinitionsFromPackage();
-  if (!packageBenchmarks) return [];
+  if (!packageBenchmarks) return { workItems: [], profileErrors: [] };
   return selectDefaultOffWorkItems(packageBenchmarks, runtimeProfiles, (runtimeProfile) =>
     runtimeProfile === "openclaw-chain"
       ? openclawBenchFlagGateRecord(resolveExistingBenchOpenclawConfigPath(parsed.openclawConfigPath))
@@ -10462,9 +10465,12 @@ async function cmdBench(rest: string[]): Promise<void> {
   }
 
   const runtimeProfiles = resolveBenchRunProfiles(parsed);
-  let selectedWorkItems = parsed.all
-    ? await resolveAllBenchmarkWorkItems(parsed, runtimeProfiles)
-    : createBenchWorkItems(parsed.benchmarks, runtimeProfiles);
+  const allSelection = parsed.all ? await resolveAllBenchmarkWorkItems(parsed, runtimeProfiles) : undefined;
+  let selectedWorkItems = allSelection?.workItems ?? createBenchWorkItems(parsed.benchmarks, runtimeProfiles);
+  const selectionProfileErrors = allSelection?.profileErrors ?? [];
+  for (const profileError of selectionProfileErrors) {
+    console.error(`  [ERROR] runtime profile "${profileError.runtimeProfile}" skipped during --all selection: ${profileError.message}`);
+  }
   let selectedBenchmarks = [...new Set(selectedWorkItems.map((item) => item.benchmarkId))];
   if (selectedBenchmarks.length === 0) {
     console.error(
@@ -10612,6 +10618,9 @@ async function cmdBench(rest: string[]): Promise<void> {
   });
   if (failures.size > 0) {
     console.error(`\nFailed benchmarks: ${[...failures].join(", ")}`);
+    process.exitCode = 1;
+  }
+  if (selectionProfileErrors.length > 0) {
     process.exitCode = 1;
   }
 }
