@@ -59,14 +59,14 @@ node scripts/check-watercooler-latency.mjs docs/verification/g19-fuzzy-recall-la
 Expected passing output shape:
 
 ```text
-watercooler latency gate: PASS - p99 <ms> ms over 50 samples (limit 1000 ms, minimum 50 samples)
+watercooler staging gate: PASS - live agent query <ms> ms (<n> adjacent repo member(s)), p99 <ms> ms over 50 samples (limit 1000 ms, minimum 50 samples)
 ```
 
-Gate thresholds:
+Gate thresholds (the gate also validates the live agent smoke — it fails when the plain agent query missed HTTP 200 with verified adjacent-repo records inside 1,000 ms, when no verified discovery or scoped recall passed, or when the report is marked failed):
 
-- **Clean target:** `p99 <= 900 ms` (exits `0`, no warnings).
-- **Warning band:** `900 ms < p99 <= 1000 ms` (exits `0` with a `::warning::` line).
-- **Failure:** `p99 > 1000 ms`, fewer than 50 usable samples, non-consecutive sample indexes, or a missing/malformed report (exits `1`).
+- **Clean target:** `p99 <= 900 ms` and agent query `<= 900 ms` (exits `0`, no warnings).
+- **Warning band:** `900 ms < latency <= 1000 ms` (exits `0` with a `::warning::` line).
+- **Failure:** any latency above 1,000 ms, fewer than 50 usable samples, non-consecutive sample indexes, a failed live agent smoke, or a missing/malformed report (exits `1`).
 
 ## 3. Verification checklist
 
@@ -76,11 +76,12 @@ Confirm every item before treating a run as passed:
 
 - [ ] `pnpm run verify:watercooler-staging --report <path>` exited `0`.
 - [ ] Final summary line prints `watercooler staging: PASS` and the JSON report has `"ok": true` and `"failures": []`.
-- [ ] All 12 local checks report `PASS`: `staging-provisioned`, `seeded-repos-stored`, `distinct-project-namespaces`, `server-restarted-on-corpus`, `search-index-warmed`, `watercooler-recall-ok`, `fuzzy-p50-p95-under-budget`, `agent-recall-adjacent-repo`, `scoped-adjacent-recall`, `adjacent-repo-discovery`, `adjacent-knowledge-records`, and `discovery-verified`.
+- [ ] All 13 local checks report `PASS`: `staging-provisioned`, `seeded-repos-stored`, `distinct-project-namespaces`, `server-restarted-on-corpus`, `search-index-warmed`, `watercooler-recall-ok`, `fuzzy-p50-p95-under-budget`, `agent-recall-adjacent-repo`, `agent-recall-breakthrough-dead-end`, `scoped-adjacent-recall`, `adjacent-repo-discovery`, `adjacent-knowledge-records`, and `discovery-verified`.
 
 ### Adjacent-repo records
 
 - [ ] `agent-recall-adjacent-repo` reports `PASS`: the plain flagless agent query returned HTTP 200 with at least one verified adjacent-repo member (`agentQuery.adjacentMembers >= 1`), `agentQuery.slugs` contains only non-home project keys, and every surfaced record carries a non-empty source repo slug (`member.project`).
+- [ ] `agent-recall-breakthrough-dead-end` reports `PASS`: the plain flagless agent query surfaced at least one breakthrough record tagged `know_fact` and at least one dead-end record tagged `know_fail` (`agentQuery.breakthroughMembers >= 1`, `agentQuery.deadEndMembers >= 1`), each verified against the stored frontmatter tags read back through the memory endpoint.
 - [ ] `adjacent-repo-discovery` reports `PASS`: at least one verified pattern crosses the home repo boundary (`discoveries[].verified === true`).
 - [ ] `adjacent-knowledge-records` reports `PASS` (local default query): `forge-web` surfaces its `know_fact` record labelled `"Verified fact"` and `forge-docs` surfaces its `know_fail` record labelled `"Ruled out"`, with no swapped labels or labels on plain-fact repos.
 - [ ] `scoped-adjacent-recall` reports `PASS`: all 3 seeded repo scopes × 3 seeded queries meet the adjacent-repo member target, and `scopedRecall.foundAdjacentSlugs` includes all seeded repos (`forge-api`, `forge-docs`, `forge-web`).
@@ -139,3 +140,19 @@ Confirm the output ends with `PASS  live cross-repo watercooler recall`, `50/50`
 | `adjacent-knowledge-records` fails | Seeded `know_fact` / `know_fail` labels missing, swapped, or emitted on a plain fact. | Re-run with `--keep` and inspect the seeded markdown files under the staged `memory/namespaces/` directory. |
 | `fuzzy-p50-p95-under-budget` or `check-watercooler-latency.mjs` fails on latency | One or more of the 50 samples exceeded 1,000 ms (at 50 samples, nearest-rank p99 equals the slowest sample) or returned `discoveries: 0`. | Inspect `latencyMs.samples` in the `--report` JSON to see which phrasing spiked or missed, and check host CPU contention. |
 | `no-flag-no-field` fails in external mode | Target server has `watercoolerRecallEnabled: true` enabled globally. | Expected on deployments wired for automatic watercooler recall; the opt-out assertion targets servers using per-call `watercooler: true`. |
+
+## 7. Staging CI receipt
+
+The `ci/staging` workflow job runs both G19 smokes — the adjacent breakthrough/dead-end tag smoke and the live-agent watercooler smoke — plus the 1 s latency gate in a single step, then posts the combined pass/fail receipt into this runbook: the block between the markers below is replaced on every run. The same receipt goes to the run summary and to the `g19-watercooler-staging-receipt` artifact (receipt JSON, receipt markdown, and the updated runbook). A run that fails either smoke, the latency gate, or the report check still posts a FAIL receipt.
+
+To post a receipt after a local run:
+
+```bash
+node scripts/post-watercooler-staging-receipt.mjs docs/verification/g19-fuzzy-recall-latency.json
+```
+
+The poster recomputes the combined gate from the raw report (same evaluator as `staging-watercooler-latency-gate`) and exits nonzero when it fails, so local wrappers can treat it as a gate.
+
+<!-- g19-watercooler-staging-receipt:start -->
+_Placeholder — the `ci/staging` job replaces this block with the combined pass/fail receipt on every run. The latest committed evidence is the [2026-12-30 reference receipt](./2026-12-30-watercooler-agent-smoke-receipt.md)._
+<!-- g19-watercooler-staging-receipt:end -->
