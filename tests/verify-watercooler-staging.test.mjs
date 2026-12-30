@@ -400,10 +400,10 @@ test("the CI staging job writes the G19 verification artifact", async () => {
   assert.ok(workflow.includes("types: [opened, synchronize, reopened, ready_for_review]"), "ready draft PRs run the job");
   assert.ok(workflow.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"), "main-push runs are never cancelled");
   assert.ok(
-    workflow.includes(`pnpm run verify:watercooler-staging --report ${G19_VERIFICATION_ARTIFACT_PATH}`),
-    "the job passes the G19 verification path to the staging harness without an extra argument separator"
+    workflow.includes("run: scripts/live-cross-repo-watercooler.sh"),
+    "the job runs the live smoke wrapper, which passes the G19 verification path to the staging harness"
   );
-  assert.ok(workflow.includes(`path: ${G19_VERIFICATION_ARTIFACT_PATH}`), "the job uploads that exact artifact");
+  assert.ok(workflow.includes(G19_VERIFICATION_ARTIFACT_PATH), "the job uploads that exact artifact");
 });
 
 // ---------------------------------------------------------------------------

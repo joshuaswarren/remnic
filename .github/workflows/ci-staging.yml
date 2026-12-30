@@ -39,17 +39,17 @@ jobs:
       - name: Rebuild native modules
         run: pnpm rebuild better-sqlite3
 
-      - name: Record 50 consecutive fuzzy watercooler recalls
-        run: |
-          mkdir -p docs/verification
-          pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json
+      - name: Run the live cross-repo watercooler smoke
+        run: scripts/live-cross-repo-watercooler.sh
 
-      - name: Upload G19 verification artifact
+      - name: Upload G19 verification artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: g19-fuzzy-recall-latency-staging
-          path: docs/verification/g19-fuzzy-recall-latency.json
+          path: |
+            docs/verification/g19-fuzzy-recall-latency.json
+            docs/verification/live-cross-repo-watercooler-receipt.json
           if-no-files-found: error
           retention-days: 30
 

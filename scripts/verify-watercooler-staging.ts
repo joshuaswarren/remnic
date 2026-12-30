@@ -811,6 +811,8 @@ export interface WatercoolerStagingReport {
   generatedAt: string;
   ok: boolean;
   mode: "local" | "external";
+  /** Namespace the recall treats as home; live-smoke receipts use it to prove a discovery crossed repo scopes. */
+  homeNamespace: string | null;
   repos: string[];
   /** The seeded repos with the fields the knowledge-label binder needs. */
   seededRepos: readonly { slug: string; namespace?: string; sharedMemory: string }[];
@@ -1113,8 +1115,8 @@ export async function runWatercoolerStagingVerification(
         [
           `plain agent query (no watercooler flag) answered HTTP ${plain.status} in ${plain.elapsedMs.toFixed(1)} ms`,
           adjacent.length > 0
-            ? `with ${adjacent.length} verified adjacent-repo member(s) from ${slugs.join(", ")}`
-            : "with no verified adjacent-repo member",
+            ? ` with ${adjacent.length} verified adjacent-repo member(s) from ${slugs.join(", ")}`
+            : " with no verified adjacent-repo member",
           slugless.length > 0
             ? `; ${slugless.length} surfaced record(s) carried no source repo slug`
             : "; every surfaced record carries its source repo slug",
@@ -1215,6 +1217,7 @@ export async function runWatercoolerStagingVerification(
       generatedAt: new Date().toISOString(),
       ok: failures.length === 0,
       mode: external ? "external" : "local",
+      homeNamespace: homeNamespace ?? null,
       repos: repos.map((repo) => repo.slug),
       seededRepos: repos.map(({ slug, namespace, sharedMemory }) => ({ slug, namespace, sharedMemory })),
       seededMemories: repos.reduce((count, repo) => count + repo.memoryIds.length, 0),
