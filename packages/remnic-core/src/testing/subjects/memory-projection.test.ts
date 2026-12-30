@@ -14,6 +14,11 @@ import os from "node:os";
 import { rebuildMemoryProjection } from "../../maintenance/rebuild-memory-projection.js";
 import { readProjectionRebuiltAt } from "../../maintenance/projection-support.js";
 import {
+  closeRecallFtsPlans,
+  searchRecallFtsPaths,
+} from "../../orchestration/recall-fts-plan.js";
+import { parseRecallSearchQuery } from "../../recall-tokenization.js";
+import {
   type LifecycleSubject,
   type MatrixRow,
   runLifecycleMatrix,
@@ -68,9 +73,14 @@ const subject: LifecycleSubject<MemoryProjectionState> = {
     const rebuiltAt = readProjectionRebuiltAt(state.memoryDir);
     assert.ok(rebuiltAt, "rebuiltAt meta written by the rebuild");
     assert.ok(Number.isFinite(Date.parse(rebuiltAt)), "rebuiltAt parses as a timestamp");
+    const query = parseRecallSearchQuery("matrix fixture memory");
+    const first = searchRecallFtsPaths(state.memoryDir, query, 10);
+    assert.equal(first?.length, 1, "new projection is searchable");
+    assert.deepEqual(searchRecallFtsPaths(state.memoryDir, query, 10), first, "cached FTS parity");
   },
 
   async teardown(state): Promise<void> {
+    closeRecallFtsPlans(state.memoryDir);
     await rm(state.memoryDir, { recursive: true, force: true });
   },
 };

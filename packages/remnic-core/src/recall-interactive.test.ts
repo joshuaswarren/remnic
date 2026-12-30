@@ -10,7 +10,7 @@ import { EngramAccessService, type EngramAccessRecallResponse } from "./access-s
 import { parseConfig } from "./config.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
 import { getMemoryProjectionPath, initializeMemoryProjectionDb } from "./memory-projection-store.js";
-import { searchProjection } from "./orchestration/recall-interactive.js";
+import { closeRecallFtsPlans, searchRecallFtsPaths } from "./orchestration/recall-fts-plan.js";
 import { Orchestrator } from "./orchestrator.js";
 import { ensureRecallFtsProjection } from "./recall-fts-projection.js";
 import { parseRecallSearchQuery } from "./recall-tokenization.js";
@@ -174,6 +174,7 @@ test(`HTTP recall uses the FTS5 projection and does not wait for an exclusive lo
   const indexed = await recall("Citrine");
   assert.deepEqual(indexed.result.memoryIds, [id]);
   assert.ok(indexed.result.sourcesUsed.includes("local_fts5"));
+  closeRecallFtsPlans(memoryDir);
   const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
   try {
     assert.equal(writer.pragma(`journal_mode = ${mode}`, { simple: true }), mode);
@@ -274,12 +275,12 @@ test("FTS recall keeps phrase priority and validates each candidate under a syml
   const query = parseRecallSearchQuery('"launch checklist" ballast');
   const [phrase, prose, alias, missing] = ["facts/phrase.md", "facts/prose.md", "linked/prose.md", "facts/missing.md"]
     .map(relative => path.join(memoryDir, relative));
-  assert.deepEqual(searchProjection(memoryDir, query), [phrase, prose, alias, missing]);
+  assert.deepEqual(searchRecallFtsPaths(memoryDir, query, 48), [phrase, prose, alias, missing]);
 
   await writeFile(path.join(outside, "prose.md"), "outside");
   await unlink(linkedFolder);
   await symlink(outside, linkedFolder);
-  assert.deepEqual(searchProjection(memoryDir, query), [phrase, prose, missing]);
+  assert.deepEqual(searchRecallFtsPaths(memoryDir, query, 48), [phrase, prose, missing]);
 });
 
 test("a legacy projection without recall_fts still returns real memories", async (t) => {

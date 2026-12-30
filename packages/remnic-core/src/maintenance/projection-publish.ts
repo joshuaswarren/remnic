@@ -15,6 +15,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { log } from "../logger.js";
+import { closeRecallFtsPlanForPath } from "../orchestration/recall-fts-plan.js";
 import {
   applyProjectionRowChanges,
   isNewerProjectionLive,
@@ -177,6 +178,9 @@ async function tryPublish(
     try {
       // In WAL mode readers and the publish do not wait for each other. SQLite cannot change the page size there.
       samePageSize = live.pragma("page_size", { simple: true }) === staged.pragma("page_size", { simple: true });
+      // Leaving WAL needs every other connection to the file closed — the
+      // recall FTS plan cache can hold an idle reader open between recalls.
+      if (!samePageSize) closeRecallFtsPlanForPath(livePath);
       live.pragma(`journal_mode = ${samePageSize ? "WAL" : "DELETE"}`);
     } catch (err) {
       if (!damagedSchema.safeParse(err).success) throw err;
