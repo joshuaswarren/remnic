@@ -319,6 +319,18 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
     adjacentKnowledgeRecordProblems(report.seededRepos, report.discoveries.flatMap((discovery) => discovery.members)),
     []
   );
+  // G19 done-when: a plain agent query — no watercooler flag — surfaces an
+  // adjacent-repo record inside the 1 s budget, with the source repo slug on
+  // every surfaced record.
+  assert.equal(report.checks.find((check) => check.name === "agent-recall-adjacent-repo")?.passed, true);
+  assert.ok(report.agentQuery, "the wired-path evidence is in the report");
+  assert.equal(report.agentQuery.status, 200);
+  assert.ok(report.agentQuery.ms < LATENCY_BUDGET_MS, `${report.agentQuery.ms} ms is inside the budget`);
+  assert.ok(report.agentQuery.adjacentMembers > 0, "at least one adjacent-repo record");
+  assert.ok(report.agentQuery.slugs.length > 0, "source repo slugs surfaced");
+  for (const slug of report.agentQuery.slugs) {
+    assert.match(slug, /project-origin-/, `${slug} is the source repo slug`);
+  }
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.p95 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.slowest < LATENCY_BUDGET_MS);

@@ -27,7 +27,8 @@ import {
 import { EngramAccessInputError, type EngramAccessService, type EngramAccessBriefingRequest } from "./access-service.js";
 import { CONTINUITY_LOOP_CADENCES, CONTINUITY_LOOP_STATUSES } from "./identity-continuity.js";
 import { applyRecallFraming } from "./recall-framing.js";
-import { runWatercoolerDiscovery } from "./watercooler-recall.js";
+import { runWatercoolerDiscovery, WATERCOOLER_TIMEOUT_MS } from "./watercooler-recall.js";
+import { resolveClientDeadlineAtMs } from "./recall-qos.js";
 import { capabilityAllowsOp, enforceNamespaceAllowList, tokenCapabilityStore } from "./access-token-capabilities.js";
 import { projectTagProjectId } from "./coding/coding-namespace.js";
 import {
@@ -135,6 +136,9 @@ defineOperation({
   description: "Semantic recall.",
   schema: z.preprocess((data) => stripNullsExcept(data, ["codingContext"]), recallRequestSchema) as unknown as z.ZodType<RecallRequest>,
   handler: async (input, ctx) => {
+    // Resolve the caller's absolute recall deadline before the service call so
+    // the discovery below cannot outlive the budget the recall already spent.
+    const deadlineAtMs = resolveClientDeadlineAtMs(input.deadlineMs, Date.now());
     const result = await ctx.service.recall({
       ...input,
       authenticatedPrincipal: ctx.authenticatedPrincipal,
@@ -148,16 +152,24 @@ defineOperation({
     // ride in another caller's response.
     // A service may answer without `results` (stubs, older builds).
     const recalled = result.results ?? [];
-    const watercooler = await runWatercoolerDiscovery({
-      requested: input.watercooler,
-      query: result.query,
-      authenticatedPrincipal: ctx.authenticatedPrincipal,
-      searchAllowed: capabilityAllowsOp(tokenCapabilityStore.getStore(), "memory_search"),
-      homeNamespaces: [result.namespace, ...recalled.map((memory) => memory.namespace)],
-      homePaths: recalled.map((memory) => memory.path),
-      homeTexts: recalled.map((memory) => memory.content || memory.preview),
-      search: (request) => ctx.service.memorySearch(request),
-    });
+    const remainingMs = deadlineAtMs === null ? undefined : deadlineAtMs - Date.now();
+    // An expired deadline gets the degraded recall as-is; a live one bounds
+    // the discovery search to what is left of the caller's budget.
+    const watercooler =
+      remainingMs !== undefined && remainingMs <= 0
+        ? undefined
+        : await runWatercoolerDiscovery({
+            // Per-call opt-in (G27) OR the deployment-wide wiring (G19).
+            requested: input.watercooler === true || ctx.service.configRef?.watercoolerRecallEnabled === true,
+            query: result.query,
+            authenticatedPrincipal: ctx.authenticatedPrincipal,
+            searchAllowed: capabilityAllowsOp(tokenCapabilityStore.getStore(), "memory_search"),
+            homeNamespaces: [result.namespace, ...recalled.map((memory) => memory.namespace)],
+            homePaths: recalled.map((memory) => memory.path),
+            homeTexts: recalled.map((memory) => memory.content || memory.preview),
+            search: (request) => ctx.service.memorySearch(request),
+            timeoutMs: remainingMs === undefined ? undefined : Math.min(WATERCOOLER_TIMEOUT_MS, remainingMs),
+          });
     return { result: watercooler ? { ...result, watercooler } : result };
   },
 });

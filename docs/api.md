@@ -197,7 +197,7 @@ Limits: the holdout applies to `POST /engram/v1/recall` and `remnic_recall`, not
 
 #### Watercooler
 
-Off unless the recall sends `watercooler: true`. With it, the response also has a `watercooler` field listing patterns that recur across projects: memories of other projects that say nearly the same thing as each other, or as a memory this recall returned. `context`, `results` and `memoryIds` are the same as without the flag.
+Off unless the recall sends `watercooler: true` or the server sets the `watercoolerRecallEnabled` config flag, which wires it into every agent recall (G19). With it, the response also has a `watercooler` field listing patterns that recur across projects: memories of other projects that say nearly the same thing as each other, or as a memory this recall returned. `context`, `results` and `memoryIds` are the same as without the flag.
 
 The other projects are read with the caller's own `memory_search` at `scope: "all"`, so it returns only what the caller could already search, and a token that may not call `memory_search` gets none. The patterns are computed for each request under that request's own token: they are not part of the recall that concurrent identical callers share, not stored for idempotent replay, and not served from the HTTP recall response cache. If the search cannot run or takes longer than 3 seconds, `watercooler.unavailable` says why and the recall is returned as usual.
 
