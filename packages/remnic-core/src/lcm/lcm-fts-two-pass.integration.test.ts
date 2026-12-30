@@ -162,3 +162,49 @@ test("exact-session top hits preserve SQLite rank, tie cutoff, and payloads", (t
   assert.deepEqual(archive.search("status", limit, "missing-session"), []);
   assert.deepEqual(archive.searchWithContent("status", limit, "missing-session"), []);
 });
+
+test("prefix top hits preserve both BM25 passes, snippets and tie cutoff across long sessions", (t) => {
+  const db = openBetterSqlite3(":memory:");
+  t.after(() => db.close());
+  applyLcmSchema(db);
+  const archive = new LcmArchive(db);
+  const prefix = "chat_%\\";
+  const limit = 6;
+  const turns = Array.from({ length: 4096 }, (_, i) => ({
+    turnIndex: 4096 - i,
+    role: "user",
+    content: "status the",
+  }));
+  archive.appendMessages("chat_elsewhere\\a", turns);
+  archive.appendMessages(`${prefix}a`, turns);
+  archive.appendMessage(`${prefix}b`, 7, "assistant", "status status status comet");
+  archive.appendMessage(`${prefix}b`, 7, "user", "comet");
+  archive.appendMessage("chat-%\\b", 0, "user", "comet comet");
+
+  // Original rank-ordered FTS cursor, with the literal prefix escaped independently.
+  const reference = db.prepare<[string, string, number], FirstPassRow & { role: string; snippet: string }>(`
+    SELECT m.id, m.turn_index, m.role, m.content, m.session_id, rank,
+           snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) AS snippet
+    FROM lcm_messages_fts f
+    JOIN lcm_messages m ON m.id = f.rowid
+    WHERE lcm_messages_fts MATCH ? AND m.session_id LIKE ? ESCAPE '\\'
+    ORDER BY rank LIMIT ?
+  `);
+  const pattern = "chat\\_\\%\\\\%";
+  const expected = mergeTwoPassRankedResults(
+    reference.all('"status"', pattern, limit), reference.all('"comet"', pattern, limit), limit,
+  );
+  assert.deepEqual(expected.map((r) => r.turn_index), [7, 7, 4092, 4093, 4094, 4095]);
+  assert.deepEqual(
+    archive.search("status", limit, undefined, prefix),
+    expected.map(({ turn_index, role, snippet, session_id, rank }) => ({
+      turn_index, role, snippet, session_id, score: -rank,
+    })),
+  );
+  assert.deepEqual(
+    archive.searchWithContent("status", limit, undefined, 1000, prefix),
+    expected.map(({ id, turn_index, role, content, session_id, rank }) => ({
+      id, turn_index, role, content, session_id, score: -rank,
+    })),
+  );
+});
