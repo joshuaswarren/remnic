@@ -5,7 +5,7 @@
 # Usage: ./scripts/repro-teardown-5-hnsw-recall.sh [--corpus=0|1|2|all]   (after pnpm install)
 #
 #   no flag    skips, so checks that run every teardown script do not download
-#   --corpus   downloads that corpus (412 MB each), checks its SHA-256, reruns the
+#   --corpus   downloads that corpus (413 MB each), checks its SHA-256, reruns the
 #              ablation and fails unless every count is within tolerance of the pin
 #
 # Downloads are kept in $REMNIC_TEARDOWN_CACHE (default: a directory under $TMPDIR).
@@ -78,7 +78,7 @@ esac
 receipt "teardown #5 repro start"
 receipt "node: $(node --version), $(uname -sm)" >&2
 if [ "${#corpora[@]}" -eq 0 ]; then
-  receipt "SKIP real embeddings: pass --corpus=0, 1, 2 or all (412 MB each)"
+  receipt "SKIP real embeddings: pass --corpus=0, 1, 2 or all (413 MB each)"
 else
   for corpus in "${corpora[@]}"; do run_corpus "$corpus"; done
 fi

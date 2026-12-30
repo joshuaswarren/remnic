@@ -184,7 +184,7 @@ count drifts too far from [`real-embeddings.receipts.log`](real-embeddings.recei
 count out of a total, such as 3,988/4,000, may move by 0.5% of the total, here 20. Any other
 count may move by 0.5% of its pinned value. A drift of 1 always passes.
 [CI runs all three](https://github.com/joshuaswarren/remnic/actions/workflows/teardown-hnsw-recall.yml)
-when the index, the scorer or this experiment changes.
+when the index, the scorer, a locked dependency or this experiment changes.
 
 To try other settings on a downloaded file, change one flag at a time:
 

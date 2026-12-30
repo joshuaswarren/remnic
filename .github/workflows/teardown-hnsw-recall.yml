@@ -11,6 +11,7 @@ on:
       - 'docs/teardowns/hnsw-recall/**'
       - 'packages/remnic-core/src/embedding-cosine.ts'
       - 'packages/remnic-core/src/hnsw-index.ts'
+      - 'pnpm-lock.yaml'
       - 'scripts/repro-teardown-5-hnsw-recall.sh'
   push:
     branches: [main]
