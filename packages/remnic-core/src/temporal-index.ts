@@ -21,6 +21,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { optionalString } from "./store-contract.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -120,6 +121,7 @@ type IndexLoadResult<T> =
   | { kind: "invalid" };
 
 const parsedIndexCache = new Map<string, CachedIndex<unknown>>();
+const chronologyBySnapshot = new WeakMap<TemporalIndex, TemporalIndexEvent[]>();
 const writeChains = new Map<string, Promise<void>>();
 // Operation-level serialization keyed by memoryDir (issue #1911, Codex Medium):
 // a single logical index mutation touches TWO files (temporal + tag), each with
@@ -1106,10 +1108,8 @@ export async function queryByDateRangeAsync(
 }
 
 /**
- * Return the persisted event-time rows as one deterministic cross-session
- * chronology. Equal event times are ordered by observation time, then path.
- * Returns `null` when the index is missing, corrupt, or from an older schema;
- * callers can then fail open to the pre-index recall path.
+ * Query the snapshot's chronology, sorted by event time, observation time,
+ * then path. An unavailable index returns null so recall can fall back.
  */
 export async function queryTemporalTimelineAsync(
   memoryDir: string,
@@ -1122,8 +1122,12 @@ export async function queryTemporalTimelineAsync(
       hasCurrentTemporalIndexSchema,
     );
     if (loaded.kind !== "ok" || !loaded.currentSchema) return null;
+    const requestedLimit = options.limit !== undefined && Number.isFinite(options.limit)
+      ? Math.max(0, Math.floor(options.limit))
+      : Infinity;
+    if (requestedLimit === 0) return [];
     const index = loaded.index;
-    const chronology = Object.values(index.events)
+    const chronology = chronologyBySnapshot.get(index) ?? Object.values(index.events)
       .filter((event) =>
         typeof event?.path === "string" &&
         event.path.length > 0 &&
@@ -1132,55 +1136,50 @@ export async function queryTemporalTimelineAsync(
       .map((event) => ({
         path: event.path,
         eventAt: normalizedIsoTimestamp(event.eventAt)!,
-        ...(normalizedIsoTimestamp(event.observedAt)
-          ? { observedAt: normalizedIsoTimestamp(event.observedAt) }
-          : {}),
-        ...(typeof event.sessionKey === "string" && event.sessionKey.trim().length > 0
-          ? { sessionKey: event.sessionKey.trim() }
-          : {}),
-        ...(normalizedIsoTimestamp(event.validUntil)
-          ? { validUntil: normalizedIsoTimestamp(event.validUntil) }
-          : {}),
+        observedAt: normalizedIsoTimestamp(event.observedAt),
+        sessionKey: optionalString(event.sessionKey),
+        validUntil: normalizedIsoTimestamp(event.validUntil),
         ...(Array.isArray(event.searchTokenHashes)
           ? { searchTokenHashes: event.searchTokenHashes.filter((hash) => typeof hash === "string") }
           : {}),
       }))
       .sort(compareTemporalIndexEvents);
-    const requestedLimit = typeof options.limit === "number" && Number.isFinite(options.limit)
-      ? Math.max(0, Math.floor(options.limit))
-      : chronology.length;
-    if (requestedLimit === 0) return [];
-    if (chronology.length <= requestedLimit) return chronology;
+    chronologyBySnapshot.set(index, chronology);
+    if (chronology.length <= requestedLimit) return copyTimelineEvents(chronology);
 
     const queryHashes = new Set(temporalSearchTokenHashes(options.query));
-    const scored = chronology.map((event) => ({
-      event,
-      score: (event.searchTokenHashes ?? []).reduce(
-        (sum, hash) => sum + (queryHashes.has(hash) ? 1 : 0),
-        0,
-      ),
-    }));
-    if (scored.some(({ score }) => score > 0)) {
-      return scored
-        .filter(({ score }) => score > 0)
-        .sort((left, right) => right.score - left.score || compareTemporalIndexEvents(left.event, right.event))
-        .slice(0, requestedLimit)
-        .map(({ event }) => event)
-        .sort(compareTemporalIndexEvents);
+    const scored: Array<{ event: TemporalIndexEvent; score: number }> = [];
+    for (const event of chronology) {
+      if (!event.searchTokenHashes) continue;
+      let score = 0;
+      for (const hash of event.searchTokenHashes) {
+        if (queryHashes.has(hash)) score += 1;
+      }
+      if (score > 0) scored.push({ event, score });
+    }
+    if (scored.length > 0) {
+      scored.sort((left, right) => right.score - left.score);
+      const selected = scored.slice(0, requestedLimit).map(({ event }) => event);
+      return copyTimelineEvents(selected.sort(compareTemporalIndexEvents));
     }
 
-    // No lexical match (legacy rows or generic "first/last" query): retain
-    // both chronology edges so earliest and latest questions remain answerable.
     const earlyCount = Math.ceil(requestedLimit / 2);
-    const lateCount = requestedLimit - earlyCount;
-    const selected = [
-      ...chronology.slice(0, earlyCount),
-      ...(lateCount > 0 ? chronology.slice(-lateCount) : []),
-    ];
-    return selected.sort(compareTemporalIndexEvents);
+    const lateStart = chronology.length - requestedLimit + earlyCount;
+    return copyTimelineEvents(chronology.slice(0, earlyCount).concat(chronology.slice(lateStart)));
   } catch {
     return null;
   }
+}
+
+function copyTimelineEvents(events: TemporalIndexEvent[]): TemporalIndexEvent[] {
+  return events.map(({ path, eventAt, observedAt, sessionKey, validUntil, searchTokenHashes }) => {
+    const event: TemporalIndexEvent = { path, eventAt };
+    if (observedAt) event.observedAt = observedAt;
+    if (sessionKey) event.sessionKey = sessionKey;
+    if (validUntil) event.validUntil = validUntil;
+    if (searchTokenHashes) event.searchTokenHashes = searchTokenHashes.slice();
+    return event;
+  });
 }
 
 /**

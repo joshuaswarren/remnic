@@ -33,6 +33,7 @@ import { resolveCategory } from "./taxonomy/resolver.js";
 import { normalizeRecallTokens } from "./recall-tokenization.js";
 import { throwIfAborted } from "./abort-error.js";
 import {
+  getSearchableTokenCacheGeneration,
   isDirectAnswerEligible,
   type DirectAnswerCandidate,
   type DirectAnswerConfig,
@@ -102,6 +103,10 @@ export async function tryDirectAnswer(
   input: DirectAnswerWiringInput,
 ): Promise<DirectAnswerResult> {
   const { query, namespace, config, enabled, sources, queryEntityRefs, abortSignal } = input;
+  // Captured before any await: if the store locks while the candidate reads
+  // below are in flight, the token cache is cleared and bumped, and the
+  // eligibility pass must not re-retain this recall's pre-lock plaintext.
+  const tokenCacheGeneration = getSearchableTokenCacheGeneration();
 
   const eligibilityConfig: DirectAnswerConfig = {
     enabled,
@@ -185,5 +190,6 @@ export async function tryDirectAnswer(
     candidates,
     config: eligibilityConfig,
     queryEntityRefs,
+    tokenCacheGeneration,
   });
 }

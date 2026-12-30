@@ -4,7 +4,7 @@ import { type CapabilitySet, resolveIndexingCapabilities, resolveQmdCapabilities
 import { log } from "../logger.js";
 import { openProjectionReadonly } from "../memory-projection-store.js";
 import { createProjectedPathResolver } from "../projected-memory-path.js";
-import { buildQmdRecallCacheKey, getCachedQmdRecall, setCachedQmdRecall } from "../qmd-recall-cache.js";
+import { buildQmdRecallCacheKey, getCachedQmdRecall, getHotQuery, setCachedQmdRecall, setHotQuery } from "../qmd-recall-cache.js";
 import { emitRecallTiming } from "../recall-attempt-timing.js";
 import {
   compactRecallContextFromBuckets, decideRecallContextComposition, notifyContextComposition,
@@ -13,6 +13,7 @@ import { createEnrichmentAbortHandle } from "../recall-enrichment-promise.js";
 import { MEMORY_ID_PATTERN } from "../recall-handles.js";
 import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.js";
 import { parseRecallSearchQuery, type RecallSearchQuery, scoreRecallSearchText } from "../recall-tokenization.js";
+import type { BetterSqlite3Database } from "../runtime/better-sqlite.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { QmdSearchResult, RecallPlanMode } from "../types.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
@@ -107,6 +108,35 @@ async function projectedPaths(dir: string, query: RecallSearchQuery, signal: Abo
   return paths ?? [];
 }
 
+function projectedRelatives(db: BetterSqlite3Database, dir: string, query: RecallSearchQuery) {
+  const build = db.prepare<[], { value: string }>("SELECT value FROM meta WHERE key='rebuiltAt'").get();
+  const key = build && JSON.stringify(["fts", dir, build.value]);
+  const ids = key && getHotQuery<string[]>(key);
+  if (ids) {
+    // Recheck policy and paths inside this read transaction, never replay snippets.
+    return db.prepare<[string], { path_rel: string }>(`
+      SELECT m.path_rel FROM json_each(?) hits JOIN memory_current m ON m.memory_id = hits.value
+      WHERE m.path_valid = 1 AND m.private_record = 0 ORDER BY hits.key
+    `).all(JSON.stringify(ids));
+  }
+  const search = db.prepare<[string, number], { memory_id: string; path_rel: string }>(`
+    SELECT m.memory_id, m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
+    WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 LIMIT ?
+  `);
+  const quote = (text: string) => `"${text.replaceAll('"', '""')}"`;
+  const groups = query.termGroups.map(group => `(${group.map(quote).join(" OR ")})`);
+  // Quoted phrases go to FTS verbatim and come first; prose terms still widen the set.
+  const rows = query.phrases.length
+    ? search.all(query.phrases.map(quote).join(" OR "), MAX_LOCAL_CANDIDATES) : [];
+  if (groups.length) {
+    let matches = search.all(groups.join(" AND "), MAX_LOCAL_CANDIDATES);
+    if (!matches.length && groups.length > 1) matches = search.all(groups.join(" OR "), MAX_LOCAL_CANDIDATES);
+    rows.push(...matches);
+  }
+  if (key) setHotQuery(key, rows.map(row => row.memory_id));
+  return rows;
+}
+
 /** Null when another connection has the projection locked. Every other failure is an empty result. */
 export function searchProjection(dir: string, query: RecallSearchQuery): string[] | null {
   const db = openProjectionReadonly(dir);
@@ -119,20 +149,7 @@ export function searchProjection(dir: string, query: RecallSearchQuery): string[
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_fts'")
       .get();
     if (!hasFts) return [];
-    const search = db.prepare<[string, number], { path_rel: string }>(`
-      SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
-      WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 LIMIT ?
-    `);
-    const quote = (text: string) => `"${text.replaceAll('"', '""')}"`;
-    const groups = query.termGroups.map(group => `(${group.map(quote).join(" OR ")})`);
-    // Quoted phrases go to FTS verbatim and come first; prose terms still widen the set.
-    const rows = query.phrases.length
-      ? search.all(query.phrases.map(quote).join(" OR "), MAX_LOCAL_CANDIDATES) : [];
-    if (groups.length) {
-      let matches = search.all(groups.join(" AND "), MAX_LOCAL_CANDIDATES);
-      if (!matches.length && groups.length > 1) matches = search.all(groups.join(" OR "), MAX_LOCAL_CANDIDATES);
-      rows.push(...matches);
-    }
+    const rows = projectedRelatives(db, dir, query);
     if (rows.length === 0) return [];
     const resolvePath = createProjectedPathResolver(dir);
     return [...new Set(rows.map(row => row.path_rel))].slice(0, MAX_LOCAL_CANDIDATES)

@@ -12,6 +12,8 @@ import type { BufferEntryState, BufferState, BufferTurn } from "../types.js";
 export interface BufferFileIo {
   read(filePath: string): Promise<string>;
   write(filePath: string, content: string): Promise<void>;
+  /** Write a private replacement that will decrypt at its final path after rename. */
+  stage?(filePath: string, content: string, finalPath: string): Promise<void>;
   /** Durable append (drain-claim inboxes). Implementations must persist
    * `content` before resolving; a whole-file read+concat+write rewrite is
    * acceptable — inbox files stay small between drainer compactions. */

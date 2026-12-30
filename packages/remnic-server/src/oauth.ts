@@ -19,15 +19,15 @@
  * This module contributes only the Remnic-specific pieces:
  *
  *  - config parsing (`server.oauth` block + `REMNIC_OAUTH_*` env overrides),
- *  - the static single-client store (Remnic pre-registers ChatGPT; the
- *    operator pastes the same client id/secret into ChatGPT's app UI),
+ *  - the configured static client and a durable RFC 7591 registry for
+ *    public and confidential app connectors,
  *  - the pending-approval interaction: `/authorize` renders a page that
  *    instructs the operator to run `remnic oauth approve <ref>` locally;
  *    the page polls with a per-transaction secret and redirects to the
  *    ChatGPT callback once the operator approves,
  *  - operator-only pending/approve/deny endpoints (gated by the core
  *    bearer authorization passed in from the access server), and
- *  - access-token minting into the Remnic token store.
+ *  - access/refresh-token minting and rotation in the durable Remnic token store.
  *
  * Security model (do not weaken):
  *  - The approval page NEVER asks for credentials. Approval happens
@@ -38,8 +38,11 @@
  *    anything by itself.
  *  - Authorization codes are 128-bit, single-use, TTL-capped at 120 s,
  *    and bound to client_id + redirect_uri + PKCE challenge + resource.
- *  - Redirect URIs are validated by the SDK against the exact
- *    pre-registered allowlist (`server.oauth.redirectUris`); an empty
+ *  - Refresh tokens are 256-bit, rotated on every use, persisted only in
+ *    the operator-owned token store, and never accepted as MCP bearer tokens.
+ *  - Dynamic clients can only register HTTPS callbacks from the configured
+ *    allowlist. The SDK checks exact membership for each client at
+ *    authorization time (`server.oauth.redirectUris`); an empty
  *    allowlist refuses every authorization (setup mode: discovery works,
  *    authorization does not).
  *  - Secret comparisons go through SHA-256 digests + `timingSafeEqual`,
@@ -51,26 +54,28 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import express, { type Express, type Request, type Response } from "express";
 import { rateLimit } from "express-rate-limit";
 import { authorizationHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/authorize.js";
+import { clientRegistrationHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/register.js";
 import { isLoopbackHost } from "@remnic/core/runtime/http-transport.js";
 import { tokenHandler } from "@modelcontextprotocol/sdk/server/auth/handlers/token.js";
 import { createOAuthMetadata, mcpAuthMetadataRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import {
   InvalidGrantError,
   InvalidTokenError,
-  ServerError,
-  UnsupportedGrantTypeError,
+  TemporarilyUnavailableError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprotocol/sdk/server/auth/provider.js";
-import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
-import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { OAuthErrorResponseSchema, type OAuthClientInformationFull, type OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   buildTokenEntry,
   commitTokenEntry,
+  rotateRefreshToken,
+  type TokenEntry,
   getAllValidTokensCached,
   log,
   OAUTH_APP_CONNECTOR_PREFIX,
 } from "@remnic/core";
+import { createOAuthClientsStore, type OAuthClientsStore } from "./oauth-clients.js";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -372,6 +377,10 @@ function timingSafeStringEqual(a: string, b: string): boolean {
 
 function randomHex(bytes: number): string {
   return randomBytes(bytes).toString("hex");
+}
+
+function newOAuthRefreshToken(): string {
+  return `remnic_rt_${randomBytes(32).toString("base64url")}`;
 }
 
 /**
@@ -730,7 +739,7 @@ Open a terminal on the Remnic host and run:</p>
 // ── Provider (SDK OAuthServerProvider implementation) ────────────────────────
 
 /**
- * Static single-client provider backed by the pending-approval store and
+ * Static and dynamically registered clients share the pending-approval store and
  * the Remnic token store. All protocol validation (PKCE, client auth,
  * redirect membership, param shapes) happens in the SDK handlers; this
  * provider only implements the Remnic-specific decisions.
@@ -738,7 +747,7 @@ Open a terminal on the Remnic host and run:</p>
 class RemnicOAuthProvider implements OAuthServerProvider {
   private readonly config: ParsedOAuthConfig;
   private readonly state: OAuthState;
-  private readonly staticClient: OAuthClientInformationFull;
+  readonly clientsStore: OAuthClientsStore;
   /** Token-store override for tests; production uses the default path. */
   private readonly tokensPath?: string;
 
@@ -746,26 +755,7 @@ class RemnicOAuthProvider implements OAuthServerProvider {
     this.config = config;
     this.state = state;
     this.tokensPath = tokensPath;
-    this.staticClient = {
-      client_id: config.clientId,
-      // With `none`, the client is public: no secret is stored, so the
-      // SDK's client-auth middleware will not demand one. Otherwise the
-      // secret is REQUIRED on every token request.
-      ...(config.tokenEndpointAuthMethod === "none" ? {} : { client_secret: config.clientSecret }),
-      redirect_uris: config.redirectUris,
-      token_endpoint_auth_method: config.tokenEndpointAuthMethod,
-      grant_types: ["authorization_code"],
-      response_types: ["code"],
-    };
-  }
-
-  get clientsStore(): OAuthRegisteredClientsStore {
-    const client = this.staticClient;
-    return {
-      getClient: (clientId: string) => (clientId === client.client_id ? client : undefined),
-      // No registerClient: dynamic client registration is deliberately
-      // NOT supported — the single client is pre-registered via config.
-    };
+    this.clientsStore = createOAuthClientsStore(config, tokensPath);
   }
 
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
@@ -831,6 +821,10 @@ class RemnicOAuthProvider implements OAuthServerProvider {
     // state before the replacement is confirmed).
     const connectorId = oauthConnectorIdForRedirect(entry.redirectUri);
     const tokenEntry = buildTokenEntry(connectorId);
+    if (client.grant_types?.includes("refresh_token")) {
+      tokenEntry.refreshToken = newOAuthRefreshToken();
+      tokenEntry.refreshClientId = client.client_id;
+    }
     try {
       commitTokenEntry(tokenEntry, this.tokensPath);
     } catch (err) {
@@ -840,19 +834,39 @@ class RemnicOAuthProvider implements OAuthServerProvider {
           err instanceof Error ? err.message : String(err)
         }`,
       );
-      throw new ServerError("failed to persist the issued token; retry the exchange");
+      throw new TemporarilyUnavailableError("failed to persist the issued token; retry the exchange");
     }
     log.info(`OAuth token issued for connector "${connectorId}" (client=${client.client_id})`);
     return {
       access_token: tokenEntry.token,
       token_type: "Bearer",
+      refresh_token: tokenEntry.refreshToken,
     };
   }
 
-  async exchangeRefreshToken(): Promise<OAuthTokens> {
-    throw new UnsupportedGrantTypeError(
-      "refresh_token grant is not supported; re-link the app to rotate the token",
-    );
+  async exchangeRefreshToken(
+    client: OAuthClientInformationFull,
+    refreshToken: string,
+  ): Promise<OAuthTokens> {
+    let replacement: TokenEntry | undefined;
+    try {
+      replacement = rotateRefreshToken(
+        (credential, clientId) => clientId === client.client_id && timingSafeStringEqual(credential, refreshToken),
+        newOAuthRefreshToken(),
+        this.tokensPath,
+      );
+    } catch (err) {
+      log.warn(
+        `OAuth refresh token rotation persist failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      throw new TemporarilyUnavailableError("failed to persist the rotated token; retry the refresh exchange");
+    }
+    if (!replacement) throw new InvalidGrantError("refresh token is invalid or expired");
+    return {
+      access_token: replacement.token,
+      token_type: "Bearer",
+      refresh_token: replacement.refreshToken,
+    };
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -884,11 +898,11 @@ export interface OAuthAppBundle {
 /**
  * Build the express app hosting all OAuth endpoints.
  *
- * SDK-owned: `/authorize`, `/token`,
+ * SDK-owned: `/authorize`, `/token`, `/register`,
  * `/.well-known/oauth-authorization-server`,
  * `/.well-known/oauth-protected-resource/mcp`.
  * Remnic-owned: `/oauth/authorize/poll` (public, secret-gated),
- * `/oauth/pending[...]` (operator-only), plus a bare
+ * `/oauth/pending[...]` and `/oauth/clients/:clientId` (operator-only), plus a bare
  * `/.well-known/oauth-protected-resource` alias for clients that do not
  * implement RFC 9728 path insertion.
  *
@@ -916,15 +930,24 @@ export function buildOAuthApp(
   const app = express();
   app.disable("x-powered-by");
 
-  // SDK metadata, truthfully narrowed to what this server actually
-  // accepts: a single client-auth method and the authorization_code grant.
+  // Dynamic clients support both methods regardless of the static client's configuration.
   const oauthMetadata = createOAuthMetadata({ provider, issuerUrl: issuer });
-  oauthMetadata.token_endpoint_auth_methods_supported = [config.tokenEndpointAuthMethod];
-  oauthMetadata.grant_types_supported = ["authorization_code"];
+  oauthMetadata.token_endpoint_auth_methods_supported = [...ALLOWED_TOKEN_AUTH_METHODS];
+  oauthMetadata.grant_types_supported = ["authorization_code", "refresh_token"];
 
   // SDK handlers own the protocol-critical endpoints.
   app.use("/authorize", authorizationHandler({ provider }));
-  app.use("/token", tokenHandler({ provider }));
+  app.use("/token", (_req, res, next) => {
+    // The SDK maps all non-ServerError OAuth errors to 400, including transient store failures.
+    const json = res.json.bind(res);
+    res.json = (body) => {
+      if (res.statusCode === 400 && OAuthErrorResponseSchema.safeParse(body).data?.error === "temporarily_unavailable") {
+        res.status(503).set("Retry-After", "5");
+      }
+      return json(body);
+    };
+    next();
+  }, tokenHandler({ provider }));
   app.use(mcpAuthMetadataRouter({ oauthMetadata, resourceServerUrl, resourceName: "Remnic" }));
 
   // Alias: serve the protected-resource document at the bare well-known
@@ -959,11 +982,30 @@ export function buildOAuthApp(
       legacyHeaders: false,
       message: { error: "rate_limited", error_description: "too many requests; retry later" },
     });
+  // Registration is public and unauthenticated, so it gets the tightest
+  // limiter: legitimate connectors register once per add.
+  const registerLimiter = makeLimiter(30);
   const pollLimiter = makeLimiter(120);
   // Read listing gets its own bucket so polling `pending` can never
   // exhaust the decision (approve/deny) capacity below.
   const operatorReadLimiter = makeLimiter(60);
   const operatorDecisionLimiter = makeLimiter(30);
+
+  // ── Dynamic client registration (public; https-only via the registry) ─
+  // app.use (not app.post): the SDK handler is a sub-router matching "/" —
+  // use() strips the /register prefix so its routes see the right path.
+  app.use(
+    "/register",
+    registerLimiter,
+    // clientSecretExpirySeconds: 0 — a confidential connector registration
+    // must not silently expire after the SDK default of 30 days.
+    // Let the registry mint IDs only after its admission checks pass.
+    clientRegistrationHandler({
+      clientsStore: provider.clientsStore,
+      clientSecretExpirySeconds: 0,
+      clientIdGeneration: false,
+    }),
+  );
 
   // ── Poll endpoint (public; gated by txn id + pollSecret) ──────────────
   app.post("/oauth/authorize/poll", pollLimiter, (req: Request, res: Response) => {
@@ -992,6 +1034,19 @@ export function buildOAuthApp(
     res.status(401).json({ error: "unauthorized", error_description: "operator authentication required" });
     return false;
   }
+
+  app.delete("/oauth/clients/:clientId", operatorDecisionLimiter, (req: Request, res: Response) => {
+    if (!operatorGuard(req, res)) return;
+    try {
+      if (!provider.clientsStore.removeDynamicClient(req.params.clientId)) {
+        res.status(404).json({ error: "not_found", error_description: "unknown dynamic client" });
+        return;
+      }
+      res.status(204).end();
+    } catch {
+      res.status(503).json({ error: "temporarily_unavailable", error_description: "client registry unavailable" });
+    }
+  });
 
   app.get("/oauth/pending", operatorReadLimiter, (req: Request, res: Response) => {
     if (!operatorGuard(req, res)) return;
@@ -1048,6 +1103,7 @@ export function buildOAuthApp(
     ownedExactPaths: [
       "/authorize",
       "/token",
+      "/register",
       "/.well-known/oauth-authorization-server",
       "/.well-known/oauth-protected-resource",
       "/.well-known/oauth-protected-resource/mcp",
@@ -1067,7 +1123,10 @@ export function buildOAuthApp(
  */
 export function buildOAuthRequestHandler(
   config: ParsedOAuthConfig,
-  deps?: { tokensPath?: string },
+  deps?: {
+    tokensPath?: string;
+    readiness?: () => { ready: boolean };
+  },
 ): (req: IncomingMessage, res: ServerResponse, ctx: { authorized: boolean }) => Promise<boolean> {
   if (!config.enabled) {
     return async () => false;
@@ -1088,6 +1147,29 @@ export function buildOAuthRequestHandler(
     }
     const owned = exactPaths.has(pathname) || bundle.ownedPathPrefixes.some((prefix) => pathname.startsWith(prefix));
     if (!owned) return Promise.resolve(false);
+    if (pathname === "/token") {
+      const starting = deps?.readiness?.().ready === false;
+      let tokenStoreAvailable = true;
+      try {
+        // The SDK has not applied endpoint limits yet. Rotation revalidates under the lock.
+        if (!starting) getAllValidTokensCached(deps?.tokensPath);
+      } catch {
+        tokenStoreAvailable = false;
+      }
+      if (starting || !tokenStoreAvailable) {
+        res.writeHead(503, {
+          "content-type": "application/json; charset=utf-8",
+          "retry-after": "5",
+        });
+        res.end(JSON.stringify({
+          error: "temporarily_unavailable",
+          error_description: starting
+            ? "Remnic is still starting; retry the token request"
+            : "Remnic token store is temporarily unavailable; retry the token request",
+        }));
+        return Promise.resolve(true);
+      }
+    }
 
     ctxByRequest.set(req, ctx);
     const { promise, resolve } = Promise.withResolvers<boolean>();

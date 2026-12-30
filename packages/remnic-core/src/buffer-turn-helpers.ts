@@ -135,6 +135,9 @@ const rawPayloadSchema = z.object({ provider: sourceLabel, model: sourceLabel, t
 
 /** Client-reported, so it describes a memory's source and never grants trust. */
 function readCapturedFrom(raw: BufferTurn["rawContent"]): BufferTurn["capturedFrom"] {
+  // Most turns (including restored, stripped turns) have no payload. Avoid
+  // constructing a validation error for each one on admission and reload.
+  if (raw == null) return undefined;
   const parsed = rawPayloadSchema.safeParse(raw);
   if (!parsed.success) return undefined;
   const { provider, model, toolName } = parsed.data;
@@ -150,6 +153,7 @@ export function copyBufferTurn(turn: BufferTurn): BufferTurn {
     timestamp: turn.timestamp,
   };
   if (typeof turn.sessionKey === "string") copy.sessionKey = turn.sessionKey;
+  if (turn.claimGeneration !== undefined) copy.claimGeneration = turn.claimGeneration;
   if (typeof turn.logicalSessionKey === "string") {
     copy.logicalSessionKey = turn.logicalSessionKey;
   }
@@ -280,6 +284,7 @@ export function bufferTurnsEqual(left: BufferTurn | undefined, right: BufferTurn
     left.asrInterrupted === right.asrInterrupted &&
     left.sourceValidAt === right.sourceValidAt &&
     left.acceptedCapture === right.acceptedCapture &&
+    left.claimGeneration === right.claimGeneration &&
     left.codingContext?.projectId === right.codingContext?.projectId &&
     left.codingContext?.rootPath === right.codingContext?.rootPath &&
     left.codingContext?.branch === right.codingContext?.branch &&
@@ -336,6 +341,7 @@ export function bufferTurnIdentityKey(turn: BufferTurn): string {
   if (turn.asrPartial !== undefined || turn.asrInterrupted !== undefined) {
     fields.push(optFlag(turn.asrPartial), optFlag(turn.asrInterrupted));
   }
+  if (turn.claimGeneration !== undefined) fields.push(opt(turn.claimGeneration));
   return JSON.stringify(fields);
 }
 

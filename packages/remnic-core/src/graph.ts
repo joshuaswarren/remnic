@@ -12,14 +12,16 @@
 
 import { readFile, stat } from "node:fs/promises";
 import { GraphEdgeAppendError } from "./graph-append-error.js";
-import { readEdgeConfidence } from "./graph-edge-reinforcement.js";
-import { buildActivationAdjacency } from "./graph-activation-adjacency.js";
+import { buildIndexedActivationAdjacency } from "./graph-activation-adjacency.js";
+import {
+  applyLateralInhibition,
+  applyPageRankRefinement,
+  runSpreadingActivationSync,
+} from "./graph-activation-refinement.js";
+export { applyLateralInhibition, applyPageRankRefinement };
 import type { GraphConstructionCapabilitySet } from "./capabilities.js";
 import {
-  ActivationPathTracker,
-  compareActivationPathCandidates,
   reconstructActivationPath,
-  type ActivationPathCandidate,
   type ActivationPredecessor,
 } from "./graph-path-reconstruction.js";
 export { reconstructActivationPath, type ActivationPredecessor };
@@ -833,179 +835,28 @@ export class GraphIndex {
     const recordPaths = opts?.recordPaths === true;
     const deadlineAtMs = opts?.deadlineAtMs;
     const deadlineExpired = (): boolean =>
-      typeof deadlineAtMs === "number" && Date.now() >= deadlineAtMs;
+      deadlineAtMs !== undefined && Date.now() >= deadlineAtMs;
 
     try {
       if (deadlineExpired()) return [];
       const allEdges = await this.loadEdgesCached();
       if (deadlineExpired()) return [];
 
-      const adj = buildActivationAdjacency(allEdges, floor, deadlineExpired);
-      if (!adj) return [];
-      const seedSet = new Set(seeds);
-      const scores = new Map<string, number>(); // candidate path → accumulated activation score
+      const indexed = buildIndexedActivationAdjacency(allEdges, floor, deadlineExpired);
+      if (!indexed) return [];
 
-      const provenance = new Map<
-        string,
-        {
-          seed: string;
-          hopDepth: number;
-          decayedWeight: number;
-          graphType: "entity" | "time" | "causal";
-          edgeConfidence: number;
-          pathKey: string;
-        }
-      >();
-      let frontier = new Map<string, { node: string; seed: string; activation: number }>();
-      const reachedBySeed = new Map<string, Set<string>>();
-      const pathTracker = recordPaths ? new ActivationPathTracker(seeds) : null;
-      const predecessors = pathTracker?.predecessors ?? null;
-      for (const seed of seeds) {
-        frontier.set(`${seed}\0${seed}`, { node: seed, seed, activation: 1 });
-        reachedBySeed.set(seed, new Set([seed]));
-      }
-      const finalizeScores = () => {
-        const results = Array.from(scores.entries())
-          .map(([p, score]) => ({
-            path: p,
-            score,
-            seed: provenance.get(p)?.seed ?? "",
-            hopDepth: provenance.get(p)?.hopDepth ?? 0,
-            decayedWeight: provenance.get(p)?.decayedWeight ?? 0,
-            graphType: provenance.get(p)?.graphType ?? "entity",
-            edgeConfidence: provenance.get(p)?.edgeConfidence ?? 1,
-          }))
-          .sort((a, b) => {
-            const scoreDelta = b.score - a.score;
-            if (scoreDelta !== 0 || !recordPaths) return scoreDelta;
-            return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-          });
-        if (!recordPaths || !predecessors) return results;
-        return results.map((result) => {
-          const seed = provenance.get(result.path)?.seed;
-          return {
-            ...result,
-            activationPath:
-              seed === undefined ? null : reconstructActivationPath(seed, result.path, predecessors, steps),
-          };
-        });
-      };
-
-      for (let hop = 0; hop < steps && frontier.size > 0; hop++) {
-        if (deadlineExpired()) return finalizeScores();
-        const nextFrontier = new Map<string, { node: string; seed: string; activation: number }>();
-
-        for (const { node, seed: sourceSeed, activation } of frontier.values()) {
-          const edges = adj.get(node) ?? [];
-          for (let i = 0; i < edges.length; i += 1) {
-            if ((i & 1023) === 0 && deadlineExpired()) return finalizeScores();
-            const edge = edges[i];
-            const neighbor = edge.to === node ? edge.from : edge.to;
-            const conf = readEdgeConfidence(edge);
-            // Defense in depth: the adjacency build already drops sub-floor
-            // edges, but if a synthesized reverse edge ever bypassed that
-            // path, this guard keeps spreading activation honest.
-            if (conf < floor) continue;
-            const score = activation * edge.weight * conf * decay;
-            const reachedForSeed = reachedBySeed.get(sourceSeed);
-            if (reachedForSeed?.has(neighbor)) {
-              continue;
-            }
-            const candidatePathKey =
-              pathTracker && !seedSet.has(neighbor)
-                ? pathTracker.consider(
-                    sourceSeed,
-                    node,
-                    neighbor,
-                    hop + 1,
-                    score,
-                    conf,
-                    edge.type,
-                  )
-                : "";
-
-            if (!seedSet.has(neighbor)) {
-              const existing = scores.get(neighbor) ?? 0;
-              scores.set(neighbor, existing + score);
-
-              const prev = provenance.get(neighbor);
-              const candidateWinner: ActivationPathCandidate = {
-                hopDepth: hop + 1,
-                landingStrength: score,
-                pathKey: candidatePathKey,
-              };
-              const shouldReplace =
-                !prev ||
-                (recordPaths
-                  ? compareActivationPathCandidates(candidateWinner, {
-                      hopDepth: prev.hopDepth,
-                      landingStrength: prev.decayedWeight,
-                      pathKey: prev.pathKey,
-                    }) > 0
-                  : hop + 1 < prev.hopDepth ||
-                    (hop + 1 === prev.hopDepth && score > prev.decayedWeight));
-              if (shouldReplace) {
-                provenance.set(neighbor, {
-                  seed: sourceSeed,
-                  hopDepth: hop + 1,
-                  decayedWeight: score,
-                  graphType: edge.type,
-                  edgeConfidence: conf,
-                  pathKey: candidatePathKey,
-                });
-              }
-
-
-              if (hop + 1 < steps) {
-                const frontierKey = `${sourceSeed}\0${neighbor}`;
-                const existingFrontier = nextFrontier.get(frontierKey);
-                if (existingFrontier) {
-                  existingFrontier.activation += score;
-                } else {
-                  nextFrontier.set(frontierKey, {
-                    node: neighbor,
-                    seed: sourceSeed,
-                    activation: score,
-                  });
-                }
-              }
-            }
-          }
-        }
-
-        for (const { node, seed } of nextFrontier.values()) {
-          reachedBySeed.get(seed)?.add(node);
-        }
-        frontier = nextFrontier;
-      }
-
-      // Issue #681 PR 3/3 — optional PageRank-style refinement.
-      // Redistributes a node's accumulated activation along its outgoing
-      // edges, weighted by edge confidence. Damping is fixed at the
-      // canonical 0.85 so the ranking stays comparable across queries;
-      // the `iterations` knob bounds compute, not behavior shape.
-      if (!deadlineExpired() && iterations > 0 && scores.size > 1) {
-        applyPageRankRefinement(scores, adj, {
-          iterations,
-          floor,
-          damping: 0.85,
-          deadlineAtMs,
-        });
-      }
-
-      // Apply lateral inhibition if enabled (Synapse-inspired competitive suppression)
-      if (deadlineExpired()) return finalizeScores();
-      if (this.cfg.graphLateralInhibitionEnabled && scores.size > 1) {
-        const inhibited = applyLateralInhibition(scores, {
-          beta: this.cfg.graphLateralInhibitionBeta,
-          topM: this.cfg.graphLateralInhibitionTopM,
-        });
-        for (const [k, v] of inhibited) {
-          scores.set(k, v);
-        }
-      }
-
-      return finalizeScores();
+      return runSpreadingActivationSync(indexed, {
+        seeds,
+        steps,
+        decay,
+        floor,
+        iterations,
+        lateralInhibitionEnabled: this.cfg.graphLateralInhibitionEnabled,
+        lateralInhibitionBeta: this.cfg.graphLateralInhibitionBeta,
+        lateralInhibitionTopM: this.cfg.graphLateralInhibitionTopM,
+        recordPaths,
+        deadlineAtMs,
+      });
     } catch (err) {
       const { log } = await import("./logger.js");
       log.warn(`[graph] spreadingActivation error: ${err}`);
@@ -1040,122 +891,4 @@ export function clampPageRankIterations(raw: unknown): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
   if (raw <= 0) return 0;
   return Math.floor(raw);
-}
-
-/**
- * PageRank-style refinement on top of the BFS activation map.
- *
- * Each iteration redistributes a fraction of every node's score along
- * its outgoing edges, scaled by edge confidence. Confidence below
- * `floor` is filtered out before redistribution, mirroring the BFS
- * pruning rule. Mutates `scores` in place.
- *
- * Exported for tests; in production, call sites pass the same adjacency
- * map already used by BFS so behavior stays consistent.
- */
-export function applyPageRankRefinement(
-  scores: Map<string, number>,
-  adj: Map<string, GraphEdge[]>,
-  opts: { iterations: number; floor: number; damping: number; deadlineAtMs?: number }
-): void {
-  const { iterations, floor, damping, deadlineAtMs } = opts;
-  if (iterations <= 0 || scores.size === 0) return;
-  const safeDamping = Math.min(1, Math.max(0, damping));
-  const deadlineExpired = (): boolean =>
-    typeof deadlineAtMs === "number" && Date.now() >= deadlineAtMs;
-
-  // Pre-compute where each node's score flows: every eligible neighbor, its
-  // confidence-weighted strength, and their total for normalization. Done once
-  // per refinement, not per iteration, since adjacency is immutable inside the loop.
-  //
-  // Codex P1 (#735): the denominator MUST be computed over the same
-  // eligible-neighbor set the iteration redistributes into — i.e.
-  // edges whose neighbor is in `scores`. Counting edges-to-seeds (or
-  // edges-to-unseen-nodes) in the denominator while dropping their
-  // flow during iteration leaks `safeDamping × score` every pass and
-  // collapses leaf candidates' scores instead of just re-ranking them.
-  const outflow = new Map<string, { total: number; flows: Array<{ neighbor: string; strength: number }> }>();
-  // Only candidate nodes redistribute, so the rest of the graph is not visited.
-  for (const node of scores.keys()) {
-    if (deadlineExpired()) return;
-    const flows: Array<{ neighbor: string; strength: number }> = [];
-    let total = 0;
-    for (const [index, edge] of (adj.get(node) ?? []).entries()) {
-      if ((index & 1023) === 1023 && deadlineExpired()) return;
-      const confidence = readEdgeConfidence(edge);
-      const neighbor = edge.to === node ? edge.from : edge.to;
-      if (confidence < floor || !scores.has(neighbor)) continue;
-      flows.push({ neighbor, strength: confidence * edge.weight });
-      total += confidence * edge.weight;
-    }
-    if (total > 0) outflow.set(node, { total, flows });
-  }
-
-  for (let i = 0; i < iterations; i += 1) {
-    if (deadlineExpired()) return;
-    const next = new Map<string, number>();
-    // Teleport / damping floor: every node retains `(1 - damping) * score`
-    // of its current activation so dangling nodes do not bleed to zero.
-    for (const [node, score] of scores) {
-      next.set(node, (1 - safeDamping) * score);
-    }
-    for (const [node, score] of scores) {
-      if (deadlineExpired()) return;
-      const outbound = outflow.get(node);
-      // Dangling-node fallback: when a candidate has zero eligible
-      // outflow (no in-scores neighbors above the floor), the
-      // `safeDamping × score` portion would otherwise evaporate. Keep
-      // it on `node` so total mass is conserved and the score reflects
-      // the candidate's standing rather than its in-degree topology.
-      if (!outbound) {
-        next.set(node, (next.get(node) ?? 0) + safeDamping * score);
-        continue;
-      }
-      for (const [index, { neighbor, strength }] of outbound.flows.entries()) {
-        if ((index & 1023) === 1023 && deadlineExpired()) return;
-        next.set(neighbor, (next.get(neighbor) ?? 0) + safeDamping * score * (strength / outbound.total));
-      }
-    }
-    for (const [node, score] of next) {
-      scores.set(node, score);
-    }
-  }
-}
-
-/**
- * Lateral inhibition (Synapse-inspired).
- *
- * For each node, the top-M higher-activation competitors exert inhibition
- * proportional to their activation difference. Output is clamped to [0, ∞).
- *
- * No sigmoid is applied here — downstream `normalizeGraphActivationScore`
- * already applies x/(1+x) soft squash, so adding a sigmoid would double-
- * normalize and cap graph influence at ~50%.
- *
- * Formula: u_hat_i = max(0, u_i - beta * sum_{k in top-M where u_k > u_i}(u_k - u_i))
- *
- * When beta=0 or topM=0, returns original scores unchanged (no-op).
- */
-export function applyLateralInhibition(
-  scores: Map<string, number>,
-  opts: { beta: number; topM: number }
-): Map<string, number> {
-  const { beta, topM } = opts;
-  if (beta === 0 || topM === 0) return new Map(scores);
-
-  const sorted = Array.from(scores.entries()).sort((a, b) => b[1] - a[1]);
-  const topCompetitors = sorted.slice(0, topM);
-
-  const result = new Map<string, number>();
-  for (const [node, u] of scores) {
-    let inhibition = 0;
-    for (const [, uK] of topCompetitors) {
-      if (uK > u) {
-        inhibition += uK - u;
-      }
-    }
-    result.set(node, Math.max(0, u - beta * inhibition));
-  }
-
-  return result;
 }

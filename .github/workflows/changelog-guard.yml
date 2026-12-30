@@ -1,7 +1,11 @@
 name: Changelog Guard
 
+# GitHub blocks pull_request_target on public repositories by default, which
+# ends the run in startup_failure before any job exists (issue #4160). This
+# guard only reads PR metadata and file contents through the API, so the
+# read-only pull_request token is enough, including for fork PRs.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:

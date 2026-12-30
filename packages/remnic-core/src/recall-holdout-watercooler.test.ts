@@ -676,6 +676,171 @@ test("an opted-in recall is never served from the HTTP response cache", () => {
     assert.equal(recallRequestAllowsFastPath({ ...plain, watercooler: false }, namespacesEnabled), true);
     assert.equal(recallRequestAllowsFastPath({ ...plain, holdoutRate: 0.1 }, namespacesEnabled), false);
     assert.equal(recallRequestAllowsFastPath({ ...plain, watercooler: true }, namespacesEnabled), false);
+    // G19: a deployment that wires the watercooler into every recall never
+    // serves one from the shared cache either — the field is per caller.
+    assert.equal(recallRequestAllowsFastPath(plain, namespacesEnabled, true), false);
+    assert.equal(recallRequestAllowsFastPath(plain, namespacesEnabled, false), true);
+  }
+});
+
+test("the config-enabled watercooler runs on a plain agent recall (G19)", async (t) => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-watercooler-config-"));
+  const orchestrator = new Orchestrator(
+    parseConfig({
+      memoryDir,
+      workspaceDir: memoryDir,
+      qmdEnabled: false,
+      embeddingFallbackEnabled: false,
+      recallPlannerEnabled: false,
+      sharedContextEnabled: false,
+      recallBudgetChars: 4000,
+      watercoolerRecallEnabled: true,
+      // The all-readable search behind the watercooler needs namespace support.
+      namespacesEnabled: true,
+      namespacePolicies: [{ name: "default", readPrincipals: ["alice"], writePrincipals: ["alice"] }],
+    })
+  );
+  t.after(async () => {
+    await orchestrator.destroy();
+    await rm(memoryDir, { recursive: true, force: true });
+  });
+  await orchestrator.initialize();
+  await orchestrator.deferredReady;
+  await orchestrator.storage.writeMemory(
+    "fact",
+    "Retry the webhook delivery with exponential backoff; the scheduler caps attempts at five.",
+    { tags: ["lessons"] }
+  );
+  const service = new EngramAccessService(orchestrator);
+
+  // No per-call flag: the deployment's config runs the discovery anyway.
+  const wired = await recallThroughOperation(
+    service,
+    { query: "webhook delivery retries", sessionKey: "g19-config", mode: "full" },
+    "alice"
+  );
+  assert.equal(Object.hasOwn(wired, "watercooler"), true);
+  assert.equal(wired.watercooler?.unavailable, undefined);
+  assert.deepEqual(wired.watercooler?.patterns, []);
+
+  // The live operation returns the adjacent projects the merged discovery
+  // primitive finds, each with its source project slug.
+  service.memorySearch = async (request) => ({
+    query: request.query,
+    results: [
+      {
+        path: "/memories/alpha.md",
+        namespace: "project-alpha",
+        score: 0.9,
+        snippet: "Retry the webhook delivery with exponential backoff and a jitter cap",
+      },
+      {
+        path: "/memories/beta.md",
+        namespace: "project-beta",
+        score: 0.8,
+        snippet: "Webhook delivery retries use exponential backoff with jitter",
+      },
+    ],
+    count: 2,
+    scope: "all",
+    inventoryComplete: true,
+  });
+  const adjacent = await recallThroughOperation(
+    service,
+    { query: "webhook delivery retries", sessionKey: "g19-config-adjacent", mode: "full" },
+    "alice"
+  );
+  const [pattern] = adjacent.watercooler?.patterns ?? [];
+  assert.ok(pattern);
+  assert.deepEqual(pattern.projects, ["project-alpha", "project-beta"]);
+  assert.deepEqual(
+    pattern.members.map((member) => member.project),
+    ["project-alpha", "project-beta"]
+  );
+  assert.deepEqual(
+    pattern.members.map((member) => member.namespace),
+    ["project-alpha", "project-beta"]
+  );
+
+  // An operator who never set the key keeps the opt-in contract (G27).
+  assert.equal(parseConfig({ memoryDir: ".", workspaceDir: "." }).watercoolerRecallEnabled, false);
+});
+
+test("the wired watercooler stays inside the caller's recall deadline (G19)", async (t) => {
+  const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-watercooler-deadline-"));
+  const orchestrator = new Orchestrator(
+    parseConfig({
+      memoryDir,
+      workspaceDir: memoryDir,
+      qmdEnabled: false,
+      embeddingFallbackEnabled: false,
+      recallPlannerEnabled: false,
+      sharedContextEnabled: false,
+      recallBudgetChars: 4000,
+      watercoolerRecallEnabled: true,
+      namespacesEnabled: true,
+      namespacePolicies: [{ name: "default", readPrincipals: ["alice"], writePrincipals: ["alice"] }],
+    })
+  );
+  t.after(async () => {
+    await orchestrator.destroy();
+    await rm(memoryDir, { recursive: true, force: true });
+  });
+  await orchestrator.initialize();
+  await orchestrator.deferredReady;
+  const service = new EngramAccessService(orchestrator);
+  // The recall itself answers instantly; the discovery search hangs, so only
+  // the caller's deadline timer can settle it.
+  service.recall = async (request) => ({
+    query: request.query,
+    namespace: "default",
+    context: "",
+    count: 0,
+    memoryIds: [],
+    results: [],
+    fallbackUsed: false,
+    sourcesUsed: [],
+    disclosure: "chunk",
+  });
+  const hanging = Promise.withResolvers<Awaited<ReturnType<typeof service.memorySearch>>>();
+  let searches = 0;
+  service.memorySearch = async () => {
+    searches += 1;
+    return hanging.promise;
+  };
+
+  // An expired caller deadline returns the degraded recall as-is: no search, no field.
+  const expired = await recallThroughOperation(
+    service,
+    { query: "webhook delivery retries", sessionKey: "g19-deadline-expired", deadlineMs: 0 },
+    "alice"
+  );
+  assert.equal(Object.hasOwn(expired, "watercooler"), false);
+  assert.equal(searches, 0);
+
+  // A live deadline bounds the discovery search to the remaining budget, not
+  // its own 3,000 ms default: the timer fires one ms before 120 is still short.
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    const pending = recallThroughOperation(
+      service,
+      { query: "webhook delivery retries", sessionKey: "g19-deadline-tight", deadlineMs: 120 },
+      "alice"
+    );
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(searches, 1, "the discovery search started inside the remaining budget");
+    t.mock.timers.tick(119);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(settled, false, "still waiting one ms before the deadline");
+    t.mock.timers.tick(1);
+    const tight = await pending;
+    assert.match(tight.watercooler?.unavailable ?? "", /took longer than 120 ms/);
+  } finally {
+    t.mock.timers.reset();
   }
 });
 

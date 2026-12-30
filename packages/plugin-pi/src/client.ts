@@ -71,6 +71,9 @@ export interface SetCodingContextResponse {
   ok?: boolean;
 }
 
+/** Only the contiguous, positively acknowledged prefix is safe to skip. */
+export type ObserveCheckpoint = { completed: number; fingerprint: string };
+
 export interface ObserveOptions extends RequestOptions {
   /** Soft cap on a single observe POST body in bytes; oversize batches are chunked. */
   maxBytes?: number;
@@ -79,6 +82,8 @@ export interface ObserveOptions extends RequestOptions {
    * reused on every retry or outbox replay of it; omitted means a fresh random one.
    */
   replayNonce?: string;
+  checkpoint?: ObserveCheckpoint;
+  onCheckpoint?: (checkpoint: ObserveCheckpoint) => void;
 }
 
 /**
@@ -414,11 +419,21 @@ export class RemnicClient {
     // Multiple chunks: send sequentially within the SAME per-turn deadline so
     // the TOTAL observe time stays under turnBudgetMs (not per-chunk), which
     // keeps it inside the host's ~30s handler budget (#1626). Each chunk is
-    // retried independently on transient connection failures; observe is
-    // dedupe-safe, so a partial failure just re-sends on the next turn.
+    // retried independently. Restarting at zero on every timeout can spend
+    // the entire budget on an already admitted prefix, forever.
     const deadline = Date.now() + turnBudgetMs;
     const results: Record<string, unknown>[] = [];
-    for (let i = 0; i < chunks.length; i++) {
+    // Bind progress to this exact ordered split, destination and writer.
+    // Each key already covers nonce, position and body. A changed plan or
+    // invalid cursor falls back to replay, never to skipping a new chunk.
+    const plan = createHash("sha256").update(JSON.stringify([
+      this.config.remnicDaemonUrl, options.principal ?? this.config.principal, chunks.map((chunk) => chunk.idempotencyKey),
+    ]));
+    const fingerprint = (count: number) => plan.copy().update(`:${count}`).digest("hex");
+    const completed = options.checkpoint?.completed ?? 0;
+    const start = Number.isSafeInteger(completed) && completed > 0 && completed < chunks.length &&
+      options.checkpoint?.fingerprint === fingerprint(completed) ? completed : 0;
+    for (let i = start; i < chunks.length; i++) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         throw new Error(
@@ -427,6 +442,7 @@ export class RemnicClient {
       }
       const chunkOptions: RequestOptions = { ...retryOptions, timeoutMs: remaining };
       const result = await this.requestWithRetry("POST", "/engram/v1/observe", chunks[i], chunkOptions);
+      if (i + 1 < chunks.length) options.onCheckpoint?.({ completed: i + 1, fingerprint: fingerprint(i + 1) });
       if (result && typeof result === "object") {
         results.push(result);
       }

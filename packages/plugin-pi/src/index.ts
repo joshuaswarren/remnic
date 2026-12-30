@@ -24,7 +24,7 @@ import { attachCodingContextSync, maybeSyncSessionCodingContext } from "./coding
 import { createMcpRegistration } from "./mcp-registration.js";
 import { joinStartupProbe, probeDaemonHealth, runStartupProbeChain, settleWithinBudget, type DaemonHealthVerdict } from "./startup-probe.js";
 import type { PiSessionState } from "./session-state.js";
-import { observeMessagesForSession } from "./observe-session.js";
+import { ORIGINAL_MESSAGE, observeMessagesForSession } from "./observe-session.js";
 import { ObserveOutbox } from "./outbox.js";
 import {
   emitRecallTimeoutTrip,
@@ -967,10 +967,10 @@ function safeBranch(ctx: any): any[] {
 
 function messageWithEntryIdentity(entry: any): unknown | null {
   const message = entry?.message;
-  if (!message || typeof message !== "object" || Array.isArray(message)) return message ?? null;
+  if (!isRecord(message)) return message ?? null;
 
   const source = isRecord(entry) ? entry : {};
-  const enriched: Record<string, unknown> = { ...(message as Record<string, unknown>) };
+  const enriched = { ...message, [ORIGINAL_MESSAGE]: message };
   assignMissingIdentity(enriched, "entryId", source.id ?? source.entryId ?? source.entry_id);
   assignMissingIdentity(enriched, "timestamp", source.timestamp);
   assignMissingIdentity(enriched, "createdAt", source.createdAt ?? source.created_at);

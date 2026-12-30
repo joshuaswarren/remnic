@@ -16,7 +16,7 @@ export { resolvePluginEntry, type PluginEntryResolverOptions } from "./plugin-en
 // Configuration
 // ---------------------------------------------------------------------------
 
-export { parseConfig, isOpenaiApiKeyDisabled, resolveEnvVars } from "./config.js";
+export { parseConfig, isOpenaiApiKeyDisabled, resolveEnvVars, resolveOpenaiApiKey } from "./config.js";
 export { resolveRemnicConfigRecord } from "./config-record.js";
 export { readCompatEnv } from "./runtime/env.js";
 export { configPathCandidates, discoverConfigPath, type DiscoveredConfigPath } from "./config-discovery.js";
@@ -1062,7 +1062,7 @@ export {
 
 export {
   buildTokenEntry,
-  commitTokenEntry,
+  commitTokenEntry, defaultTokensPath, rollbackTokenEntry, rotateRefreshToken,
   generateToken,
   listTokens,
   revokeToken,

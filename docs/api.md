@@ -197,11 +197,25 @@ Limits: the holdout applies to `POST /engram/v1/recall` and `remnic_recall`, not
 
 #### Watercooler
 
-Off unless the recall sends `watercooler: true`. With it, the response also has a `watercooler` field listing patterns that recur across projects: memories of other projects that say nearly the same thing as each other, or as a memory this recall returned. `context`, `results` and `memoryIds` are the same as without the flag.
+Off unless the recall sends `watercooler: true` or the server sets the `watercoolerRecallEnabled` config flag, which wires it into every agent recall (G19). With it, the response also has a `watercooler` field listing patterns that recur across projects: memories of other projects that say nearly the same thing as each other, or as a memory this recall returned. `context`, `results` and `memoryIds` are the same as without the flag.
 
 The other projects are read with the caller's own `memory_search` at `scope: "all"`, so it returns only what the caller could already search, and a token that may not call `memory_search` gets none. The patterns are computed for each request under that request's own token: they are not part of the recall that concurrent identical callers share, not stored for idempotent replay, and not served from the HTTP recall response cache. If the search cannot run or takes longer than 3 seconds, `watercooler.unavailable` says why and the recall is returned as usual.
 
-`npm run verify:watercooler-staging` checks the path end to end: it boots an ephemeral staging instance, seeds a home repo and three adjacent repos, and fails unless a fuzzy watercooler recall reports only discoveries that are really stored in the adjacent repos, with a warm recall under a second.
+`npm run verify:watercooler-staging` creates three local Git repos with distinct origins.
+The harness writes memories over HTTP using each repo's `cwd`, then restarts the staging server to warm Orama.
+It verifies adjacent-project discoveries against the staged files, namespace browse, and stored text.
+It then asks the seeded queries from every seeded repo scope. Each response must include verified adjacent-repo memories up to the per-pattern member cap, and the responses together must cover every seeded repo.
+It also asks 50 consecutive fuzzy recalls, each phrased differently at random. Every one must answer HTTP 200 with a discovery; their p50 and p95 round-trip latency must both be under 1,000 ms by default, and the slowest sample is gated on the same budget.
+The CI staging job writes the machine-readable result to `docs/verification/g19-fuzzy-recall-latency.json` and uploads it as the `g19-fuzzy-recall-latency-staging` artifact.
+The `staging-watercooler-latency-gate` job then recomputes p99 from the raw samples in that artifact. It fails when p99 is above 1,000 ms, when fewer than 50 usable samples were recorded, or when the report is missing, and it warns when p99 is above 900 ms.
+One adjacent repo stores a breakthrough (`know_fact`) and another a dead end (`know_fail`); both must come back labelled.
+
+Use `--repos 4` to test four repos.
+For deployed staging, pass `--url`, `--token`, and `--home-namespace` with an already seeded corpus.
+Use HTTPS for remote targets. Plain HTTP is allowed on loopback only.
+The token needs the `recall`, `memory_search`, `memory_list`, and `memory_get` operations.
+The corpus must answer `--query`. Pass `--query` when its memories do not match the default, `failing webhook deliveries under load`.
+Deployed mode skips the local file check.
 
 Recall response fields:
 

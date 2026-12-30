@@ -5,6 +5,9 @@ import {
   type DirectAnswerCandidate,
   type DirectAnswerConfig,
   FILTER_LABELS,
+  clearSearchableTokenCache,
+  getSearchableTokenCacheGeneration,
+  hasSearchableTokenCacheEntries,
   isDirectAnswerEligible,
 } from "./direct-answer.js";
 import type { MemoryFile } from "./types.js";
@@ -73,6 +76,29 @@ test("isDirectAnswerEligible returns reason=disabled when config.enabled is fals
   assert.equal(result.eligible, false);
   assert.equal(result.reason, "disabled");
   assert.deepEqual(result.filteredBy, []);
+});
+
+// ── Token cache: stale-generation inserts are skipped ───────────────────────
+
+test("a recall that started before a lock does not re-retain pre-lock plaintext", () => {
+  clearSearchableTokenCache();
+  const startedAt = getSearchableTokenCacheGeneration();
+  // The store locks (forgetAllForDir) while the recall's reads are in flight.
+  clearSearchableTokenCache();
+  const candidate = makeCandidate({
+    memory: makeMemory({ id: "locked-1", content: "package manager for remnic is pnpm", tags: ["tooling"] }),
+  });
+  const input = { query: "package manager remnic", candidates: [candidate], config: DEFAULT_CONFIG };
+
+  const stale = isDirectAnswerEligible({ ...input, tokenCacheGeneration: startedAt });
+  assert.equal(hasSearchableTokenCacheEntries(), false, "stale recall must not re-retain plaintext");
+
+  const fresh = isDirectAnswerEligible(input);
+  assert.deepEqual(stale, fresh, "the verdict itself is unchanged by the skipped insert");
+  assert.equal(hasSearchableTokenCacheEntries(), true, "a current-generation recall populates the cache");
+
+  clearSearchableTokenCache();
+  assert.equal(hasSearchableTokenCacheEntries(), false);
 });
 
 // ── Gate: query has no searchable tokens ────────────────────────────────────

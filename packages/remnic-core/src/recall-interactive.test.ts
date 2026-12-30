@@ -9,14 +9,16 @@ import { EngramAccessHttpServer } from "./access-http.js";
 import { EngramAccessService, type EngramAccessRecallResponse } from "./access-service.js";
 import { parseConfig } from "./config.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
-import { getMemoryProjectionPath, initializeMemoryProjectionDb } from "./memory-projection-store.js";
+import { registerHostEmbeddingProvider } from "./host-embedding-provider.js";
+import { __setProjectionReadonlyOpenerForTest, getMemoryProjectionPath, initializeMemoryProjectionDb } from "./memory-projection-store.js";
+import { EmbedHelper } from "./search/embed-helper.js";
 import { searchProjection } from "./orchestration/recall-interactive.js";
 import { Orchestrator } from "./orchestrator.js";
 import { ensureRecallFtsProjection } from "./recall-fts-projection.js";
 import { parseRecallSearchQuery } from "./recall-tokenization.js";
 import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
 
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext, recallFastPathTtlMs?: number) {
   const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-interactive-"));
   const orchestrator = new Orchestrator(parseConfig({
     memoryDir, workspaceDir: path.join(memoryDir, "workspace"), qmdEnabled: true,
@@ -24,6 +26,7 @@ async function fixture(t: test.TestContext) {
   }));
   const server = new EngramAccessHttpServer({
     service: new EngramAccessService(orchestrator), authToken: "test-token", port: 0, adminConsoleEnabled: false,
+    recallFastPathTtlMs,
   });
   t.after(async () => {
     await server.stop();
@@ -59,6 +62,84 @@ async function fixture(t: test.TestContext) {
   orchestrator.qmd.isAvailable = () => true;
   return { memoryDir, id, orchestrator, recall };
 }
+
+test("partial HTTP searches reuse query embeddings without reusing the response", async (t) => {
+  const { memoryDir, id, orchestrator, recall } = await fixture(t, 0);
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  let calls = 0;
+  t.after(registerHostEmbeddingProvider(memoryDir, {
+    id: "test", embed: async () => [++calls, 1],
+  }));
+  const helper = new EmbedHelper({ ...orchestrator.config, embeddingFallbackEnabled: true, hostEmbeddingProviderEnabled: true });
+  const seen: number[] = [];
+  orchestrator.qmd.search = async (query) => {
+    const vector = await helper.embed(query);
+    assert.ok(vector);
+    seen.push(vector[0]);
+    vector[0] = 99;
+    return [{ path: memory.path, docid: id, score: 1, snippet: memory.content }];
+  };
+  for (let i = 0; i < 2; i++) {
+    const hit = await recall("xylophone nebula", undefined, undefined, 2, 5000);
+    assert.equal(hit.cache, "miss");
+    assert.deepEqual(hit.result.memoryIds, [id]);
+  }
+  assert.deepEqual(seen, [1, 1]);
+  assert.equal(calls, 1);
+  await helper.embed("xylophone nebula");
+  assert.equal(calls, 2, "unscoped embedding must bypass recall cache");
+});
+
+test("FTS repeats skip MATCH but recheck visibility against the open projection", async (t) => {
+  const { memoryDir, id, orchestrator, recall } = await fixture(t, 0);
+  const other = await orchestrator.storage.writeMemory("fact", "Citrine staging.", { source: "import" });
+  await rebuildMemoryProjection({ memoryDir, storage: orchestrator.storage, dryRun: false });
+  let matches = 0;
+  t.after(__setProjectionReadonlyOpenerForTest((file, options) => openBetterSqlite3(file, {
+    ...options, verbose(sql) { if (String(sql).includes("recall_fts MATCH")) matches++; },
+  })));
+  orchestrator.qmd.search = async () => [];
+  for (let i = 0; i < 2; i++) {
+    const hit = await recall("Citrine", undefined, undefined, 2);
+    assert.deepEqual(new Set(hit.result.memoryIds), new Set([id, other.id]));
+    assert.ok(hit.result.sourcesUsed.includes("local_fts5"));
+  }
+  assert.equal(matches, 1);
+  const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+  try {
+    db.prepare("UPDATE memory_current SET private_record = 1 WHERE memory_id = ?").run(id);
+    const visible = await recall("Citrine", undefined, undefined, 2);
+    assert.deepEqual(visible.result.memoryIds, [other.id]);
+    assert.doesNotMatch(visible.result.context, /8312/);
+    assert.equal(matches, 1);
+  } finally {
+    db.close();
+  }
+  assert.ok(await orchestrator.storage.updateMemoryFrontmatter(other.id, { tags: ["support-passport-card"] }));
+  const hidden = await recall("Citrine", undefined, undefined, 2);
+  assert.deepEqual(hidden.result.memoryIds, []);
+  assert.doesNotMatch(hidden.result.context, /staging|8312/);
+});
+
+test("a storage mutation outside HTTP evicts an identical HTTP recall", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  orchestrator.qmd.search = async () => [];
+  assert.deepEqual((await recall("Citrine")).result.memoryIds, [id]);
+  assert.equal((await recall("Citrine")).cache, "hit");
+  assert.ok(await orchestrator.storage.updateMemory(id, "Citrine moved to port 9456."));
+  const next = await recall("Citrine");
+  assert.equal(next.cache, "miss");
+  assert.doesNotMatch(next.result.context, /8312/);
+  assert.match(next.result.context, /9456/);
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  assert.ok(await orchestrator.storage.deleteMemoryForMaintenance(memory));
+  const deleted = await recall("Citrine");
+  assert.equal(deleted.cache, "miss");
+  assert.deepEqual(deleted.result.memoryIds, []);
+  assert.doesNotMatch(deleted.result.context, /9456/);
+});
 
 test("HTTP cold recall cancels a stalled QMD, serves scoped lexical results and respects tag filters", async (t) => {
   const { id, orchestrator, recall } = await fixture(t);

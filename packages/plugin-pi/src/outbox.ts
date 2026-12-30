@@ -7,7 +7,7 @@ import { writeFileAtomically } from "@remnic/core/maintenance/atomic-file";
 import { withHeldFileLock } from "@remnic/core/utils/serialize-mutations";
 
 import { RemnicHttpError, RemnicRequestTimeoutError, isTransientNetworkError } from "./client.js";
-import type { ObserveMessage } from "./client.js";
+import type { ObserveCheckpoint, ObserveMessage } from "./client.js";
 import { boundedReplayMessagesYielding } from "./messages.js";
 
 /**
@@ -28,6 +28,8 @@ export type ObserveOutboxEntryInput = {
   messageHashes: Array<string | null>;
   /** Replay identity of the original attempt; every replay reuses it so keys and bodies match. */
   replayNonce?: string;
+  /** An admitted prefix, validated against the complete chunk plan before reuse. */
+  checkpoint?: ObserveCheckpoint;
   /**
    * Writer identity captured at enqueue. The default outbox file is shared by
    * every pi process on a machine, so a DIFFERENT pane may drain the entry;
@@ -133,6 +135,26 @@ export type DrainOptions = {
 
 /** The daemon remembers observe idempotency keys for about this long (4096-entry record on current releases). */
 const SERVER_IDEMPOTENCY_WINDOW_MS = 120 * 60_000;
+const STALE_NOTICE_INTERVAL_MS = 30 * 60_000;
+
+// Panes share an outbox, but not a process. Pace only the UI, never delivery.
+// The empty marker's mtime is wall time, independent of the replay clock.
+async function claimStaleNotice(filePath: string): Promise<boolean> {
+  const marker = `${filePath}.stale-notice`;
+  return withHeldFileLock(`${marker}.lock`, { staleMs: LOCK_STALE_MS, maxWaitMs: 1 }, async (acquired, { failure }) => {
+    if (!acquired) return failure === "error";
+    const existing = await lstat(marker).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return undefined;
+      throw err;
+    });
+    if (existing) {
+      const elapsed = Date.now() - existing.mtimeMs;
+      if (elapsed >= -1000 && elapsed < STALE_NOTICE_INTERVAL_MS) return false;
+    }
+    await writeFileAtomically(marker, "", undefined, 0o600);
+    return true;
+  }).catch(() => true); // A marker failure must not hide a warning or fail a drain.
+}
 
 /**
  * Whether a drain on `destination` would deliver `entry`. An omitted caller
@@ -485,11 +507,20 @@ export class ObserveOutbox {
    * a stale read must not shorten a longer persisted delay, so the later
    * `nextAttemptAt` wins.
    */
-  private async recordRetryState(id: string, attempts: number, nextAttemptAt: string): Promise<void> {
+  private async recordRetryState(
+    sent: ObserveOutboxEntry, attempts: number, nextAttemptAt: string, checkpoint?: ObserveCheckpoint,
+  ): Promise<void> {
+    const { id } = sent;
     await this.withLockRetry(async () => {
       await this.mutate(async () => {
         const apply = (entry: ObserveOutboxEntry): void => {
           entry.attempts = Math.max(entry.attempts ?? 0, attempts);
+          // Commit progress with the backoff, not a full queue rewrite per
+          // chunk. Do not regress a peer's longer concurrent acknowledgement.
+          if (checkpoint && (entry.checkpoint?.fingerprint === sent.checkpoint?.fingerprint ||
+            checkpoint.completed > (entry.checkpoint?.completed ?? 0))) {
+            entry.checkpoint = checkpoint;
+          }
           const existing = Date.parse(entry.nextAttemptAt ?? "");
           if (!Number.isFinite(existing) || Date.parse(nextAttemptAt) >= existing) {
             entry.nextAttemptAt = nextAttemptAt;
@@ -505,16 +536,39 @@ export class ObserveOutbox {
     });
   }
 
-  private async firstSpillEntry(
-    eligible: (entry: ObserveOutboxEntry) => boolean
+  /**
+   * FIFO within each session. Across sessions a failed head rejoins at its
+   * persisted due time: otherwise the same few failures can consume every
+   * bounded drain when contacts are farther apart than the backoff cap.
+   * Stop at the first fresh head; the common case still reads one entry.
+   */
+  private async nextDueEntry(
+    eligible: (entry: ObserveOutboxEntry) => boolean, nowMs: number,
   ): Promise<ObserveOutboxEntry | undefined> {
+    const seen = new Set<string>();
+    let candidate: ObserveOutboxEntry | undefined;
+    let earliest = Infinity;
+    const consider = (entry: ObserveOutboxEntry): boolean => {
+      if (!eligible(entry) || seen.has(entry.sessionKey)) return false;
+      seen.add(entry.sessionKey);
+      if (!entryIsDue(entry, nowMs)) return false;
+      const retryAt = Date.parse(entry.nextAttemptAt ?? "");
+      const retry = Number.isFinite(retryAt);
+      const dueAt = retry ? retryAt : Date.parse(entry.queuedAt);
+      if (!candidate || dueAt < earliest) {
+        candidate = entry;
+        earliest = dueAt;
+      }
+      return !retry;
+    };
     for (const file of await this.spillFiles()) {
       for await (const line of readLines(file)) {
         const entry = parseOutboxEntry(line.trim());
-        if (entry && eligible(entry)) return entry;
+        if (entry && consider(entry)) return candidate;
       }
     }
-    return undefined;
+    this.entries.some(consider);
+    return candidate;
   }
 
   private async spillForeignCount(eligible: (entry: ObserveOutboxEntry) => boolean): Promise<number> {
@@ -701,7 +755,7 @@ export class ObserveOutbox {
     }, false);
   }
   /**
-   * Deliver queued entries in FIFO order, scanning the disk-backed spill before
+   * Deliver queued entries in per-session FIFO order, scanning the spill before
    * the bounded hot file. A session that cannot be delivered right now is set
    * aside for the rest of this drain and its entries keep their queue order:
    * a permanently refused capture (#3520), a capture that failed with a
@@ -709,7 +763,10 @@ export class ObserveOutbox {
    * COS-825), or a capture that is simply not yet due. Captures from other
    * sessions still run this drain, so one slow capture never blocks the rest.
    */
-  async drain(send: (entry: ObserveOutboxEntry) => Promise<void>, options: DrainOptions = {}): Promise<DrainResult> {
+  async drain(
+    send: (entry: ObserveOutboxEntry, onCheckpoint: (checkpoint: ObserveCheckpoint) => void) => Promise<void>,
+    options: DrainOptions = {},
+  ): Promise<DrainResult> {
     const notify = options.notify;
     await this.refreshOrKeepLastKnown(notify);
     if (this.drainInProgress) {
@@ -732,7 +789,8 @@ export class ObserveOutbox {
         return promise;
       });
     const now = options.now ?? Date.now;
-    const warnedStale = new Set<string>();
+    let staleAttempts = 0;
+    let oldestAgeMs = 0;
     let delivered = 0;
     let failures = 0;
     const maxSends = options.maxSends ?? Number.POSITIVE_INFINITY;
@@ -741,8 +799,8 @@ export class ObserveOutbox {
     /**
      * Sessions set aside for the rest of this drain: their entries stay queued
      * in order, but captures from other sessions are still attempted. A
-     * session steps aside when its head capture is permanently refused, just
-     * failed with a retryable error, or is not yet due (#3520, COS-825).
+     * session steps aside when its head capture fails (#3520, COS-825).
+     * nextDueEntry also skips sessions still inside their persisted backoff.
      */
     const setAsideSessions = new Set<string>();
     const deliverable = (entry: ObserveOutboxEntry): boolean =>
@@ -750,25 +808,16 @@ export class ObserveOutbox {
     try {
       while (failures < maxAttempts && delivered < maxSends) {
         await this.refreshOrKeepLastKnown(notify);
-        const spilled = await this.firstSpillEntry(deliverable);
-        const entry = spilled ?? this.entries.find(deliverable);
+        const entry = await this.nextDueEntry(deliverable, now());
         if (!entry) break;
-        if (!entryIsDue(entry, now())) {
-          // The persisted backoff holds across drains and processes: skip this
-          // session now, and let later sessions deliver in this drain.
-          setAsideSessions.add(entry.sessionKey);
-          continue;
+        const ageMs = now() - Date.parse(entry.queuedAt);
+        if (ageMs > SERVER_IDEMPOTENCY_WINDOW_MS) {
+          staleAttempts += 1;
+          oldestAgeMs = Math.max(oldestAgeMs, ageMs);
         }
-        const queuedAtMs = Date.parse(entry.queuedAt);
-        if (Number.isFinite(queuedAtMs) && now() - queuedAtMs > SERVER_IDEMPOTENCY_WINDOW_MS && !warnedStale.has(entry.id)) {
-          warnedStale.add(entry.id);
-          notify?.(
-            `Remnic observe outbox: replaying a capture queued ${Math.round((now() - queuedAtMs) / 60_000)} minutes ago; the daemon only remembers a bounded window of recent observe idempotency keys (about two hours at typical load on current releases; older daemons remembered only their most recent 512 keys, roughly 15 minutes), so a duplicate is possible if the original request was already accepted`,
-            "warning"
-          );
-        }
+        let checkpoint: ObserveCheckpoint | undefined;
         try {
-          await send(entry);
+          await send(entry, (accepted) => { checkpoint = accepted; });
         } catch (err) {
           const failureClass = err instanceof Error ? classifyObserveFailure(err) : "retry-ambiguous";
           // Every failed send persists its attempt and a capped, jittered delay,
@@ -788,7 +837,7 @@ export class ObserveOutbox {
           const base = Math.min(hinted ?? backoffBaseMs * 2 ** exponent, maxRetryAfterMs);
           const jitter = 1 + (Math.random() * 2 - 1) * jitterRatio;
           const delayMs = Math.min(maxRetryAfterMs, Math.max(0, Math.round(base * jitter)));
-          await this.recordRetryState(entry.id, attempts, new Date(now() + delayMs).toISOString());
+          await this.recordRetryState(entry, attempts, new Date(now() + delayMs).toISOString(), checkpoint);
           if (failureClass === "permanent") {
             const reason = err instanceof Error ? err.message : String(err);
             const status = err instanceof RemnicHttpError ? `HTTP ${err.status}: ` : "";
@@ -823,7 +872,19 @@ export class ObserveOutbox {
         this.counters.delivered += 1;
       }
     } finally {
-      this.drainInProgress = false;
+      try {
+        if (notify && staleAttempts > 0 && await claimStaleNotice(this.filePath)) {
+          const oldest = Math.round(oldestAgeMs / 60_000);
+          notify(
+            `Remnic observe outbox: retried ${staleAttempts} stale capture${staleAttempts === 1 ? "" : "s"} (oldest ${oldest} min); duplicates possible beyond the daemon's deduplication window.`,
+            "warning"
+          );
+        }
+      } catch {
+        // The originating UI may have closed during replay. Never mask a drain error.
+      } finally {
+        this.drainInProgress = false;
+      }
     }
     const foreign =
       (await this.spillForeignCount(eligible)) + this.entries.filter((entry) => !eligible(entry)).length;

@@ -9,6 +9,7 @@
 import { z } from "zod";
 
 import type { MemoryFile, PluginConfig } from "./types.js";
+import type { DreamTransitionReport } from "./maintenance/dream-transitions.js";
 import { normalizeRecallTokens, countRecallTokenOverlap } from "./recall-tokenization.js";
 import { runPostConsolidationMaterialize } from "./connectors/codex-materialize-runner.js";
 import type { MaterializeResult, RolloutSummaryInput } from "./connectors/codex-materialize.js";
@@ -19,6 +20,11 @@ import { resolvePipelineProcessingCapabilities } from "./capabilities.js";
 // Re-export resolveExtensionsRoot for backward compatibility — existing
 // consumers that import from semantic-consolidation.ts continue to work.
 export { resolveExtensionsRoot } from "./memory-extension-host/index.js";
+export {
+  dreamTransitionSchema,
+  type DreamTransition,
+  type DreamTransitionReport,
+} from "./maintenance/dream-transitions.js";
 
 // Operator vocabulary (issue #561).  The types and validators live in a
 // standalone `consolidation-operator.ts` module so `storage.ts` can import
@@ -55,6 +61,8 @@ export interface SemanticConsolidationResult {
   memoriesArchived: number;
   errors: number;
   clusters: ConsolidationCluster[];
+  /** Present only for explicit REM proposals; dry runs report the planned delta. */
+  dream?: DreamTransitionReport;
 }
 
 /**

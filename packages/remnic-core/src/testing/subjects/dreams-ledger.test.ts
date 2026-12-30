@@ -10,6 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { runDreamsPhase, type DreamsPhase, type DreamsRunResultInternal } from "../../maintenance/dreams-ledger.js";
 import { runWeeklyDreamMissingLinkSynthesis } from "../../maintenance/dream-weekly-synthesis.js";
+import { runDreamTransitions } from "../../maintenance/dream-transitions.js";
+import { StorageManager } from "../../storage.js";
 import {
   type LifecycleSubject,
   runLifecycleMatrix,
@@ -44,6 +46,14 @@ const subject: LifecycleSubject<DreamsLedgerState> = {
       phase: state.phase,
       dryRun: true,
     });
+    // Every lifecycle replay must score the duplicate without persisting either proposal.
+    const storage = new StorageManager(state.memoryDir);
+    const proposal = { op: "new", category: "fact", content: "Daily test report." } as const;
+    const preview = await runDreamTransitions(storage, [], [proposal, proposal], Date.now(), true);
+    assert.equal(preview.metrics.accepted, 1);
+    assert.equal(preview.metrics.redundant, 1);
+    assert.deepEqual(preview.writtenIds, []);
+    assert.deepEqual(await storage.readAllMemories(), []);
     // The coverage manifest also maps dream-weekly-synthesis.ts here: exercise
     // the real weekly pass on this memoryDir (no graph files -> empty result).
     state.weekly = await runWeeklyDreamMissingLinkSynthesis(state.memoryDir, {

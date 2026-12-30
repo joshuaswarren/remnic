@@ -1,4 +1,5 @@
 import { log } from "../logger.js";
+import { getHotQuery, queryEmbeddingKey, setHotQuery } from "../qmd-recall-cache.js";
 import {
   resolveMemoryLifecycleCapabilities,
   resolveLocalLlmCapabilities,
@@ -91,7 +92,7 @@ export class EmbedHelper {
   ): Promise<EmbedWithProviderResult | null> {
     const provider = this.getProvider();
     if (!provider) return null;
-    const result = await this.callEmbed(text, provider, options.signal, "query");
+    const result = await this.embedQuery(text, provider, options.signal);
     if (result) {
       return {
         vector: result,
@@ -101,7 +102,7 @@ export class EmbedHelper {
     if (provider.type !== "host") return null;
     const fallbackProvider = this.resolveProvider({ includeHost: false });
     if (!fallbackProvider) return null;
-    const fallbackResult = await this.callEmbed(text, fallbackProvider, options.signal, "query");
+    const fallbackResult = await this.embedQuery(text, fallbackProvider, options.signal);
     return fallbackResult
       ? {
           vector: fallbackResult,
@@ -117,7 +118,7 @@ export class EmbedHelper {
   ): Promise<EmbedWithProviderResult | null> {
     const provider = this.resolveFallbackProviderForIdentity(identity);
     if (!provider) return null;
-    const result = await this.callEmbed(text, provider, options.signal, "query");
+    const result = await this.embedQuery(text, provider, options.signal);
     return result
       ? {
           vector: result,
@@ -314,6 +315,16 @@ export class EmbedHelper {
       if (provider) return provider;
     }
     return undefined;
+  }
+
+  private async embedQuery(text: string, provider: ProviderConfig, signal?: AbortSignal): Promise<number[] | null> {
+    signal?.throwIfAborted();
+    const key = queryEmbeddingKey(this, provider, text);
+    const hit = getHotQuery<number[]>(key);
+    if (hit) return hit;
+    const vector = await this.callEmbed(text, provider, signal, "query");
+    if (vector && !signal?.aborted) setHotQuery(key, vector);
+    return vector;
   }
 
   private async callEmbed(

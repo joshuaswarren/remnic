@@ -1,0 +1,103 @@
+name: Teardown scripts
+
+# No path filter: the scripts execute repository code, so any change can break one.
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: teardown-scripts-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  run-twice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      # Without dependencies, teardown #1 skips its contradiction-scan pass.
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/check-teardown-scripts.mjs
+
+  graph-recall-pagerank-receipts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Each run fails unless its results match the pinned receipts.log. `shell: bash`
+      # turns on pipefail, so tee cannot hide that failure.
+      - run: ./teardowns/graph-recall-pagerank/run.sh | tee "$RUNNER_TEMP/first.log"
+        shell: bash
+      - run: ./teardowns/graph-recall-pagerank/run.sh | tee "$RUNNER_TEMP/second.log"
+        shell: bash
+      - run: cmp "$RUNNER_TEMP/first.log" "$RUNNER_TEMP/second.log"
+
+  hnsw-recall-receipts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # `unshare --net` leaves the script no network interface but a loopback that is
+      # down. The curl check fails the job if that isolation ever stops working.
+      - name: Match the pinned receipts with no network
+        shell: bash
+        run: |
+          offline() { sudo unshare --net sudo -u "$(id -un)" env "PATH=$PATH" "$@"; }
+          curl --silent --head --max-time 10 https://github.com > /dev/null
+          if offline curl --silent --head --max-time 10 https://github.com > /dev/null; then
+            echo "::error::the sandbox can reach the network"
+            exit 1
+          fi
+          offline ./docs/teardowns/hnsw-recall/run.sh
+
+  sparse-kv-dflash2-receipts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+        working-directory: docs/teardowns/sparse-kv-dflash2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sha256sum --check --strict SHA256SUMS
+      # SHA256SUMS pins receipts.log, so each run must hash to that pin.
+      - name: Run twice and compare each output hash with the pin
+        run: |
+          pinned="$(awk '$2 == "receipts.log" { print $1 }' SHA256SUMS)"
+          test -n "$pinned"
+          for n in 1 2; do
+            ./run.py > "$RUNNER_TEMP/run-$n.log"
+            actual="$(sha256sum < "$RUNNER_TEMP/run-$n.log" | cut -d ' ' -f 1)"
+            echo "run $n: $actual (pinned: $pinned)"
+            test "$actual" = "$pinned"
+          done

@@ -8,6 +8,9 @@ import {
   MCP_GIT_CONTEXT_SCHEMA_PROPS_IGNORED,
 } from "./access-mcp-admin-tools.js";
 import { readFile } from "node:fs/promises";
+import { z } from "zod";
+import { writeFileAtomically } from "./maintenance/atomic-file.js";
+import { isNotFoundError } from "./utils/errno.js";
 import type { Readable, Writable } from "node:stream";
 // Importing access-operations registers the pilot boundary operations
 // (memory_get / memory_search / memory_store) as a side effect; callTool
@@ -439,6 +442,10 @@ async function getMcpServerVersion(): Promise<string> {
   }
 }
 
+const sessionClientInfo = z.object({ name: z.string(), version: z.string().optional() });
+type McpSessionClientInfo = z.infer<typeof sessionClientInfo>;
+const sessionStore = z.object({ sessions: z.record(z.string(), sessionClientInfo.optional().catch(undefined)) });
+
 export class EngramMcpServer {
   private readonly frames = new McpFrameReader();
   /** The form of the first frame on this connection. Replies use the same form. */
@@ -455,7 +462,10 @@ export class EngramMcpServer {
    * metadata. Subsequent requests from the same client include this header,
    * allowing per-session clientInfo lookup without cross-session leaks.
    */
-  private clientInfoBySession = new Map<string, { name: string; version?: string }>();
+  private clientInfoBySession = new Map<string, McpSessionClientInfo>();
+  private readonly sessionStorePath?: string;
+  private sessionStoreLoad?: Promise<void>;
+  private sessionStoreWriteQueue: Promise<void> = Promise.resolve();
   /**
    * Session IDs generated during initialize, keyed by caller-supplied correlation
    * ID (unique per HTTP request) to avoid collisions when multiple clients send
@@ -525,8 +535,10 @@ export class EngramMcpServer {
       sessionDeltaVisible?: boolean;
       correctionVisible?: boolean;
       chatVisible?: boolean;
+      sessionStorePath?: string;
     } = {}
   ) {
+    this.sessionStorePath = options.sessionStorePath;
     this.citationsEnabled = options.citationsEnabled === true;
     this.citationsAutoDetect = options.citationsAutoDetect !== false;
     this.emitLegacyTools = options.emitLegacyTools !== false;
@@ -605,7 +617,7 @@ export class EngramMcpServer {
             },
             qcq: { type: "boolean", description: "Opt in to QCQ framing: the query is stated before and after the recalled context (Workbooks #273)." },
             holdoutRate: { type: "number", minimum: 0.1, maximum: 0.15, description: "Opt in to the PAWL holdout (Workbook #363): withhold this share of the session's injectable facts and record both arms; needs sessionKey." },
-            watercooler: { type: "boolean", description: "Opt in to the watercooler (G27): also report patterns that recur in other projects you may already search; context and results are unchanged." },
+            watercooler: { type: "boolean", description: "Opt in to the watercooler (G27): also report patterns that recur in other projects you may already search; context and results are unchanged. ORs with the watercoolerRecallEnabled config flag (G19), which runs it on every recall." },
             searchOptions: engramRecallSearchOptionsMcpProperty,
             deadlineMs: {
               type: "number", minimum: 0,
@@ -2173,6 +2185,46 @@ export class EngramMcpServer {
     // chatgpt_memory_inspector) are left untouched.
     this.tools = applyToolOutputSchemas(this.tools, CANONICAL_MCP_PREFIX, LEGACY_MCP_PREFIX);
   }
+
+  async ensureSessionStoreLoaded(): Promise<void> {
+    const storePath = this.sessionStorePath;
+    if (!storePath) return;
+    this.sessionStoreLoad ??= (async () => {
+      let raw: string;
+      try {
+        raw = await readFile(storePath, "utf8");
+      } catch (err) {
+        if (!isNotFoundError(err)) {
+          log.warn(`MCP session store unreadable; starting with in-memory sessions only: ${err}`);
+        }
+        return;
+      }
+      try {
+        const { sessions } = sessionStore.parse(JSON.parse(raw));
+        for (const [sessionId, info] of Object.entries(sessions)) {
+          if (this.clientInfoBySession.size >= 1000) break;
+          if (info) this.clientInfoBySession.set(sessionId, info);
+        }
+      } catch (err) {
+        log.warn(`MCP session store invalid; starting with in-memory sessions only: ${err}`);
+      }
+    })();
+    await this.sessionStoreLoad;
+  }
+
+  private async persistSessionStore(): Promise<void> {
+    if (!this.sessionStorePath) return;
+    const storePath = this.sessionStorePath;
+    this.sessionStoreWriteQueue = this.sessionStoreWriteQueue.then(async () => {
+      const sessions = Object.fromEntries(this.clientInfoBySession);
+      await writeFileAtomically(storePath, JSON.stringify({ version: 1, sessions }), undefined, 0o600);
+    }).catch((err) => {
+      // Session metadata is reconstructible; a failed write must not fail initialize.
+      log.warn(`MCP session store persist failed; continuing with in-memory sessions: ${err}`);
+    });
+    await this.sessionStoreWriteQueue;
+  }
+
   /** Get clientInfo for a specific MCP session. Returns undefined for non-MCP requests. */
   getClientInfo(sessionId?: string): { name: string; version?: string } | undefined {
     if (sessionId) {
@@ -2187,6 +2239,7 @@ export class EngramMcpServer {
     return sid;
   }
   async handleRequest(request: JsonRpcRequest, options?: McpRequestOptions): Promise<Record<string, unknown> | null> {
+    await this.ensureSessionStoreLoaded();
     const id = request.id ?? null;
     const method = request.method ?? "";
 
@@ -2224,6 +2277,7 @@ export class EngramMcpServer {
           const firstKey = this.clientInfoBySession.keys().next().value;
           if (firstKey) this.clientInfoBySession.delete(firstKey);
         }
+        await this.persistSessionStore();
       }
       const version = await getMcpServerVersion();
       // Store session ID keyed by correlation ID (unique per HTTP request) so
@@ -2668,7 +2722,7 @@ export class EngramMcpServer {
         if (guidance.length > 0) {
           return {
             ...response,
-            context: (((response as Record<string, unknown>).context as string) ?? "") + guidance,
+            context: (response.context ?? "") + guidance,
             citations,
           };
         }

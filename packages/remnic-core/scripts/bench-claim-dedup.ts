@@ -10,13 +10,12 @@
  *     token-Jaccard per pair).
  *
  *   - `indexed`: `deduplicateRecallCandidatesByClaim` — inverted
- *     key/token -> group indexes mark candidate groups; the scan skips
- *     unmarked pairs with one flag read (unmarked pairs can never reach
- *     the >=0.5 clamped threshold). Saturated posting lists drop the
- *     index after 32 straight full-cover candidates.
+ *     key/token indexes count shared tokens and select the earliest
+ *     matching group among those reached by the postings. After 32
+ *     consecutive hits on a majority of groups, use the ordered scan.
  *
  * Arms alternate per rep so drift lands on both sides evenly. Parity is
- * asserted: results, collapsedCount and groupSizes must be identical on
+ * asserted: ordered representative IDs and collapsedCount must agree on
  * every rep.
  *
  * Usage: tsx packages/remnic-core/scripts/bench-claim-dedup.ts

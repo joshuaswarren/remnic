@@ -1,6 +1,6 @@
 {
   "name": "@remnic/cli",
-  "version": "10.0.274",
+  "version": "10.0.306",
   "description": "CLI for Remnic memory — init, query, doctor, daemon management",
   "type": "module",
   "main": "dist/index.js",
@@ -39,21 +39,21 @@
     "yaml": "^2.4.2"
   },
   "peerDependencies": {
-    "@remnic/bench": "^10.0.274",
-    "@remnic/plugin-openclaw": "^10.0.274",
-    "@remnic/export-weclone": "^10.0.274",
-    "@remnic/import-weclone": "^10.0.274",
-    "@remnic/import-chatgpt": "^10.0.274",
-    "@remnic/import-claude": "^10.0.274",
-    "@remnic/import-gemini": "^10.0.274",
-    "@remnic/import-lossless-claw": "^10.0.274",
-    "@remnic/import-mem0": "^10.0.274",
-    "@remnic/import-supermemory": "^10.0.274",
-    "@remnic/import-okf": "^10.0.274",
-    "@remnic/connector-limitless": "^10.0.274",
-    "@remnic/connector-bee": "^10.0.274",
-    "@remnic/connector-omi": "^10.0.274",
-    "@remnic/capture-audio": "^10.0.274"
+    "@remnic/bench": "^10.0.306",
+    "@remnic/plugin-openclaw": "^10.0.306",
+    "@remnic/export-weclone": "^10.0.306",
+    "@remnic/import-weclone": "^10.0.306",
+    "@remnic/import-chatgpt": "^10.0.306",
+    "@remnic/import-claude": "^10.0.306",
+    "@remnic/import-gemini": "^10.0.306",
+    "@remnic/import-lossless-claw": "^10.0.306",
+    "@remnic/import-mem0": "^10.0.306",
+    "@remnic/import-supermemory": "^10.0.306",
+    "@remnic/import-okf": "^10.0.306",
+    "@remnic/connector-limitless": "^10.0.306",
+    "@remnic/connector-bee": "^10.0.306",
+    "@remnic/connector-omi": "^10.0.306",
+    "@remnic/capture-audio": "^10.0.306"
   },
   "peerDependenciesMeta": {
     "@remnic/bench": {

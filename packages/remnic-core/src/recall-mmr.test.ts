@@ -39,17 +39,19 @@ test("each candidate's text is read once per pass, however many pairs it is in",
 });
 
 test("selection matches scoring every remaining candidate against every selected one", () => {
-  const words = ["amber", "basalt", "cedar", "delta", "ember", "fjord"];
+  const words = Array.from({ length: 131 }, (_, w) => `term${w}`);
+  words.push("北京", "京都", "Résumé", "Αθήνα");
   const pool = Array.from({ length: 24 }, (_, i) =>
     makeCandidate(
       `c${i}`,
-      words.filter((_word, w) => (i * 7 + w * 5) % 11 < 5).join(" "),
+      i === 0 ? "" : words.filter((_word, w) => (i * 7 + w * 5) % 23 < 11).join(" "),
       ((i * 37) % 24) / 24,
     ),
   );
+  const tokensByCandidate = new Map(pool.map((candidate) => [candidate, normalizeTokens(candidate.content)]));
   const similarity = (a: MmrCandidate, b: MmrCandidate): number => {
-    const left = normalizeTokens(a.content);
-    const right = normalizeTokens(b.content);
+    const left = tokensByCandidate.get(a)!;
+    const right = tokensByCandidate.get(b)!;
     const shared = [...left].filter((token) => right.has(token)).length;
     return shared === 0 ? 0 : shared / (left.size + right.size - shared);
   };
@@ -296,6 +298,19 @@ test("normalizeTokens lowercases and strips punctuation", () => {
   );
   assert.deepEqual([...normalizeTokens("")], []);
   assert.deepEqual([...normalizeTokens("   ")], []);
+});
+
+test("normalizeTokens preserves ordered Unicode runs and symbol-only fallback", () => {
+  assert.deepEqual(
+    [...normalizeTokens("Café—CAFÉ, Ελληνικά / ٣٤_ß\u0301word!")],
+    ["café", "ελληνικά", "٣٤", "ß", "word"],
+  );
+  // Only the mixed run is expanded; nearby words stay whole.
+  assert.deepEqual(
+    [...normalizeTokens("Hello ab東京12 HELLO 𠀀𠀀 world")],
+    ["hello", "a", "b", "東", "京", "1", "2", "𠀀", "world"],
+  );
+  assert.deepEqual([...normalizeTokens(" \t★…★\n𝄞 ")], ["★", "…", "𝄞"]);
 });
 
 test("applyMmrToCandidates end-to-end: duplicate sentences reduced vs disabled", () => {

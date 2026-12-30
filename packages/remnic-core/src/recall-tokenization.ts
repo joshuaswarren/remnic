@@ -54,30 +54,38 @@ function addUnsegmentableRecallSegment(tokens: Set<string>, segment: string, sto
   }
 }
 
-function isUnsegmentableRecallToken(token: string): boolean {
-  const chars = [...token].filter((ch) => /[\p{L}\p{N}\p{M}]/u.test(ch) || isUnsegmentableRecallChar(ch));
-  return (
-    chars.length > 0 &&
-    chars.some(isUnsegmentableRecallChar) &&
-    chars.every((ch) => isUnsegmentableRecallChar(ch) || isRecallCombiningMark(ch))
-  );
-}
-
-function addBridgedUnsegmentableRecallSegments(tokens: Set<string>, cleaned: string, stopWords: ReadonlySet<string>): void {
+function addMixedRecallToken(tokens: Set<string>, token: string, minLength: number, stopWords: ReadonlySet<string>): void {
   let segment = "";
-  const flushSegment = () => {
-    addUnsegmentableRecallSegment(tokens, segment, stopWords);
+  let unsegmentable = false;
+  const flush = () => {
+    if (unsegmentable) addUnsegmentableRecallSegment(tokens, segment, stopWords);
+    else if (shouldKeepRecallToken(segment, minLength, stopWords)) tokens.add(segment);
     segment = "";
   };
+  for (const ch of token) {
+    const next: boolean = isUnsegmentableRecallChar(ch) || (unsegmentable && isRecallCombiningMark(ch));
+    if (segment && next !== unsegmentable) flush();
+    unsegmentable = next;
+    segment += ch;
+  }
+  flush();
+}
 
-  for (const token of cleaned.split(/\s+/)) {
-    if (isUnsegmentableRecallToken(token)) {
-      segment += token;
-    } else {
-      flushSegment();
+function addBridgedUnsegmentableRecallSegments(tokens: Set<string>, words: string[], stopWords: ReadonlySet<string>): void {
+  let segment = "";
+  for (const word of words) {
+    // Cleaned words contain only letters, numbers, marks and the two long-vowel marks.
+    if (
+      isUnsegmentableRecallChar(word) &&
+      [...word].every((ch) => isUnsegmentableRecallChar(ch) || isRecallCombiningMark(ch))
+    ) {
+      segment += word;
+    } else if (segment) {
+      addUnsegmentableRecallSegment(tokens, segment, stopWords);
+      segment = "";
     }
   }
-  flushSegment();
+  if (segment) addUnsegmentableRecallSegment(tokens, segment, stopWords);
 }
 
 export function normalizeRecallTokenSet(
@@ -95,49 +103,15 @@ export function normalizeRecallTokenSet(
   if (cleaned.length === 0) return new Set();
 
   const tokens = new Set<string>();
-  if (!isUnsegmentableRecallChar(cleaned)) {
-    for (const token of cleaned.split(/\s+/)) {
-      if (shouldKeepRecallToken(token, minTokenLength, stopWords)) tokens.add(token);
-    }
-    return tokens;
-  }
-  addBridgedUnsegmentableRecallSegments(tokens, cleaned, stopWords);
-  for (const token of cleaned.split(/\s+/)) {
-    if (!token) continue;
-    if ([...token].some(isUnsegmentableRecallChar)) {
-      let segment = "";
-      let unsegmentableSegment = "";
-      const flushSegment = () => {
-        if (shouldKeepRecallToken(segment, minTokenLength, stopWords)) {
-          tokens.add(segment);
-        }
-        segment = "";
-      };
-      const flushUnsegmentableSegment = () => {
-        addUnsegmentableRecallSegment(tokens, unsegmentableSegment, stopWords);
-        unsegmentableSegment = "";
-      };
-      for (const ch of token) {
-        if (!/[\p{L}\p{N}\p{M}]/u.test(ch) && !isUnsegmentableRecallChar(ch)) continue;
-        if (isUnsegmentableRecallChar(ch)) {
-          flushSegment();
-          unsegmentableSegment += ch;
-        } else if (isRecallCombiningMark(ch)) {
-          if (unsegmentableSegment.length > 0) {
-            unsegmentableSegment += ch;
-          } else {
-            segment += ch;
-          }
-        } else {
-          flushUnsegmentableSegment();
-          segment += ch;
-        }
-      }
-      flushUnsegmentableSegment();
-      flushSegment();
-      continue;
-    }
-    if (shouldKeepRecallToken(token, minTokenLength, stopWords)) {
+  const words = cleaned.split(" ");
+  const hasUnsegmentable = isUnsegmentableRecallChar(cleaned);
+  if (hasUnsegmentable) addBridgedUnsegmentableRecallSegments(tokens, words, stopWords);
+  for (const token of words) {
+    if (hasUnsegmentable && isUnsegmentableRecallChar(token)) {
+      // A whole word already in the bridge has all its n-grams. Leading marks split off below.
+      if (tokens.has(token) && !/^\p{M}/u.test(token)) continue;
+      addMixedRecallToken(tokens, token, minTokenLength, stopWords);
+    } else if (shouldKeepRecallToken(token, minTokenLength, stopWords)) {
       tokens.add(token);
     }
   }
@@ -211,12 +185,15 @@ function normalizeEnglishWord(word: string): string {
   // Only plain words: anything with a digit is an identifier, and short or
   // roman-numeral words ("www", "viii") must not lose letters.
   if (!/^\p{Script=Latin}+$/u.test(word)) return word;
-  const capped = word.length >= 4 && !ROMAN_NUMERAL.test(word) ? word.replace(/(\p{L})\1{2,}/gu, "$1$1") : word;
-  return BRITISH_TO_AMERICAN.get(capped) ?? capped;
+  // Avoid a global replacement per ordinary word when no letter repeats three times.
+  if (word.length >= 4 && /(\p{L})\1\1/u.test(word) && !ROMAN_NUMERAL.test(word)) {
+    word = word.replace(/(\p{L})\1{2,}/gu, "$1$1");
+  }
+  return BRITISH_TO_AMERICAN.get(word) ?? word;
 }
 
-/** N1 + N2 normalization of free prose. Apply to queries and documents alike. */
-export function normalizeRecallSurface(value: string): string {
+function normalizeTypography(value: string): string {
+  if (!/\P{ASCII}/u.test(value)) return value;
   return value
     .normalize("NFKC")
     .replace(/[\u2018\u2019\u201a\u201b\u2032]/g, "'")
@@ -225,8 +202,12 @@ export function normalizeRecallSurface(value: string): string {
     // Accents are stripped from Latin letters only; marks in other scripts carry meaning.
     .normalize("NFD")
     .replace(/(\p{Script=Latin})\p{M}+/gu, "$1")
-    .normalize("NFC")
-    .toLowerCase()
+    .normalize("NFC");
+}
+
+function expandContractions(value: string): string {
+  if (!value.includes("'")) return value;
+  return value
     .replace(/\bwon't\b/g, "will not")
     .replace(/\bcan't\b/g, "can not")
     .replace(/\bshan't\b/g, "shall not")
@@ -238,7 +219,12 @@ export function normalizeRecallSurface(value: string): string {
     .replace(/(?<=\p{L})'ll\b/gu, " will")
     .replace(/(?<=\p{L})'d\b/gu, " would")
     .replace(/\bi'm\b/g, "i am")
-    .replace(/(?<=\p{L})'s\b/gu, "")
+    .replace(/(?<=\p{L})'s\b/gu, "");
+}
+
+/** N1 + N2 normalization of free prose. Apply to queries and documents alike. */
+export function normalizeRecallSurface(value: string): string {
+  return expandContractions(normalizeTypography(value).toLowerCase())
     .replace(/(?<=\p{L})-(?=\p{L})/gu, " ")
     .replace(/[\p{L}\p{N}\p{M}]+/gu, normalizeEnglishWord);
 }
@@ -316,6 +302,26 @@ function collapseForPhraseMatch(value: string): string {
   return value.toLowerCase().normalize("NFC").replace(/\s+/g, " ");
 }
 
+function countProseOverlap(tokens: string[], text: string): number {
+  const remaining = new Set(tokens);
+  // With ASCII and no apostrophes, surface normalization acts independently on
+  // each word. Hyphens are already token boundaries. Fold each distinct word
+  // once, without rebuilding the whole document and tokenizing it again.
+  if (/[^\x00-\x7f]|'/.test(text)) {
+    return countRecallTokenOverlap(remaining, normalizeRecallSurface(text));
+  }
+  const words = new Set(text.toLowerCase().match(/[a-z0-9]+/g));
+  const total = remaining.size;
+  for (const word of words) {
+    const token = normalizeEnglishWord(word);
+    if (token.length >= 3 && !DEFAULT_RECALL_STOP_WORD_SET.has(token)) {
+      remaining.delete(token);
+      if (!remaining.size) break;
+    }
+  }
+  return total - remaining.size;
+}
+
 /**
  * Lexical score of `text` in [0, 1]. A verbatim quoted phrase (case- and
  * whitespace-insensitive) is a full match; otherwise the share of query tokens
@@ -328,9 +334,7 @@ export function scoreRecallSearchText(query: RecallSearchQuery, text: string): n
   }
   const total = query.tokens.length + query.phraseTokens.length;
   if (total === 0) return 0;
-  const prose = query.tokens.length > 0
-    ? countRecallTokenOverlap(new Set(query.tokens), normalizeRecallSurface(text))
-    : 0;
+  const prose = query.tokens.length > 0 ? countProseOverlap(query.tokens, text) : 0;
   const raw = query.phraseTokens.length > 0 ? countRecallTokenOverlap(new Set(query.phraseTokens), text) : 0;
   const score = (prose + raw) / total;
   return query.phrases.length > 0 ? Math.min(score, PARTIAL_PHRASE_SCORE) : score;

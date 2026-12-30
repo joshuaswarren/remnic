@@ -183,12 +183,12 @@ def get_embedder(model_id: str) -> Any:
 
 
 def embed_with_hash(texts: list[str], np: Any) -> Any:
-    vectors = np.zeros((len(texts), HASH_EMBED_DIM), dtype="float32")
-    for row_index, text in enumerate(texts):
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        for byte_index in range(HASH_EMBED_DIM):
-            vectors[row_index, byte_index] = (digest[byte_index % len(digest)] / 255.0) - 0.5
-    return vectors
+    digest_size = hashlib.sha256().digest_size
+    digests = b"".join(hashlib.sha256(text.encode("utf-8")).digest() for text in texts)
+    # Match the scalar transform's float64 math before rounding to float32.
+    values = np.frombuffer(digests, dtype=np.uint8) / 255.0 - 0.5
+    rows = values.astype("float32").reshape(len(texts), digest_size)
+    return np.take(rows, np.arange(HASH_EMBED_DIM) % digest_size, axis=1)
 
 
 def embed_texts(texts: list[str], model_id: str) -> tuple[Any, Any, Any]:
