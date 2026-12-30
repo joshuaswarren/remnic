@@ -56,6 +56,10 @@ Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
 Teardown #3: [the graph-recall PageRank kernel](./candidate-3-graph-pagerank.md).
 
+## Weekly roundups
+
+- [2026-12-29](./2026-12-29-weekly-roundup.md): graph-recall PageRank, and sparse KV + DFlash2
+
 ## Index
 
 | # | Date | Teardown | Repro script |

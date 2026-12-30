@@ -1,0 +1,93 @@
+{
+ "harness": "benchmarks.aba_sparse_spec",
+ "workload": {
+  "prefix_len": 4096,
+  "sparsity": 0.0,
+  "root_prefix": 4096,
+  "suffix_len": 256,
+  "gen": 128,
+  "requests": 4,
+  "superblocks": 2,
+  "seed": 0,
+  "prompt_ids_sha256": "cfb438b6f1511019965666f0236d8c1fcd205fe1153098634cf11716602c125d"
+ },
+ "target": "gemma-4-E2B-it-Q4_0.gguf",
+ "arms": {
+  "baseline": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=false, no drafter"
+  },
+  "splice": {
+   "url": "http://127.0.0.1:18092",
+   "request": "door /v1/completions, session root lease, managed rounds",
+   "mode": "managed-decode",
+   "engine": "",
+   "spec_decode_active": true
+  }
+ },
+ "drafter": {
+  "file": "gemma-4-e2b-it-dflash2-Q8_0.gguf",
+  "sha256": "6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b",
+  "bytes": 359252928,
+  "general.name": "Hf V1_S1_Nosc",
+  "architecture": "dflash",
+  "variant": "dflash2",
+  "block_size": 8,
+  "target_layers": [
+   3,
+   13,
+   23,
+   33
+  ],
+  "base_model": {},
+  "tensors": 81
+ },
+ "baseline": {
+  "requests": 16,
+  "tok_s": 96.01112808495222,
+  "prompt_n": 69632,
+  "restored": 0,
+  "mean_wall_s": 46.6662940445
+ },
+ "splice": {
+  "requests": 16,
+  "tok_s": 211.95270686649172,
+  "prompt_n": 4096,
+  "restored": 16,
+  "mean_wall_s": 21.144301482375013
+ },
+ "parity": {
+  "identical": 14,
+  "total": 16
+ },
+ "spec": {
+  "offered": 84,
+  "accepted": 2,
+  "accept_rate": 0.023809523809523808,
+  "rounds": 2030,
+  "tokens_per_round": 1.0088669950738915
+ },
+ "decode": {
+  "baseline": {
+   "tokens": 2048,
+   "seconds": 193.149509,
+   "tok_s": 10.603185121221303
+  },
+  "splice": {
+   "tokens": 2048,
+   "seconds": 204.099605,
+   "tok_s": 10.034316332949297
+  },
+  "ratio": 0.9463492543260923
+ },
+ "speedup": 2.2073135063608587,
+ "ci95": [
+  2.189162855353879,
+  2.224954072419853
+ ],
+ "parity_verdict": "FAIL",
+ "verdict": "FAIL",
+ "reasons": [
+  "outputs differ on 2/16 paired requests"
+ ]
+}

@@ -1,0 +1,291 @@
+{
+ "harness": "benchmarks.aba_sparse_spec",
+ "workload": {
+  "prefix_len": 4096,
+  "sparsity": 0.0,
+  "root_prefix": 4096,
+  "suffix_len": 256,
+  "gen": 64,
+  "requests": 4,
+  "superblocks": 2,
+  "seed": 0,
+  "prompt_ids_sha256": "f0431714b2ced790ce47bfbfe1e59d315cd788b0bd85f4ab9133a12e5872c268"
+ },
+ "target": "LFM3-1.7B-Q8_0.gguf",
+ "arms": {
+  "baseline": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=false, no drafter"
+  },
+  "splice": {
+   "url": "http://127.0.0.1:18092",
+   "request": "door /v1/completions, session root lease, managed rounds",
+   "mode": "managed-decode",
+   "engine": "",
+   "spec_decode_active": true
+  },
+  "stock_cache_control": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=true, one slot, no drafter; not timed"
+  }
+ },
+ "drafter": {
+  "file": "LFM3-1.7B-DFlash2-Q8_0.gguf",
+  "sha256": "0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0",
+  "bytes": 368525024,
+  "general.name": "LFM3 1.7B DFlash2 5L B16 Draft15 FullMix Scratch Ep13",
+  "architecture": "dflash",
+  "variant": "dflash2",
+  "block_size": 16,
+  "target_layers": [
+   3,
+   7,
+   11,
+   19,
+   23
+  ],
+  "base_model": {
+   "general.base_model.count": 1,
+   "general.base_model.0.name": "LFM3 1.7B",
+   "general.base_model.0.organization": "LiquidAI",
+   "general.base_model.0.repo_url": "https://huggingface.co/LiquidAI/LFM3-1.7B"
+  },
+  "tensors": 81
+ },
+ "baseline": {
+  "requests": 16,
+  "tok_s": 64.2554683752904,
+  "prompt_n": 69632,
+  "restored": 0,
+  "mean_wall_s": 68.7417062515
+ },
+ "splice": {
+  "requests": 16,
+  "tok_s": 467.7802658988307,
+  "prompt_n": 4096,
+  "restored": 16,
+  "mean_wall_s": 9.444886515749971
+ },
+ "parity": {
+  "identical": 0,
+  "total": 16,
+  "differences": [
+   {
+    "request": 0,
+    "block": 0,
+    "half": 0,
+    "index": 0,
+    "baseline_id": 5974,
+    "splice_id": 2331,
+    "stock_cache_id": 1784,
+    "splice_offered": 4,
+    "splice_accepted": 2
+   },
+   {
+    "request": 1,
+    "block": 0,
+    "half": 0,
+    "index": 1,
+    "baseline_id": 1784,
+    "splice_id": 5974,
+    "stock_cache_id": 1784,
+    "splice_offered": 4,
+    "splice_accepted": 3
+   },
+   {
+    "request": 2,
+    "block": 0,
+    "half": 0,
+    "index": 0,
+    "baseline_id": 1784,
+    "splice_id": 2331,
+    "stock_cache_id": 1784,
+    "splice_offered": 4,
+    "splice_accepted": 2
+   },
+   {
+    "request": 3,
+    "block": 0,
+    "half": 0,
+    "index": 0,
+    "baseline_id": 676,
+    "splice_id": 2331,
+    "stock_cache_id": 676,
+    "splice_offered": 4,
+    "splice_accepted": 2
+   },
+   {
+    "request": 0,
+    "block": 0,
+    "half": 1,
+    "index": 0,
+    "baseline_id": 5974,
+    "splice_id": 2331,
+    "stock_cache_id": 1784,
+    "splice_offered": 4,
+    "splice_accepted": 2
+   },
+   {
+    "request": 1,
+    "block": 0,
+    "half": 1,
+    "index": 1,
+    "baseline_id": 1784,
+    "splice_id": 5974,
+    "stock_cache_id": 1784,
+    "splice_offered": 4,
+    "splice_accepted": 3
+   },
+   {
+    "request": 2,
+    "block": 0,
+    "half": 1,
+    "index": 0,
+    "baseline_id": 1784,
+    "splice_id": 2331,
+    "stock_cache_id": 1784,
+    "splice_offered": 12,
+    "splice_accepted": 10
+   },
+   {
+    "request": 3,
+    "block": 0,
+    "half": 1,
+    "index": 0,
+    "baseline_id": 676,
+    "splice_id": 2331,
+    "stock_cache_id": 676,
+    "splice_offered": 6,
+    "splice_accepted": 2
+   },
+   {
+    "request": 0,
+    "block": 1,
+    "half": 0,
+    "index": 0,
+    "baseline_id": 5974,
+    "splice_id": 2331,
+    "stock_cache_id": 1784,
+    "splice_offered": 4,
+    "splice_accepted": 2
+   },
+   {
+    "request": 1,
+    "block": 1,
+    "half": 0,
+    "index": 1,
+    "baseline_id": 1784,
+    "splice_id": 5974,
+    "stock_cache_id": 1784,
+    "splice_offered": 2,
+    "splice_accepted": 2
+   },
+   {
+    "request": 2,
+    "block": 1,
+    "half": 0,
+    "index": 0,
+    "baseline_id": 1784,
+    "splice_id": 2331,
+    "stock_cache_id": 1784,
+    "splice_offered": 2,
+    "splice_accepted": 2
+   },
+   {
+    "request": 3,
+    "block": 1,
+    "half": 0,
+    "index": 0,
+    "baseline_id": 676,
+    "splice_id": 2331,
+    "stock_cache_id": 676,
+    "splice_offered": 2,
+    "splice_accepted": 1
+   },
+   {
+    "request": 0,
+    "block": 1,
+    "half": 1,
+    "index": 0,
+    "baseline_id": 5974,
+    "splice_id": 2331,
+    "stock_cache_id": 1784,
+    "splice_offered": 2,
+    "splice_accepted": 2
+   },
+   {
+    "request": 1,
+    "block": 1,
+    "half": 1,
+    "index": 1,
+    "baseline_id": 1784,
+    "splice_id": 5974,
+    "stock_cache_id": 1784,
+    "splice_offered": 2,
+    "splice_accepted": 2
+   },
+   {
+    "request": 2,
+    "block": 1,
+    "half": 1,
+    "index": 0,
+    "baseline_id": 1784,
+    "splice_id": 2331,
+    "stock_cache_id": 1784,
+    "splice_offered": 2,
+    "splice_accepted": 2
+   },
+   {
+    "request": 3,
+    "block": 1,
+    "half": 1,
+    "index": 0,
+    "baseline_id": 676,
+    "splice_id": 2331,
+    "stock_cache_id": 676,
+    "splice_offered": 2,
+    "splice_accepted": 2
+   }
+  ],
+  "baseline_repeatable_requests": 4,
+  "baseline_requests": 4
+ },
+ "stock_cache_control": {
+  "requests": 4,
+  "errors": 0,
+  "identical_to_baseline": 8,
+  "splice_identical_to_it": 0,
+  "total": 16,
+  "mean_cache_n": 3836.0
+ },
+ "spec": {
+  "offered": 60,
+  "accepted": 41,
+  "accept_rate": 0.6833333333333333,
+  "rounds": 967,
+  "tokens_per_round": 1.0589451913133403
+ },
+ "decode": {
+  "baseline": {
+   "tokens": 1024,
+   "seconds": 66.359625,
+   "tok_s": 15.431069720481393
+  },
+  "splice": {
+   "tokens": 1024,
+   "seconds": 70.09631,
+   "tok_s": 14.608472257669483
+  },
+  "ratio": 0.9466921297283694
+ },
+ "speedup": 7.2790950115334185,
+ "ci95": [
+  7.176125002017739,
+  7.390096736453067
+ ],
+ "parity_verdict": "FAIL",
+ "verdict": "FAIL",
+ "reasons": [
+  "outputs differ on 16/16 paired requests; first at request 0 index 0"
+ ]
+}
