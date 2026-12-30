@@ -24,6 +24,17 @@ const DEFAULT_EF = Math.max(64, FETCHED * 8);
 const EF_VALUES = [20, 40, 80, DEFAULT_EF, 320, 640];
 
 type Entries = Record<string, { vector: number[] }>;
+interface Counter {
+  count: number;
+}
+/** Totals for one `ef` across every seed; `found` has one entry per seed. */
+interface Tally {
+  ef: number;
+  found: number[];
+  complete: number;
+  kept: number;
+  distances: number;
+}
 /** Returns `count` vectors for one seed: the index entries, then the queries. */
 type Sampler = (count: number, rng: () => number) => number[][];
 
@@ -71,10 +82,9 @@ function fromFile(file: string, dim: number): Sampler {
  * Counts distance calculations in `index.search`. Each one reads the `vector` of
  * exactly one graph node, so counting those reads needs no change to the kernel.
  */
-function countDistances(index: HnswIndex): { count: number } {
-  const counter = { count: 0 };
-  const { nodes } = index as unknown as { nodes: { vector: Float32Array }[] };
-  for (const node of nodes) {
+function countDistances(index: HnswIndex): Counter {
+  const counter: Counter = { count: 0 };
+  for (const node of index["nodes"]) {
     const { vector } = node;
     Object.defineProperty(node, "vector", {
       get() {
@@ -98,7 +108,7 @@ function rescore(entries: Entries, ids: readonly string[], query: number[]): str
 }
 
 function measure(corpus: string, sampler: Sampler, size: number): void {
-  const tallies = EF_VALUES.map((ef) => ({ ef, found: [] as number[], complete: 0, kept: 0, distances: 0 }));
+  const tallies = EF_VALUES.map((ef): Tally => ({ ef, found: [], complete: 0, kept: 0, distances: 0 }));
   for (const seed of SEEDS) {
     const vectors = sampler(size + QUERIES, mulberry32(seed));
     const queries = vectors.splice(size);
