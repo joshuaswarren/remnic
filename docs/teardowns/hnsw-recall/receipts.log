@@ -1,24 +1,35 @@
-[receipt] hnsw-recall repro start (scaffold: synthetic vectors)
-[receipt] git HEAD: 9371c6215
-[receipt] recall uniform n=1000 ef=10 found=362/500 complete-queries=3/50
-[receipt] recall uniform n=1000 ef=20 found=438/500 complete-queries=17/50
-[receipt] recall uniform n=1000 ef=40 found=485/500 complete-queries=37/50
-[receipt] recall uniform n=1000 ef=80 found=499/500 complete-queries=49/50 production
-[receipt] recall uniform n=1000 ef=160 found=500/500 complete-queries=50/50
-[receipt] recall uniform n=4000 ef=10 found=270/500 complete-queries=1/50
-[receipt] recall uniform n=4000 ef=20 found=354/500 complete-queries=4/50
-[receipt] recall uniform n=4000 ef=40 found=443/500 complete-queries=12/50
-[receipt] recall uniform n=4000 ef=80 found=491/500 complete-queries=41/50 production
-[receipt] recall uniform n=4000 ef=160 found=499/500 complete-queries=49/50
-[receipt] recall clustered n=1000 ef=10 found=494/500 complete-queries=44/50
-[receipt] recall clustered n=1000 ef=20 found=500/500 complete-queries=50/50
-[receipt] recall clustered n=1000 ef=40 found=500/500 complete-queries=50/50
-[receipt] recall clustered n=1000 ef=80 found=500/500 complete-queries=50/50 production
-[receipt] recall clustered n=1000 ef=160 found=500/500 complete-queries=50/50
-[receipt] recall clustered n=4000 ef=10 found=457/500 complete-queries=22/50
-[receipt] recall clustered n=4000 ef=20 found=487/500 complete-queries=39/50
-[receipt] recall clustered n=4000 ef=40 found=500/500 complete-queries=50/50
-[receipt] recall clustered n=4000 ef=80 found=500/500 complete-queries=50/50 production
-[receipt] recall clustered n=4000 ef=160 found=500/500 complete-queries=50/50
+[receipt] hnsw-recall repro start
+[receipt] git HEAD: ed98cf296
+[receipt] recall uniform n=1000 ef=20 found=10155/12000 by-seed=3405,3375,3375 complete-queries=38/600 top-8=4238/4800 distances-per-query=428
+[receipt] recall uniform n=1000 ef=40 found=11598/12000 by-seed=3869,3874,3855 complete-queries=318/600 top-8=4697/4800 distances-per-query=631
+[receipt] recall uniform n=1000 ef=80 found=11973/12000 by-seed=3990,3991,3992 complete-queries=574/600 top-8=4795/4800 distances-per-query=850
+[receipt] recall uniform n=1000 ef=160 found=11998/12000 by-seed=4000,3999,3999 complete-queries=598/600 top-8=4800/4800 distances-per-query=992 default
+[receipt] recall uniform n=1000 ef=320 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=1030
+[receipt] recall uniform n=1000 ef=640 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=1032
+[receipt] recall uniform n=4000 ef=20 found=8222/12000 by-seed=2695,2755,2772 complete-queries=1/600 top-8=3544/4800 distances-per-query=654
+[receipt] recall uniform n=4000 ef=40 found=10373/12000 by-seed=3428,3462,3483 complete-queries=32/600 top-8=4313/4800 distances-per-query=1048
+[receipt] recall uniform n=4000 ef=80 found=11620/12000 by-seed=3866,3877,3877 complete-queries=330/600 top-8=4708/4800 distances-per-query=1689
+[receipt] recall uniform n=4000 ef=160 found=11974/12000 by-seed=3993,3993,3988 complete-queries=574/600 top-8=4795/4800 distances-per-query=2538 default
+[receipt] recall uniform n=4000 ef=320 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=3373
+[receipt] recall uniform n=4000 ef=640 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=3892
+[receipt] vectors glove-50d.i8 rows=20200 dim=50 sha256=749736192e0af89d93124d322bf5043500c0d980a5b065be6e994a97d4a543af
+[receipt] recall glove-50d n=1000 ef=20 found=11678/12000 by-seed=3869,3913,3896 complete-queries=368/600 top-8=4754/4800 distances-per-query=281
+[receipt] recall glove-50d n=1000 ef=40 found=11975/12000 by-seed=3992,3994,3989 complete-queries=576/600 top-8=4800/4800 distances-per-query=429
+[receipt] recall glove-50d n=1000 ef=80 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=624
+[receipt] recall glove-50d n=1000 ef=160 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=834 default
+[receipt] recall glove-50d n=1000 ef=320 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=983
+[receipt] recall glove-50d n=1000 ef=640 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=1028
+[receipt] recall glove-50d n=4000 ef=20 found=11513/12000 by-seed=3853,3848,3812 complete-queries=318/600 top-8=4723/4800 distances-per-query=352
+[receipt] recall glove-50d n=4000 ef=40 found=11901/12000 by-seed=3979,3956,3966 complete-queries=523/600 top-8=4789/4800 distances-per-query=562
+[receipt] recall glove-50d n=4000 ef=80 found=11990/12000 by-seed=3998,3996,3996 complete-queries=591/600 top-8=4799/4800 distances-per-query=905
+[receipt] recall glove-50d n=4000 ef=160 found=11999/12000 by-seed=4000,3999,4000 complete-queries=599/600 top-8=4800/4800 distances-per-query=1426 default
+[receipt] recall glove-50d n=4000 ef=320 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=2148
+[receipt] recall glove-50d n=4000 ef=640 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=2994
+[receipt] recall glove-50d n=20000 ef=20 found=11361/12000 by-seed=3798,3796,3767 complete-queries=310/600 top-8=4668/4800 distances-per-query=402
+[receipt] recall glove-50d n=20000 ef=40 found=11823/12000 by-seed=3941,3943,3939 complete-queries=491/600 top-8=4765/4800 distances-per-query=638
+[receipt] recall glove-50d n=20000 ef=80 found=11958/12000 by-seed=3985,3991,3982 complete-queries=578/600 top-8=4789/4800 distances-per-query=1056
+[receipt] recall glove-50d n=20000 ef=160 found=11994/12000 by-seed=3999,3996,3999 complete-queries=595/600 top-8=4799/4800 distances-per-query=1774 default
+[receipt] recall glove-50d n=20000 ef=320 found=11998/12000 by-seed=3999,3999,4000 complete-queries=598/600 top-8=4799/4800 distances-per-query=2972
+[receipt] recall glove-50d n=20000 ef=640 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=4882
 [receipt] hnsw-recall repro complete
 [receipt] results match docs/teardowns/hnsw-recall/receipts.log

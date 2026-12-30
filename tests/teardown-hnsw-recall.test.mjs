@@ -64,12 +64,12 @@ test("prints the pinned log on any commit when the results match", options, (t) 
 });
 
 test("fails and shows the line when a count drifts", options, (t) => {
-  const bench = BENCH.replace(/(uniform n=4000 ef=80 found=)\d+/, "$10");
+  const bench = BENCH.replace(/(uniform n=4000 ef=160 found=)\d+/, "$1-1");
   assert.notEqual(bench, BENCH);
   const { status, stdout, stderr } = replay(t, bench);
   assert.equal(status, 1);
   assert.ok(!stdout.includes("results match"), stdout);
-  assert.match(stderr, /^\+\[receipt\] recall uniform n=4000 ef=80 found=0\/6000 /m);
+  assert.match(stderr, /^\+\[receipt\] recall uniform n=4000 ef=160 found=-1\/12000 /m);
   assert.match(stderr, new RegExp(`FAIL: results differ from ${PIN.replaceAll(".", "\\.")}`));
 });
 

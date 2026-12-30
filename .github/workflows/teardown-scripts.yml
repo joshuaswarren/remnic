@@ -70,7 +70,7 @@ jobs:
       - name: Match the pinned receipts with no network
         shell: bash
         run: |
-          offline() { sudo unshare --net sudo -u "$USER" env "PATH=$PATH" "$@"; }
+          offline() { sudo unshare --net sudo -u "$(id -un)" env "PATH=$PATH" "$@"; }
           curl --silent --head --max-time 10 https://github.com > /dev/null
           if offline curl --silent --head --max-time 10 https://github.com > /dev/null; then
             echo "::error::the sandbox can reach the network"
