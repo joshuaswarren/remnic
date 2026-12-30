@@ -148,9 +148,10 @@ def proc_field(path, name):
     raise ValueError(f"missing {name} in {path}")
 
 
-def measure(work, original, expected_prompts):
+def measure(work, original, variant, expected_prompts):
     work.mkdir(parents=True, exist_ok=True)
-    output = work / ("original.json" if original else "sparse.json")
+    name = "original" if original else "sparse" if variant == "both" else f"sparse-{variant}"
+    output = work / f"{name}.json"
     check(not output.exists(), f"will not overwrite {output}")
     # Refuse an incomplete hardware receipt before downloading weights or timing requests.
     hardware = {
@@ -181,10 +182,15 @@ def measure(work, original, expected_prompts):
             "A": lambda p: bench.abba.run_llama(STOCK, p, gen, cache_prompt=False),
             "B": lambda p: bench.run_door(DOOR, p, gen, session=bench.SESSION, root_prefix=root),
         }
-        with splice(work, native, draft=True):
+        with splice(work, native, draft=variant != "lease"):
             rows = bench.kv.measure(prompts, arms, superblocks=blocks)
-        summary = bench.summarize(rows, root_prefix=root, draft=bench.drafter_identity(work / DRAFT))
-        if not original:
+        if variant == "lease":
+            summary = bench.kv.summarize(rows, root_prefix=root)
+            for row in rows:
+                row["arm"] = {"A": "A", "B": "C"}[row["arm"]]
+        else:
+            summary = bench.summarize(rows, root_prefix=root, draft=bench.drafter_identity(work / DRAFT))
+        if variant == "both":
             # An unpaired lease-only control: same warm-up, prompts and budget as B.
             with splice(work, native, draft=False):
                 arms["B"](prompts[-1])
@@ -196,7 +202,7 @@ def measure(work, original, expected_prompts):
     result = {
         "neuralsplice": NEURALSPLICE, "llama_cpp": LLAMA,
         "model_sha256": {name: digest for name, (_, digest) in MODELS.items()},
-        "hardware": hardware,
+        "hardware": hardware, "variant": variant,
         "workload": {"prefix_len": prefix, "root_prefix": root, "suffix_len": bench.kv.SUFFIX_LEN,
                      "gen": gen, "requests": requests, "superblocks": blocks, "seed": 0,
                      "sparsity": 1 - root / prefix, "prompt_ids_sha256": prompt_hash},
@@ -224,7 +230,7 @@ def interval(log_ratios):
     return math.exp(means[50]), math.exp(means[1949])
 
 
-def reproduce(data):
+def reproduce(data, variant):
     w, rows, report = data["workload"], data["rows"], data["summary"]
     prompts = data["input_tokens"]
     check(hashlib.sha256(json.dumps(prompts).encode()).hexdigest() == w["prompt_ids_sha256"], "prompt IDs")
@@ -235,7 +241,10 @@ def reproduce(data):
     check(len(prompts) == w["requests"] and all(len(p) == length for p in prompts), "input tokens")
     check(all(r["input_n"] == length and len(r["tokens"]) == r["n_gen_actual"] for r in rows), "token counts")
     a, b, c = ([r for r in rows if r["arm"] == arm] for arm in "ABC")
-    check(len(a) == len(b) == count and len(c) == (count if w["sparsity"] else 0), "arm counts")
+    # The pinned receipt holds every arm; a live run holds only the arms it measured.
+    measured = data.get("variant", "both")
+    check((len(a), len(b), len(c)) == (count, count * (measured != "lease"), count * (measured != "dflash2")),
+          "arm counts")
     check(all(r["prompt_n"] == length for r in a), "baseline reused KV")
     check(all(r["server_timings"]["restored"] and r["server_timings"]["root_n"] == w["root_prefix"]
               and r["prompt_n"] == length - w["root_prefix"] for r in b + c), "missing root restore")
@@ -246,9 +255,12 @@ def reproduce(data):
     def rate(row):
         return (length + len(row["tokens"])) / row["wall_s"]
 
-    for name, arm in zip(("stock", "DFlash2", "lease-only"), (a, b, c)):
-        if not arm:
-            continue
+    shown = [("stock", a)]
+    if variant != "lease":
+        shown.append(("DFlash2", b))
+    if variant != "dflash2":
+        shown.append(("lease-only", c))
+    for name, arm in shown:
         check([r["request"] for r in arm] == list(range(w["requests"])) * (2 * w["superblocks"]), "request order")
         identical = sum(x["tokens"] == y["tokens"] for x, y in zip(a, arm))
         evaluated = sum(r["prompt_n"] for r in arm)
@@ -256,10 +268,26 @@ def reproduce(data):
         print(f"[receipt] {name} evaluated={evaluated} generated={generated} identical={identical}/{count} "
               f"effective={statistics.fmean(map(rate, arm)):.3f} tok/s")
 
-    check(all((x["block"], x["half"]) == (y["block"], y["half"]) for x, y in zip(a, b)), "unpaired rows")
-    logs = [math.log(rate(y) / rate(x)) for x, y in zip(a, b)]
+    if variant == "lease" and measured == "both":
+        # C ran after the ABBA, so its rows have no pairs and support no interval.
+        ratio = statistics.fmean(map(rate, c)) / statistics.fmean(map(rate, a))
+        print(f"[receipt] lease-only/stock unpaired={ratio:.3f}x (separate control, no interval or verdict)")
+        return
+    arm = c if variant == "lease" else b
+    check(all((x["block"], x["half"]) == (y["block"], y["half"]) for x, y in zip(a, arm)), "unpaired rows")
+    logs = [math.log(rate(y) / rate(x)) for x, y in zip(a, arm)]
     speed = math.exp(statistics.fmean(logs))
     low, high = interval(logs)
+    if variant == "lease":
+        check(sum(x["tokens"] == y["tokens"] for x, y in zip(a, c)) == report["parity"]["identical"],
+              "parity mismatch")
+        for actual, expected in zip((speed, low, high), (report["speedup"], *report["ci95"])):
+            check(math.isclose(actual, expected, rel_tol=1e-10), "timing mismatch against upstream summary")
+        print(f"[receipt] lease-only/stock paired={speed:.3f}x ci95=[{low:.3f},{high:.3f}] "
+              f"verdict={report['verdict']}")
+        for reason in report["reasons"]:
+            print(f"[receipt] {reason}")
+        return
     decode_a = sum(len(r["tokens"]) for r in a) / sum(r["server_timings"]["predicted_ms"] / 1000 for r in a)
     decode_b = sum(len(r["tokens"]) for r in b) / sum(r["decode_us"] / 1e6 for r in b)
     accepted = sum(r["accepted"] for r in b)
@@ -281,9 +309,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", type=Path, metavar="DIR", help="build and run in a dedicated Linux work directory")
     parser.add_argument("--original", action="store_true", help="with --live, use the larger zero-eviction PR workload")
+    parser.add_argument("--variant", choices=("both", "dflash2", "lease"), default="both",
+                        help="fixed-budget ablation: compare stock with one lease arm alone, or with both (default)")
     args = parser.parse_args()
     if args.original and not args.live:
         parser.error("--original requires --live DIR")
+    if args.original and args.variant == "lease":
+        parser.error("--original has no lease-only arm")
+    if args.original:
+        args.variant = "dflash2"
     archived = HERE / "gemma4.json"
     verify(archived, "c34780f7749a50ab5349c6cb91e6fcc0d34ac837d38009587df8f51efa09f58d")
     pr = json.loads(archived.read_bytes())
@@ -292,16 +326,17 @@ def main():
     sparse = json.loads(raw.read_bytes())
     if args.live:
         workload = (pr if args.original else sparse)["workload"]
-        data = measure(args.live.resolve(), args.original, workload["prompt_ids_sha256"])
+        data = measure(args.live.resolve(), args.original, args.variant, workload["prompt_ids_sha256"])
         check(data["workload"] == workload, "workload drift")
-        reproduce(data)
+        reproduce(data, args.variant)
         return
 
-    reproduce(sparse)
-    dec = pr["decode"]
-    a, b = (dec[arm]["tokens"] / dec[arm]["seconds"] for arm in ("baseline", "splice"))
-    print(f"[receipt] archived PR #625 (no eviction): paired={pr['speedup']:.3f}x decode={b/a:.3f}x "
-          f"identical={pr['parity']['identical']}/{pr['parity']['total']} verdict={pr['verdict']}")
+    reproduce(sparse, args.variant)
+    if args.variant != "lease":  # the archived run used the drafter
+        dec = pr["decode"]
+        a, b = (dec[arm]["tokens"] / dec[arm]["seconds"] for arm in ("baseline", "splice"))
+        print(f"[receipt] archived PR #625 (no eviction): paired={pr['speedup']:.3f}x decode={b/a:.3f}x "
+              f"identical={pr['parity']['identical']}/{pr['parity']['total']} verdict={pr['verdict']}")
     print("[receipt] SKIP live inference (use --live DIR)")
 
 

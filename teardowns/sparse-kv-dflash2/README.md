@@ -124,10 +124,23 @@ From the Remnic root, Python 3.11+ with no packages, downloads or model server:
 CI runs this twice. The script checks both SHA-256 pins and recomputes prompt
 work, token parity, acceptance, rates, speedup and interval from the sparse
 rows. Exit zero means the evidence checks passed, **not** that NeuralSplice
-passed. A new measurement is opt-in:
+passed.
+
+`--variant=both|dflash2|lease` switches the fixed-budget ablation. `both` is the
+default. `dflash2` or `lease` compares that arm alone with stock, on the same
+prompts, 256-token lease and 32-token generation budget:
+
+```bash
+./teardowns/sparse-kv-dflash2/run.py --variant=dflash2
+./teardowns/sparse-kv-dflash2/run.py --variant=lease
+```
+
+The pinned lease-only rows are unpaired, so `lease` prints a ratio of arm means
+with no interval or verdict. A new measurement is opt-in:
 
 ```bash
 ./teardowns/sparse-kv-dflash2/run.py --live "$(mktemp -d)"
+./teardowns/sparse-kv-dflash2/run.py --live "$(mktemp -d)" --variant=lease
 ./teardowns/sparse-kv-dflash2/run.py --live "$(mktemp -d)" --original
 ```
 
@@ -135,7 +148,9 @@ Live mode needs x86-64 Linux, Git, curl, Make, CMake, a C/C++ toolchain,
 OpenSSL development headers, Zig 0.17.1 on `PATH`, `/dev/shm`, and free loopback
 ports 8080 and 18092. Use a dedicated, trusted scratch directory. The script
 fetches pinned sources and about 3.2 GB of weights, builds CPU binaries with
-`GGML_NATIVE=ON`, starts and stops the servers, and writes logs plus `sparse.json`
-or `original.json` there. It will not overwrite a measurement. `--original`
-selects the archived workload, not the original runner or its compiler flags.
+`GGML_NATIVE=ON`, starts and stops the servers, and writes logs plus `sparse.json`,
+`sparse-dflash2.json`, `sparse-lease.json` or `original.json` there. It will not
+overwrite a measurement. With `--live`, `--variant=lease` runs its own ABBA against
+stock, so its ratio is paired. `--original` selects the archived workload, not the
+original runner or its compiler flags. It has no lease-only arm.
 Fresh times and output parity can vary. No live run rewrites the pinned files.
