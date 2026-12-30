@@ -1,0 +1,407 @@
+{
+  "goal": "G19",
+  "title": "Live cross-repo watercooler verification receipt (joshuaswarren/remnic)",
+  "generatedAtUtc": "2026-12-30T04:41:39Z",
+  "environment": {
+    "node": "v24.24.0",
+    "pnpm": "10.32.1",
+    "commit": "dada58eac3e9c0908aa44438886ced62e58ef69e",
+    "mode": "local",
+    "harness": "scripts/verify-watercooler-staging.ts",
+    "invocation": "pnpm run verify:watercooler-staging --report <report.json> (one per run; 3 runs)",
+    "principal": "staging-agent",
+    "pathNote": "member.path values are sanitized: the operator home prefix is replaced with ~"
+  },
+  "liveQuery": {
+    "endpoint": "POST /engram/v1/recall",
+    "watercoolerFlag": true,
+    "query": "failing webhook deliveries under load",
+    "control": "no-flag-no-field: the same recall without watercooler:true carries no watercooler field (PASS in all 3 runs)"
+  },
+  "doneCriteria": {
+    "adjacentRepoDiscovery": {
+      "met": true,
+      "detail": "every run surfaced 1 verified pattern spanning 2 adjacent repos (forge-web project-origin-dd165e50 + forge-docs project-origin-a6f6f231) against the home repo forge-api (project-origin-8df526f2); members verified against browse + stored text"
+    },
+    "p99RecallLatency": {
+      "met": true,
+      "budgetMs": 1000,
+      "sampleCount": 18,
+      "p99NearestRankMs": 158,
+      "minMs": 100,
+      "maxMs": 158,
+      "note": "nearest-rank over all 18 live watercooler recall round trips (cold + 5 warm per run, 3 runs); n=18 puts the 99th percentile at the max sample"
+    },
+    "receiptCommitted": true
+  },
+  "pooledLatencySamplesMs": [
+    100,
+    103,
+    107,
+    108,
+    111,
+    111,
+    112,
+    113,
+    114,
+    116,
+    118,
+    123,
+    124,
+    128,
+    140,
+    146,
+    147,
+    158
+  ],
+  "runs": [
+    {
+      "ok": true,
+      "mode": "local",
+      "repos": [
+        "forge-api",
+        "forge-web",
+        "forge-docs"
+      ],
+      "seededMemories": 6,
+      "query": "failing webhook deliveries under load",
+      "projectsSeen": 2,
+      "discoveries": [
+        {
+          "sharedTerms": [
+            "backoff",
+            "exponential",
+            "fail",
+            "forge",
+            "ingest",
+            "pipeline",
+            "scheduler",
+            "webhook"
+          ],
+          "projects": [
+            "project-origin-a6f6f231",
+            "project-origin-dd165e50"
+          ],
+          "touchesThisRecall": true,
+          "members": [
+            {
+              "project": "project-origin-dd165e50",
+              "namespace": "default-project-origin-dd165e50",
+              "path": "~/src/remnic/.ai/squawk/t/ac4ed409/remnic-watercooler-staging-wdHNxo/memory/namespaces/ns-64656661756c742d70726f6a6563742d6f726967696e2d6464313635653530/facts/2026-12-30/fact-1798605579571-52e66a4f-d789-4bec-8529-763509716f1f.md",
+              "snippet": "forge-web shares the ingest pipeline contract: webhook deliveries that fail are retried by the scheduler using exponential backoff.",
+              "score": 1.1695150852023255,
+              "verified": true,
+              "problems": []
+            },
+            {
+              "project": "project-origin-a6f6f231",
+              "namespace": "default-project-origin-a6f6f231",
+              "path": "~/src/remnic/.ai/squawk/t/ac4ed409/remnic-watercooler-staging-wdHNxo/memory/namespaces/ns-64656661756c742d70726f6a6563742d6f726967696e2d6136663666323331/facts/2026-12-30/fact-1798605580079-1b907dd5-e3c9-4fcd-af73-20b6d4469055.md",
+              "snippet": "forge-docs records that the ingest pipeline retry scheduler applies exponential backoff to failed webhook delivery attempts.",
+              "score": 0.5835342721782305,
+              "verified": true,
+              "problems": []
+            }
+          ],
+          "verified": true
+        }
+      ],
+      "latencyMs": {
+        "cold": 116,
+        "warm": [
+          128,
+          124,
+          103,
+          100,
+          111
+        ],
+        "p50": 111
+      },
+      "checks": [
+        {
+          "name": "staging-provisioned",
+          "passed": true,
+          "detail": "isolated memory dir, ephemeral loopback port, generated token, namespaces on; 3 real git repos"
+        },
+        {
+          "name": "seeded-repos-stored",
+          "passed": true,
+          "detail": "3 git repos seeded through POST /engram/v1/memories with one shared failure-retry memory and one unique-topic memory each"
+        },
+        {
+          "name": "distinct-project-namespaces",
+          "passed": true,
+          "detail": "forge-api → default-project-origin-8df526f2, forge-web → default-project-origin-dd165e50, forge-docs → default-project-origin-a6f6f231"
+        },
+        {
+          "name": "server-restarted-on-corpus",
+          "passed": true,
+          "detail": "staging server rebooted onto the seeded corpus, the boot shape standalone servers warm up in"
+        },
+        {
+          "name": "search-index-warmed",
+          "passed": true,
+          "detail": "startupSearchSync completed after seeding"
+        },
+        {
+          "name": "no-flag-no-field",
+          "passed": true,
+          "detail": "the same recall without watercooler:true carries no watercooler field"
+        },
+        {
+          "name": "watercooler-recall-ok",
+          "passed": true,
+          "detail": "1 pattern(s), projectsSeen 2, inventoryComplete true"
+        },
+        {
+          "name": "latency-under-budget",
+          "passed": true,
+          "detail": "round trip max 128.4 ms against 1000 ms budget (server latencyMs 23)"
+        },
+        {
+          "name": "adjacent-repo-discovery",
+          "passed": true,
+          "detail": "1 verified pattern(s) span adjacent repo(s): project-origin-a6f6f231+project-origin-dd165e50"
+        },
+        {
+          "name": "discovery-verified",
+          "passed": true,
+          "detail": "2/2 members verified against the reported namespace's browse and stored text; files verified under the staging store"
+        }
+      ],
+      "failures": []
+    },
+    {
+      "ok": true,
+      "mode": "local",
+      "repos": [
+        "forge-api",
+        "forge-web",
+        "forge-docs"
+      ],
+      "seededMemories": 6,
+      "query": "failing webhook deliveries under load",
+      "projectsSeen": 2,
+      "discoveries": [
+        {
+          "sharedTerms": [
+            "backoff",
+            "exponential",
+            "fail",
+            "forge",
+            "ingest",
+            "pipeline",
+            "scheduler",
+            "webhook"
+          ],
+          "projects": [
+            "project-origin-a6f6f231",
+            "project-origin-dd165e50"
+          ],
+          "touchesThisRecall": true,
+          "members": [
+            {
+              "project": "project-origin-dd165e50",
+              "namespace": "default-project-origin-dd165e50",
+              "path": "~/src/remnic/.ai/squawk/t/ac4ed409/remnic-watercooler-staging-hswDdU/memory/namespaces/ns-64656661756c742d70726f6a6563742d6f726967696e2d6464313635653530/facts/2026-12-30/fact-1798605626540-a4fc950c-d7d7-4f42-937f-f8f67b65daaa.md",
+              "snippet": "forge-web shares the ingest pipeline contract: webhook deliveries that fail are retried by the scheduler using exponential backoff.",
+              "score": 1.1695150852023255,
+              "verified": true,
+              "problems": []
+            },
+            {
+              "project": "project-origin-a6f6f231",
+              "namespace": "default-project-origin-a6f6f231",
+              "path": "~/src/remnic/.ai/squawk/t/ac4ed409/remnic-watercooler-staging-hswDdU/memory/namespaces/ns-64656661756c742d70726f6a6563742d6f726967696e2d6136663666323331/facts/2026-12-30/fact-1798605626847-0f7b46e5-1f1b-4398-a95f-e07b9340a5a2.md",
+              "snippet": "forge-docs records that the ingest pipeline retry scheduler applies exponential backoff to failed webhook delivery attempts.",
+              "score": 0.5835342721782305,
+              "verified": true,
+              "problems": []
+            }
+          ],
+          "verified": true
+        }
+      ],
+      "latencyMs": {
+        "cold": 158,
+        "warm": [
+          123,
+          107,
+          111,
+          108,
+          114
+        ],
+        "p50": 111
+      },
+      "checks": [
+        {
+          "name": "staging-provisioned",
+          "passed": true,
+          "detail": "isolated memory dir, ephemeral loopback port, generated token, namespaces on; 3 real git repos"
+        },
+        {
+          "name": "seeded-repos-stored",
+          "passed": true,
+          "detail": "3 git repos seeded through POST /engram/v1/memories with one shared failure-retry memory and one unique-topic memory each"
+        },
+        {
+          "name": "distinct-project-namespaces",
+          "passed": true,
+          "detail": "forge-api → default-project-origin-8df526f2, forge-web → default-project-origin-dd165e50, forge-docs → default-project-origin-a6f6f231"
+        },
+        {
+          "name": "server-restarted-on-corpus",
+          "passed": true,
+          "detail": "staging server rebooted onto the seeded corpus, the boot shape standalone servers warm up in"
+        },
+        {
+          "name": "search-index-warmed",
+          "passed": true,
+          "detail": "startupSearchSync completed after seeding"
+        },
+        {
+          "name": "no-flag-no-field",
+          "passed": true,
+          "detail": "the same recall without watercooler:true carries no watercooler field"
+        },
+        {
+          "name": "watercooler-recall-ok",
+          "passed": true,
+          "detail": "1 pattern(s), projectsSeen 2, inventoryComplete true"
+        },
+        {
+          "name": "latency-under-budget",
+          "passed": true,
+          "detail": "round trip max 158.1 ms against 1000 ms budget (server latencyMs 38)"
+        },
+        {
+          "name": "adjacent-repo-discovery",
+          "passed": true,
+          "detail": "1 verified pattern(s) span adjacent repo(s): project-origin-a6f6f231+project-origin-dd165e50"
+        },
+        {
+          "name": "discovery-verified",
+          "passed": true,
+          "detail": "2/2 members verified against the reported namespace's browse and stored text; files verified under the staging store"
+        }
+      ],
+      "failures": []
+    },
+    {
+      "ok": true,
+      "mode": "local",
+      "repos": [
+        "forge-api",
+        "forge-web",
+        "forge-docs"
+      ],
+      "seededMemories": 6,
+      "query": "failing webhook deliveries under load",
+      "projectsSeen": 2,
+      "discoveries": [
+        {
+          "sharedTerms": [
+            "backoff",
+            "exponential",
+            "fail",
+            "forge",
+            "ingest",
+            "pipeline",
+            "scheduler",
+            "webhook"
+          ],
+          "projects": [
+            "project-origin-a6f6f231",
+            "project-origin-dd165e50"
+          ],
+          "touchesThisRecall": true,
+          "members": [
+            {
+              "project": "project-origin-dd165e50",
+              "namespace": "default-project-origin-dd165e50",
+              "path": "~/src/remnic/.ai/squawk/t/ac4ed409/remnic-watercooler-staging-XwRTBY/memory/namespaces/ns-64656661756c742d70726f6a6563742d6f726967696e2d6464313635653530/facts/2026-12-30/fact-1798605645513-be44334c-6895-48c0-94a4-70b70f13d5f5.md",
+              "snippet": "forge-web shares the ingest pipeline contract: webhook deliveries that fail are retried by the scheduler using exponential backoff.",
+              "score": 1.1695150852023255,
+              "verified": true,
+              "problems": []
+            },
+            {
+              "project": "project-origin-a6f6f231",
+              "namespace": "default-project-origin-a6f6f231",
+              "path": "~/src/remnic/.ai/squawk/t/ac4ed409/remnic-watercooler-staging-XwRTBY/memory/namespaces/ns-64656661756c742d70726f6a6563742d6f726967696e2d6136663666323331/facts/2026-12-30/fact-1798605645835-84534701-ce50-4226-9360-fff648524edd.md",
+              "snippet": "forge-docs records that the ingest pipeline retry scheduler applies exponential backoff to failed webhook delivery attempts.",
+              "score": 0.5835342721782305,
+              "verified": true,
+              "problems": []
+            }
+          ],
+          "verified": true
+        }
+      ],
+      "latencyMs": {
+        "cold": 147,
+        "warm": [
+          146,
+          112,
+          118,
+          113,
+          140
+        ],
+        "p50": 118
+      },
+      "checks": [
+        {
+          "name": "staging-provisioned",
+          "passed": true,
+          "detail": "isolated memory dir, ephemeral loopback port, generated token, namespaces on; 3 real git repos"
+        },
+        {
+          "name": "seeded-repos-stored",
+          "passed": true,
+          "detail": "3 git repos seeded through POST /engram/v1/memories with one shared failure-retry memory and one unique-topic memory each"
+        },
+        {
+          "name": "distinct-project-namespaces",
+          "passed": true,
+          "detail": "forge-api → default-project-origin-8df526f2, forge-web → default-project-origin-dd165e50, forge-docs → default-project-origin-a6f6f231"
+        },
+        {
+          "name": "server-restarted-on-corpus",
+          "passed": true,
+          "detail": "staging server rebooted onto the seeded corpus, the boot shape standalone servers warm up in"
+        },
+        {
+          "name": "search-index-warmed",
+          "passed": true,
+          "detail": "startupSearchSync completed after seeding"
+        },
+        {
+          "name": "no-flag-no-field",
+          "passed": true,
+          "detail": "the same recall without watercooler:true carries no watercooler field"
+        },
+        {
+          "name": "watercooler-recall-ok",
+          "passed": true,
+          "detail": "1 pattern(s), projectsSeen 2, inventoryComplete true"
+        },
+        {
+          "name": "latency-under-budget",
+          "passed": true,
+          "detail": "round trip max 147.2 ms against 1000 ms budget (server latencyMs 43)"
+        },
+        {
+          "name": "adjacent-repo-discovery",
+          "passed": true,
+          "detail": "1 verified pattern(s) span adjacent repo(s): project-origin-a6f6f231+project-origin-dd165e50"
+        },
+        {
+          "name": "discovery-verified",
+          "passed": true,
+          "detail": "2/2 members verified against the reported namespace's browse and stored text; files verified under the staging store"
+        }
+      ],
+      "failures": []
+    }
+  ]
+}
