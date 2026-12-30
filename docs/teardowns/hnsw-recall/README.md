@@ -106,8 +106,11 @@ vector. In every set, more vectors meant more losses.
 
 The table above lets each row cost more than the last. This one holds the cost still. Each
 graph gets the number of distances production spends, and searches as widely as that
-allows. It adds up three separate sets of 5,000 OpenAI vectors, with 600 queries in all.
-Distances include rescoring.
+allows. Distances include rescoring.
+
+The vectors here are not shuffled or rounded, unlike in the Method above. Three files of the
+OpenAI dataset serve as three separate sets. Each indexes its file's first 5,000 rows and
+uses the last 200 as queries, which makes 600 queries in all.
 
 | Graph | `ef` that fits | Distances | Found (of 12,000) | By set (of 4,000) |
 | --- | ---: | ---: | ---: | ---: |
