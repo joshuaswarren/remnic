@@ -723,6 +723,45 @@ test("the config-enabled watercooler runs on a plain agent recall (G19)", async 
   assert.equal(wired.watercooler?.unavailable, undefined);
   assert.deepEqual(wired.watercooler?.patterns, []);
 
+  // The live operation returns the adjacent projects the merged discovery
+  // primitive finds, each with its source project slug.
+  service.memorySearch = async (request) => ({
+    query: request.query,
+    results: [
+      {
+        path: "/memories/alpha.md",
+        namespace: "project-alpha",
+        score: 0.9,
+        snippet: "Retry the webhook delivery with exponential backoff and a jitter cap",
+      },
+      {
+        path: "/memories/beta.md",
+        namespace: "project-beta",
+        score: 0.8,
+        snippet: "Webhook delivery retries use exponential backoff with jitter",
+      },
+    ],
+    count: 2,
+    scope: "all",
+    inventoryComplete: true,
+  });
+  const adjacent = await recallThroughOperation(
+    service,
+    { query: "webhook delivery retries", sessionKey: "g19-config-adjacent", mode: "full" },
+    "alice"
+  );
+  const [pattern] = adjacent.watercooler?.patterns ?? [];
+  assert.ok(pattern);
+  assert.deepEqual(pattern.projects, ["project-alpha", "project-beta"]);
+  assert.deepEqual(
+    pattern.members.map((member) => member.project),
+    ["project-alpha", "project-beta"]
+  );
+  assert.deepEqual(
+    pattern.members.map((member) => member.namespace),
+    ["project-alpha", "project-beta"]
+  );
+
   // An operator who never set the key keeps the opt-in contract (G27).
   assert.equal(parseConfig({ memoryDir: ".", workspaceDir: "." }).watercoolerRecallEnabled, false);
 });
