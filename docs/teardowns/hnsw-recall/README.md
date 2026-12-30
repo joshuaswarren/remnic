@@ -37,6 +37,8 @@ index or the setting.
 | [`bench.mts`](bench.mts) | The benchmark |
 | [`receipts.log`](receipts.log) | Pinned counts for the uniform and GloVe vectors, checked in CI |
 | [`dbpedia-1536d.receipts.log`](dbpedia-1536d.receipts.log) | Counts for the OpenAI vectors, not checked in CI |
+| [`ablate.mts`](ablate.mts) | The fixed-budget ablation and its flags |
+| [`real-embeddings.receipts.log`](real-embeddings.receipts.log) | Pinned counts for that ablation, checked in CI within 0.5% |
 
 ## Method
 
@@ -100,25 +102,58 @@ vector. In every set, more vectors meant more losses.
 > Doubling the default to 320 did 68% more work on both sets. It recovered one of the four
 > lost OpenAI results and did not recover the lost GloVe one.
 
+### Graph settings at the same number of distances
+
+The table above lets each row cost more than the last. This one holds the cost still. Each
+graph gets the number of distances production spends, and searches as widely as that
+allows. Distances include rescoring.
+
+The vectors here are not shuffled or rounded, unlike in the Method above. Three files of the
+OpenAI dataset serve as three separate sets. Each indexes its file's first 5,000 rows and
+uses the last 200 as queries, which makes 600 queries in all.
+
+| Graph | `ef` that fits | Distances | Found (of 12,000) | By set (of 4,000) |
+| --- | ---: | ---: | ---: | ---: |
+| Production (`m=16`, `ef-construction=200`) | 160 | 1,371,420 | 11,992 | 3,999 / 3,995 / 3,998 |
+| `m=8` | 271–273 | 1,370,878 | 11,984 | 3,996 / 3,994 / 3,994 |
+| `m=32` | 117 | 1,368,051 | 11,995 | 4,000 / 3,999 / 3,996 |
+| `ef-construction=100` | 179–180 | 1,367,493 | 11,991 | 3,998 / 3,998 / 3,995 |
+| `ef-construction=400` | 150 | 1,367,858 | 11,987 | 3,997 / 3,995 / 3,995 |
+
+`m` caps the links per node in the upper layers, and the bottom layer allows twice as many.
+`ef-construction` is the number of candidates considered while building.
+
+> **Honest negative result:** no graph setting clearly helped. The best one found 3 more
+> results out of 12,000, and none beat production on all three sets.
+
 ## honest_negative_results
 
+- **The graph comparison stops at 5,000 vectors.** Production lost only 8 of 12,000 there,
+  so a better graph had little to win. The answer could differ on a larger index.
+- **Exact rescoring changed no results here.** With it off, all 1,200 result lists at 5,000
+  and 20,000 OpenAI vectors came back the same, in the same order. Production also needs
+  it for path filters and exact scores, which this does not test.
 - **This does not show that recall answers got worse.** The queries are held-out entries
   from the same datasets, not questions people asked, and no memory store was tested.
 - **HNSW saves nothing on a small index.** With 1,000 OpenAI vectors, it computed 948
   distances per query. An exact scan needs 1,000 and misses nothing.
 - **The numbers stop at 20,000 vectors.** The kernel was written for indexes of about
   295,000. Losses grew with size here, but nothing measures how far that goes.
-- **Only the default limit was tested.** Changing `qmdMaxResults` changes both the number
-  fetched and `ef`. Semantic dedup asks for 5 results by default, which gives `ef=64`.
+- **Only full recall at the default limit was tested.** Short commands such as "check" or
+  "restart" can use minimal recall, which fetches 16 by default and gives `ef=128`.
+  Changing `qmdMaxResults` changes both the number fetched and `ef`. Semantic dedup asks
+  for 5 results by default, which gives `ef=64`.
 - **Recall can reorder what it fetches.** It boosts and filters the 20 before it keeps 8,
   so a loss from places 9 to 20 can still matter.
 - **The seeds are not independent at 20,000.** Each index holds 20,000 of the same 20,200
   vectors in a different order. Mostly the queries change.
 - **CI does not check the headline row.** The packed OpenAI vectors are 31 MB and the
   dataset page names no license, so they are not in this repository. CI pins the GloVe
-  and uniform counts, and the commands below rebuild the OpenAI ones.
-- **There is no speed claim.** The table counts distances. It leaves out the cost of
-  building the graph, which the script prints to stderr.
+  and uniform counts, and the commands below rebuild the OpenAI ones. The graph-settings
+  counts are the exception: a separate CI job downloads those OpenAI vectors.
+- **There is no speed claim.** The tables count distances and leave out building the graph.
+  At 20,000 OpenAI vectors, one build took [about five minutes of CPU](real-embeddings.timings.log)
+  on a busy host. A write discards the graph, so the next search builds it again.
 - **Random vectors were a poor stand-in.** At 4,000 vectors, the uniform set lost 26
   results from the top 20 and the OpenAI set lost 6.
 
@@ -137,6 +172,34 @@ count changes, or if `glove-50d.i8` is not the pinned file. Only the `git HEAD` 
 differ. It needs no network after the install, and CI runs it with the network cut off.
 
 A change to the kernel can change the counts. Recapture the log in the same pull request.
+
+To rerun the graph settings on one set of OpenAI vectors (`0`, `1`, `2` or `all`):
+
+```bash
+./scripts/repro-teardown-5-hnsw-recall.sh --corpus=0
+```
+
+Each set is a 413 MB download, checked against its SHA-256. The script fails if a measured
+count drifts too far from [`real-embeddings.receipts.log`](real-embeddings.receipts.log). A
+count out of a total, such as 3,988/4,000, may move by 0.5% of the total, here 20. Any other
+count may move by 0.5% of its pinned value. A drift of 1 always passes.
+[CI runs all three](https://github.com/joshuaswarren/remnic/actions/workflows/teardown-hnsw-recall.yml)
+when the index, the scorer, a locked dependency or this experiment changes.
+
+To try other settings on a downloaded file, change one flag at a time:
+
+| Flag | Production | What it changes |
+| --- | ---: | --- |
+| `--ef` | 160 | Search width, at any cost |
+| `--m` | 16 | Most links per node (double in the bottom layer), at the fixed budget |
+| `--ef-construction` | 200 | Candidates considered while building, at the fixed budget |
+| `--rescore` | `on` | Whether candidates are rescored; `on,off` compares both |
+| `--budget` | what production spends | The fixed budget, in distances over all 200 queries |
+
+```bash
+node --import tsx docs/teardowns/hnsw-recall/ablate.mts --corpus=<file.parquet> \
+  --size=5000 --m=16,24 --budget=400000
+```
 
 To rebuild `glove-50d.i8`, download
 [the GloVe archive](https://github.com/piskvorky/gensim-data/releases/tag/glove-wiki-gigaword-50)
