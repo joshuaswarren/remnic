@@ -93,8 +93,30 @@ interface AdmissionIdempotencyFileBody {
   order?: string[];
 }
 
+// Session-file JSON is untyped; this predicate IS the boundary parser for the
+// required BufferTurn fields. Unknown optional fields pass through unchanged.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
+function isStoredBufferTurn(value: unknown): value is BufferTurn {
+  // SAFETY: the object/non-array check is exactly the JSON object shape a
+  // stored turn must have before property validation can run.
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  if (!("role" in value) || !("content" in value) || !("timestamp" in value)) return false;
+  // SAFETY: BufferTurn.content is declared string; this is the JSON boundary check for that contract.
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof
+  const contentValid = typeof value.content === "string";
+  // SAFETY: BufferTurn.timestamp is declared string; this is the JSON boundary check for that contract.
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof
+  const timestampValid = typeof value.timestamp === "string";
+  return (value.role === "user" || value.role === "assistant") && contentValid && timestampValid;
+}
+
 function entryFromBody(body: SessionFileBody): { key: string; entry: BufferEntryState } | null {
   if (!body || !Array.isArray(body.turns) || (body.key?.length ?? 0) === 0) return null;
+  if (!body.turns.every(isStoredBufferTurn)) return null;
+  if (body.retainedTurns !== undefined && (!Array.isArray(body.retainedTurns) || !body.retainedTurns.every(isStoredBufferTurn))) {
+    return null;
+  }
   const entry: BufferEntryState = {
     turns: body.turns,
     lastExtractionAt: body.lastExtractionAt ?? null,

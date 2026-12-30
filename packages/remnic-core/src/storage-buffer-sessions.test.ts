@@ -221,6 +221,28 @@ test("a corrupt per-session file is skipped; the rest of the buffer loads", asyn
   }
 });
 
+test("a malformed-turn session file does not block count-only backlog discovery", async () => {
+  const root = await tempRoot("bufio-malformed-turn");
+  try {
+    const storage = new StorageManager(root);
+    await storage.saveBufferSession("session-a", makeEntry("alpha fact"));
+    await writeFile(
+      path.join(root, "state", "buffer", bufferSessionFileName("session-bad")),
+      JSON.stringify({ key: "session-bad", turns: [null], lastExtractionAt: null, extractionCount: 0 }),
+      "utf8",
+    );
+
+    const activity = new Map<string, number>();
+    const counts = await storage.peekBufferCounts(activity);
+
+    assert.equal(counts.get("session-a")?.turns, 1);
+    assert.equal(counts.has("session-bad"), false, "malformed turns must not become drain candidates");
+    assert.equal(activity.get("session-a"), Date.parse("2026-10-29T12:00:00.000Z"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a corrupt session file is replaced by the legacy snapshot during migration", async () => {
   const root = await tempRoot("bufio-corrupt-plus-legacy");
   try {
