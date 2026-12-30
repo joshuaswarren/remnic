@@ -56,6 +56,8 @@ Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
 Teardown #6: [do packed token masks always save work in recall MMR?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-packed-tokens/README.md).
 
+Teardown #7: [does surface normalization earn its work in recall scoring?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/surface-normalization/README.md).
+
 ## Index
 
 | # | Date | Teardown | Repro script |
