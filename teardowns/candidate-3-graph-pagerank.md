@@ -40,22 +40,26 @@ remove from recall, and only its tests and harness options are worth keeping.
 
 ```bash
 pnpm install --frozen-lockfile
-./scripts/repro-teardown-3-graph-pagerank.sh                  # the ablation: both variants
+./teardowns/graph-recall-pagerank/run.sh                      # the ablation, checked against the pinned log
 ./scripts/repro-teardown-3-graph-pagerank.sh --variant=fast   # ablation off: main's kernel alone
 ```
+
+[`run.sh`](./graph-recall-pagerank/run.sh) runs `scripts/repro-teardown-3-graph-pagerank.sh`
+with both variants and fails unless every result matches the pinned log. Only the commit
+and Node version may differ. CI runs it twice on every pull request.
 
 `--variant=legacy` runs the old kernel alone. The budget is the same in every mode.
 
 Counts, accuracy and digests go to stdout and repeat exactly. Timing, memory and the CPU
 model go to stderr and vary from run to run.
 
-Both logs come from one run on a clean tree at `64ca90104`; a second run printed identical
-stdout:
+Both raw logs come from one run on a clean tree at `762ee6a5b`; a second run printed
+identical stdout:
 
-- [Raw reproduction log](./candidate-3-graph-pagerank.receipts.log): stdout, with the counts
-  in the table below. All 34,820 results are identical between variants.
-- [Timing and memory log](./candidate-3-graph-pagerank.timings.log): the `[receipt]` lines
-  from stderr.
+- [`receipts.log`](./graph-recall-pagerank/receipts.log): stdout, with the counts in the
+  table below. All 34,820 results are identical between variants.
+- [`timings.log`](./graph-recall-pagerank/timings.log): stderr, with timing and memory.
+  CI does not compare these values, because they depend on the host.
 
 | Graph | Nodes | `legacy` | `fast` |
 | --- | ---: | ---: | ---: |

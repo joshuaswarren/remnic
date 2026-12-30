@@ -1,5 +1,5 @@
 [receipt] teardown #3 repro start
-[receipt] git HEAD: 64ca90104
+[receipt] git HEAD: 762ee6a5b
 [receipt] node: v24.24.0
 [receipt] kernels: both
 [receipt] budget nodes=5000 iterations=8 hops=3 seeds=8
