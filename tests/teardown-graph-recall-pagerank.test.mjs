@@ -43,6 +43,18 @@ test("fails and shows the line when a count drifts", options, (t) => {
   assert.match(stderr, /FAIL: results differ/);
 });
 
+for (const [receipt, drift, shown] of [
+  ["accuracy", (log) => log.replace("identical=3084", "identical=3083"), /^\+\[receipt\] accuracy .*identical=3083$/m],
+  ["result digest", (log) => log.replace(/ fast=[0-9a-f]{64}/, " fast=0000"), /^\+\[receipt\] results-sha256 .*fast=0000$/m],
+  ["ablation flag", (log) => log.replace("kernels: both", "kernels: fast"), /^\+\[receipt\] kernels: fast$/m],
+]) {
+  test(`fails and shows the line when the ${receipt} drifts`, options, (t) => {
+    const { status, stderr } = replay(t, drift(PINNED));
+    assert.equal(status, 1);
+    assert.match(stderr, shown);
+  });
+}
+
 test("fails when the ablation was skipped", options, (t) => {
   const { status, stderr } = replay(t, "[receipt] teardown #3 repro start\n[receipt] SKIP ablation: no tsx\n");
   assert.equal(status, 1);
