@@ -95,7 +95,8 @@ The same pairs in every row. Only the threshold changes:
 > larger share of the PAWS pairs that differ than of the pairs that match.
 
 At 1.00, the pairs that still merge look identical to the kernel. It ignores word order and
-drops words and numbers shorter than three characters, so "30 days" and "90 days" match.
+drops English words and numbers shorter than three characters, so "30 days" and "90 days"
+match.
 
 The short claims show the same pattern. At the default, all 20 changed facts merged, and 12
 of the 20 reworded ones did. None of the 190 pairs of unrelated claims merged at any
