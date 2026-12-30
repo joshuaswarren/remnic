@@ -1,10 +1,26 @@
 [receipt] teardown #3 repro start
-[receipt] git HEAD: 1feaa437d
+[receipt] git HEAD: 64ca90104
 [receipt] node: v24.24.0
+[receipt] kernels: both
+[receipt] budget nodes=5000 iterations=8 hops=3 seeds=8
 [receipt] map-ops corpus=hub nodes=5000 queries=6 legacy=662330 fast=0
+[receipt] accuracy corpus=hub nodes=5000 queries=6 results=3084 identical=3084
+[receipt] results-sha256 corpus=hub nodes=5000 queries=6 legacy=8e83e9c87d822e5819347c0109ee42e17e711ddd8d1685131ee1bd793ec915aa fast=8e83e9c87d822e5819347c0109ee42e17e711ddd8d1685131ee1bd793ec915aa
 [receipt] map-ops corpus=sparse nodes=5000 queries=24 legacy=323210 fast=0
+[receipt] accuracy corpus=sparse nodes=5000 queries=24 results=4461 identical=4461
+[receipt] results-sha256 corpus=sparse nodes=5000 queries=24 legacy=051fb1c9c6573f6c7c986d2982b1cd5da0fe046e9558b06353f21db19c8c3cd4 fast=051fb1c9c6573f6c7c986d2982b1cd5da0fe046e9558b06353f21db19c8c3cd4
+[receipt] budget nodes=10000 iterations=8 hops=3 seeds=8
 [receipt] map-ops corpus=hub nodes=10000 queries=6 legacy=1343330 fast=0
+[receipt] accuracy corpus=hub nodes=10000 queries=6 results=6084 identical=6084
+[receipt] results-sha256 corpus=hub nodes=10000 queries=6 legacy=62cddc19af352d896c04f605a7a059ee531de1fbd6f77085d5311cc23022db1d fast=62cddc19af352d896c04f605a7a059ee531de1fbd6f77085d5311cc23022db1d
 [receipt] map-ops corpus=sparse nodes=10000 queries=24 legacy=329061 fast=0
+[receipt] accuracy corpus=sparse nodes=10000 queries=24 results=4535 identical=4535
+[receipt] results-sha256 corpus=sparse nodes=10000 queries=24 legacy=ad32175282b174f41f4a9e975a72915600cb3c9d69ac6bd832d03d8e038c24ba fast=ad32175282b174f41f4a9e975a72915600cb3c9d69ac6bd832d03d8e038c24ba
+[receipt] budget nodes=20000 iterations=8 hops=3 seeds=8
 [receipt] map-ops corpus=hub nodes=20000 queries=6 legacy=2705330 fast=0
+[receipt] accuracy corpus=hub nodes=20000 queries=6 results=12084 identical=12084
+[receipt] results-sha256 corpus=hub nodes=20000 queries=6 legacy=6f540108ea2f69ad7cacf53c1584f76dc9e534e70fb99a510196b591200fcd8d fast=6f540108ea2f69ad7cacf53c1584f76dc9e534e70fb99a510196b591200fcd8d
 [receipt] map-ops corpus=sparse nodes=20000 queries=24 legacy=331999 fast=0
+[receipt] accuracy corpus=sparse nodes=20000 queries=24 results=4572 identical=4572
+[receipt] results-sha256 corpus=sparse nodes=20000 queries=24 legacy=8e081bc076e930de07c7e90344011c741322d3c033bd3cd56759e6d7ccb604be fast=8e081bc076e930de07c7e90344011c741322d3c033bd3cd56759e6d7ccb604be
 [receipt] teardown #3 repro complete

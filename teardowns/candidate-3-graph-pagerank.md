@@ -5,7 +5,7 @@
 | Field | Choice |
 | --- | --- |
 | Kernel | PageRank refinement in graph recall: `refineIndexedCandidateScores` in [`graph-activation-refinement.ts`](https://github.com/joshuaswarren/remnic/blob/main/packages/remnic-core/src/graph-activation-refinement.ts) |
-| Open work | [#4215](https://github.com/joshuaswarren/remnic/pull/4215), a draft that speeds up this kernel |
+| Prior work | [#4215](https://github.com/joshuaswarren/remnic/pull/4215), a speedup of this kernel, closed unmerged 2026-12-29 |
 | Target hardware | x86-64 Linux CPU, one Node process, no GPU |
 | Benchmark harness | [`packages/remnic-core/scripts/bench-graph-activation.ts`](https://github.com/joshuaswarren/remnic/blob/main/packages/remnic-core/scripts/bench-graph-activation.ts) |
 | Script for the next publish | [`scripts/repro-teardown-3-graph-pagerank.sh`](https://github.com/joshuaswarren/remnic/blob/main/scripts/repro-teardown-3-graph-pagerank.sh) |
@@ -29,6 +29,9 @@ Swap the kernel's data structure and hold everything else fixed.
 - **Counted work:** `Map` get, set and has calls added by the PageRank pass, measured as
   the count at 8 iterations minus the count at 0.
 - **Gate:** both variants must return identical results, or the harness exits nonzero.
+- **Accuracy:** how many of `legacy`'s results `fast` reproduces exactly, plus a SHA-256
+  digest of each variant's ranked paths and scores.
+- **Time and memory:** median ms and heap bytes allocated, both per query.
 
 **Decision rule:** if `fast` is 0 at every scale, #4215's optimization has nothing left to
 remove from recall, and only its tests and harness options are worth keeping.
@@ -37,13 +40,22 @@ remove from recall, and only its tests and harness options are worth keeping.
 
 ```bash
 pnpm install --frozen-lockfile
-./scripts/repro-teardown-3-graph-pagerank.sh
+./scripts/repro-teardown-3-graph-pagerank.sh                  # the ablation: both variants
+./scripts/repro-teardown-3-graph-pagerank.sh --variant=fast   # ablation off: main's kernel alone
 ```
 
-Counts go to stdout and repeat exactly. Timings and the CPU model go to stderr.
+`--variant=legacy` runs the old kernel alone. The budget is the same in every mode.
 
-[Raw reproduction log](./candidate-3-graph-pagerank.receipts.log) — captured from a clean
-tree at `1feaa437d`, run twice with identical stdout. Its counts are the table below.
+Counts, accuracy and digests go to stdout and repeat exactly. Timing, memory and the CPU
+model go to stderr and vary from run to run.
+
+Both logs come from one run on a clean tree at `64ca90104`; a second run printed identical
+stdout:
+
+- [Raw reproduction log](./candidate-3-graph-pagerank.receipts.log): stdout, with the counts
+  in the table below. All 34,820 results are identical between variants.
+- [Timing and memory log](./candidate-3-graph-pagerank.timings.log): the `[receipt]` lines
+  from stderr.
 
 | Graph | Nodes | `legacy` | `fast` |
 | --- | ---: | ---: | ---: |
@@ -58,6 +70,8 @@ tree at `1feaa437d`, run twice with identical stdout. Its counts are the table b
 
 - Map calls are a proxy for work. They do not count array reads or arithmetic, and they
   do not predict milliseconds.
+- Memory is JavaScript heap allocation only. It leaves out typed-array storage, which
+  `fast` uses, and it is not peak memory.
 - Both graphs are synthetic, and the harness covers graph expansion, not a whole recall.
 - The ablation does not run #4215's own `849a4b719` version.
 
