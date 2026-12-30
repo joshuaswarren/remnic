@@ -4,6 +4,8 @@ import { createServer } from "node:http";
 import test from "node:test";
 
 import {
+  BREAKTHROUGH_KNOWLEDGE_TAG,
+  DEAD_END_KNOWLEDGE_TAG,
   FUZZY_SAMPLE_COUNT,
   G19_VERIFICATION_ARTIFACT_PATH,
   LATENCY_BUDGET_MS,
@@ -16,6 +18,7 @@ import {
   redactKeyMaterial,
   renderReport,
   runWatercoolerStagingVerification,
+  summarizeAgentKnowledgeTags,
   verifyDiscoveries,
 } from "../scripts/verify-watercooler-staging.ts";
 
@@ -242,7 +245,10 @@ test("deployed staging verifies browsed discoveries and rejects failed fuzzy sam
   const failed = await runWatercoolerStagingVerification(args);
   assert.equal(failed.discoveries[0]?.verified, true);
   assert.equal(failed.ok, false);
-  assert.match(failed.failures.join("\n"), new RegExp(`fuzzy-p50-p95-under-budget: 0/${FUZZY_SAMPLE_COUNT} consecutive`));
+  assert.match(
+    failed.failures.join("\n"),
+    new RegExp(`fuzzy-p50-p95-under-budget: 0/${FUZZY_SAMPLE_COUNT} consecutive`)
+  );
 
   // A deployed corpus answering `--query` is sampled at that query, not at the seeded lesson.
   patterns = [pattern("project-payments", "project-checkout")];
@@ -252,6 +258,37 @@ test("deployed staging verifies browsed discoveries and rejects failed fuzzy sam
   assert.deepEqual(custom.failures, []);
   assert.ok(queries.length > FUZZY_SAMPLE_COUNT, "the cold recall plus every fuzzy sample");
   assert.deepEqual(new Set(queries), new Set(["custom corpus topic"]));
+});
+
+test("summarizeAgentKnowledgeTags counts stored breakthrough and dead-end tags on verified adjacent records", async () => {
+  const verifiedMember = (namespace, path) => ({ ...member(namespace, path), verified: true, problems: [] });
+  const tagsByNamespace = new Map([
+    ["project-web", [BREAKTHROUGH_KNOWLEDGE_TAG, "staging-seed"]],
+    ["project-docs", [DEAD_END_KNOWLEDGE_TAG, "staging-seed"]],
+    ["project-plain", ["staging-seed"]],
+    ["project-conflict", [BREAKTHROUGH_KNOWLEDGE_TAG, DEAD_END_KNOWLEDGE_TAG]],
+  ]);
+  const summary = await summarizeAgentKnowledgeTags(
+    [
+      verifiedMember("project-web", "/memories/web.md"),
+      verifiedMember("project-docs", "/memories/docs.md"),
+      verifiedMember("project-plain", "/memories/plain.md"),
+      verifiedMember("project-conflict", "/memories/conflict.md"),
+      verifiedMember("project-missing", "/memories/missing.md"),
+      { ...member("project-unverified", "/memories/unverified.md"), verified: false, problems: ["not stored"] },
+    ],
+    (namespace) => {
+      const tags = tagsByNamespace.get(namespace);
+      return Promise.resolve(tags === undefined ? null : { content: "stored", tags });
+    }
+  );
+  assert.equal(summary.breakthroughMembers, 1);
+  assert.equal(summary.deadEndMembers, 1);
+  assert.deepEqual(summary.breakthroughSlugs, ["project-web"]);
+  assert.deepEqual(summary.deadEndSlugs, ["project-docs"]);
+  assert.equal(summary.untaggedMembers, 1);
+  assert.equal(summary.conflictingMembers, 1);
+  assert.equal(summary.unreadableMembers, 1);
 });
 
 test("redactKeyMaterial strips keys and secrets but keeps the rest of the line", () => {
@@ -316,7 +353,10 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
     assert.ok(repo.namespace, `${repo.slug} has a project namespace`);
   }
   assert.deepEqual(
-    adjacentKnowledgeRecordProblems(report.seededRepos, report.discoveries.flatMap((discovery) => discovery.members)),
+    adjacentKnowledgeRecordProblems(
+      report.seededRepos,
+      report.discoveries.flatMap((discovery) => discovery.members)
+    ),
     []
   );
   // G19 done-when: a plain agent query — no watercooler flag — surfaces an
@@ -331,6 +371,11 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   for (const slug of report.agentQuery.slugs) {
     assert.match(slug, /project-origin-/, `${slug} is the source repo slug`);
   }
+  assert.equal(report.checks.find((check) => check.name === "agent-recall-breakthrough-dead-end")?.passed, true);
+  assert.ok(report.agentQuery.breakthroughMembers >= 1, "at least one live adjacent breakthrough record");
+  assert.ok(report.agentQuery.deadEndMembers >= 1, "at least one live adjacent dead-end record");
+  assert.ok(report.agentQuery.breakthroughSlugs.length >= 1, "the breakthrough source repo slug surfaced");
+  assert.ok(report.agentQuery.deadEndSlugs.length >= 1, "the dead-end source repo slug surfaced");
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.p95 < LATENCY_BUDGET_MS);
   assert.ok(report.latencyMs.slowest < LATENCY_BUDGET_MS);
@@ -397,8 +442,14 @@ test("adjacentKnowledgeRecordProblems binds each label to the repo seeded with i
 test("the CI staging job writes the G19 verification artifact", async () => {
   const workflow = await readFile(new URL("../.github/workflows/ci-staging.yml", import.meta.url), "utf8");
   assert.match(workflow, /^ {2}ci-staging:/m);
-  assert.ok(workflow.includes("types: [opened, synchronize, reopened, ready_for_review]"), "ready draft PRs run the job");
-  assert.ok(workflow.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"), "main-push runs are never cancelled");
+  assert.ok(
+    workflow.includes("types: [opened, synchronize, reopened, ready_for_review]"),
+    "ready draft PRs run the job"
+  );
+  assert.ok(
+    workflow.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
+    "main-push runs are never cancelled"
+  );
   assert.ok(
     workflow.includes(`pnpm run verify:watercooler-staging --report ${G19_VERIFICATION_ARTIFACT_PATH}`),
     "the job passes the G19 verification path to the staging harness without an extra argument separator"
@@ -421,13 +472,15 @@ const SCOPED_SEEDS = [
     slug: "forge-web",
     project: "project-web",
     namespace: "project-web",
-    sharedMemory: "forge-web shares the ingest pipeline contract: failed webhook deliveries retry with exponential backoff.",
+    sharedMemory:
+      "forge-web shares the ingest pipeline contract: failed webhook deliveries retry with exponential backoff.",
   },
   {
     slug: "forge-docs",
     project: "project-docs",
     namespace: "project-docs",
-    sharedMemory: "forge-docs records that the ingest pipeline retries failed webhook deliveries with exponential backoff.",
+    sharedMemory:
+      "forge-docs records that the ingest pipeline retries failed webhook deliveries with exponential backoff.",
   },
 ];
 
@@ -443,9 +496,9 @@ function scopedMember(namespace, sharedMemory) {
 function scopedFixture(omit = [], seeds = SCOPED_SEEDS) {
   const responses = new Map();
   for (const seed of seeds) {
-    const members = seeds.filter((other) => other.slug !== seed.slug && !omit.includes(other.slug)).map((other) =>
-      scopedMember(other.namespace, other.sharedMemory)
-    );
+    const members = seeds
+      .filter((other) => other.slug !== seed.slug && !omit.includes(other.slug))
+      .map((other) => scopedMember(other.namespace, other.sharedMemory));
     responses.set(seed.slug, {
       patterns: [
         {
@@ -469,7 +522,10 @@ test("the scoped recall queries are fuzzy phrasings quoted nowhere verbatim in t
   assert.ok(SCOPED_RECALL_QUERIES.length >= MIN_QUERY_SCOPES, "at least as many seeded queries as required scopes");
   for (const query of SCOPED_RECALL_QUERIES) {
     for (const content of STAGE.sharedMemoryVariants) {
-      assert.ok(!content.toLowerCase().includes(query.toLowerCase()), `the query is quoted verbatim by a seed: ${query}`);
+      assert.ok(
+        !content.toLowerCase().includes(query.toLowerCase()),
+        `the query is quoted verbatim by a seed: ${query}`
+      );
     }
   }
 });
@@ -517,7 +573,10 @@ test("assertScopedAdjacentRecall verifies six repos across four-member responses
   );
   assert.deepEqual(outcome.problems, []);
   assert.equal(outcome.pass, true);
-  assert.deepEqual(outcome.foundAdjacentSlugs, SIX_SCOPED_SEEDS.map(({ slug }) => slug));
+  assert.deepEqual(
+    outcome.foundAdjacentSlugs,
+    SIX_SCOPED_SEEDS.map(({ slug }) => slug)
+  );
 });
 
 test("assertScopedAdjacentRecall requires stored evidence for every repo, not just project listings", async () => {
@@ -549,7 +608,12 @@ test("assertScopedAdjacentRecall rejects a response with fewer than four verifie
 
 test("assertScopedAdjacentRecall names the scope and adjacent repo whose expected item is missing", async () => {
   const fixture = scopedFixture(["forge-docs"]);
-  const outcome = await assertScopedAdjacentRecall(SCOPED_SEEDS, [SCOPED_RECALL_QUERIES[0]], fixture.recall, fixture.readMemory);
+  const outcome = await assertScopedAdjacentRecall(
+    SCOPED_SEEDS,
+    [SCOPED_RECALL_QUERIES[0]],
+    fixture.recall,
+    fixture.readMemory
+  );
   assert.equal(outcome.pass, false);
   const problems = outcome.problems.join("\n");
   assert.match(problems, /forge-docs/);

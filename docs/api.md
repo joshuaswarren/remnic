@@ -208,7 +208,7 @@ It then asks the seeded queries from every seeded repo scope. Each response must
 It also asks 50 consecutive fuzzy recalls, each phrased differently at random. Every one must answer HTTP 200 with a discovery; their p50 and p95 round-trip latency must both be under 1,000 ms by default, and the slowest sample is gated on the same budget.
 The CI staging job writes the machine-readable result to `docs/verification/g19-fuzzy-recall-latency.json` and uploads it as the `g19-fuzzy-recall-latency-staging` artifact.
 The `staging-watercooler-latency-gate` job then recomputes p99 from the raw samples in that artifact. It fails when p99 is above 1,000 ms, when fewer than 50 usable samples were recorded, or when the report is missing, and it warns when p99 is above 900 ms.
-One adjacent repo stores a breakthrough (`know_fact`) and another a dead end (`know_fail`); both must come back labelled.
+One adjacent repo stores a breakthrough (`know_fact`) and another a dead end (`know_fail`); both must come back labelled, and the plain live agent query (no watercooler flag) must surface one of each — verified against the stored frontmatter tags through the memory endpoint — or the harness exits nonzero.
 
 Use `--repos 4` to test four repos.
 For deployed staging, pass `--url`, `--token`, and `--home-namespace` with an already seeded corpus.

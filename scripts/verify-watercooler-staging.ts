@@ -495,7 +495,14 @@ const browseResponseSchema = z.object({
 const memoryGetResponseSchema = z.object({
   namespace: z.string(),
   found: z.boolean(),
-  memory: z.object({ id: z.string(), path: z.string(), content: z.string() }).optional(),
+  memory: z
+    .object({
+      id: z.string(),
+      path: z.string(),
+      content: z.string(),
+      frontmatter: z.object({ tags: z.array(z.string()).optional() }).optional(),
+    })
+    .optional(),
 });
 
 const watercoolerMemberSchema = z.object({
@@ -540,6 +547,77 @@ export interface VerifiedDiscovery extends Omit<WatercoolerPattern, "members"> {
 }
 
 type MemoryReader = (namespace: string, memoryPath: string) => Promise<string | null>;
+
+/** The stored memory fields the smoke independently verifies through the public API. */
+export interface StoredMemoryProof {
+  content: string;
+  tags: string[];
+}
+
+export type MemoryRecordReader = (namespace: string, memoryPath: string) => Promise<StoredMemoryProof | null>;
+
+/** Remnic's canonical reserved tags for a breakthrough (confirmed fact) and a dead end (ruled-out claim). */
+export const BREAKTHROUGH_KNOWLEDGE_TAG = "know_fact";
+export const DEAD_END_KNOWLEDGE_TAG = "know_fail";
+
+export interface AgentKnowledgeTagSummary {
+  breakthroughMembers: number;
+  deadEndMembers: number;
+  breakthroughSlugs: string[];
+  deadEndSlugs: string[];
+  unreadableMembers: number;
+  untaggedMembers: number;
+  conflictingMembers: number;
+}
+
+/**
+ * Count the verified adjacent records whose stored frontmatter carries each
+ * canonical knowledge tag. Snippet text is not accepted here: the done-criteria
+ * is about the stored tags, so every counted record is read back through the
+ * public memory endpoint.
+ */
+export async function summarizeAgentKnowledgeTags(
+  members: readonly VerifiedMember[],
+  readMemoryRecord: MemoryRecordReader
+): Promise<AgentKnowledgeTagSummary> {
+  let breakthroughMembers = 0;
+  let deadEndMembers = 0;
+  let unreadableMembers = 0;
+  let untaggedMembers = 0;
+  let conflictingMembers = 0;
+  const breakthroughSlugs = new Set<string>();
+  const deadEndSlugs = new Set<string>();
+  for (const member of members) {
+    if (!member.verified) continue;
+    const stored = await readMemoryRecord(member.namespace, member.path);
+    if (stored === null) {
+      unreadableMembers += 1;
+      continue;
+    }
+    const breakthrough = stored.tags.includes(BREAKTHROUGH_KNOWLEDGE_TAG);
+    const deadEnd = stored.tags.includes(DEAD_END_KNOWLEDGE_TAG);
+    if (breakthrough && deadEnd) {
+      conflictingMembers += 1;
+    } else if (breakthrough) {
+      breakthroughMembers += 1;
+      breakthroughSlugs.add(member.project);
+    } else if (deadEnd) {
+      deadEndMembers += 1;
+      deadEndSlugs.add(member.project);
+    } else {
+      untaggedMembers += 1;
+    }
+  }
+  return {
+    breakthroughMembers,
+    deadEndMembers,
+    breakthroughSlugs: [...breakthroughSlugs].sort(),
+    deadEndSlugs: [...deadEndSlugs].sort(),
+    unreadableMembers,
+    untaggedMembers,
+    conflictingMembers,
+  };
+}
 
 function sharedTermsIn(terms: readonly string[], text: string): number {
   const haystack = text.toLowerCase();
@@ -715,44 +793,54 @@ function fileExistsUnderStore(memoryDir: string, memberPath: string): boolean {
 /**
  * Read a member through the public API. The browse response must list the
  * exact reported path in the exact reported namespace; the memory GET then
- * supplies full stored text. Local mode first requires the reported file to
- * exist under the staged store.
+ * supplies full stored text and frontmatter tags. Local mode first requires
+ * the reported file to exist under the staged store. Results are cached
+ * because discovery verification, scoped recall, and the live-agent knowledge
+ * gate all prove the same stored records.
  */
-function memoryReader(
+function memoryRecordReader(
   call: (
     method: "GET" | "POST",
     route: string,
     body?: MemoryWriteRequestBody | RecallRequestBody
   ) => Promise<EndpointResult>,
   memoryDir?: string
-): MemoryReader {
+): MemoryRecordReader {
+  const cache = new Map<string, Promise<StoredMemoryProof | null>>();
   return async (namespace, memoryPath) => {
-    if (memoryDir !== undefined && !fileExistsUnderStore(memoryDir, memoryPath)) return null;
-    const query = new URLSearchParams({ namespace, q: path.basename(memoryPath), limit: "100" });
-    let offset = 0;
-    for (;;) {
-      query.set("offset", String(offset));
-      const browse = await call("GET", `/engram/v1/memories?${query}`);
-      const listed = parseResponse(browseResponseSchema, browse.raw);
-      if (browse.status !== 200 || listed?.namespace !== namespace) return null;
-      const member = listed.memories.find((memory) => memory.path === memoryPath);
-      if (member) {
-        const fetched = await call(
-          "GET",
-          `/engram/v1/memories/${encodeURIComponent(member.id)}?namespace=${encodeURIComponent(namespace)}`
-        );
-        const result = parseResponse(memoryGetResponseSchema, fetched.raw);
-        return fetched.status === 200 &&
-          result?.namespace === namespace &&
-          result.found &&
-          result.memory?.id === member.id &&
-          result.memory.path === memoryPath
-          ? result.memory.content
-          : null;
+    const key = `${namespace}\0${memoryPath}`;
+    const cached = cache.get(key);
+    if (cached !== undefined) return cached;
+    const pending = (async () => {
+      if (memoryDir !== undefined && !fileExistsUnderStore(memoryDir, memoryPath)) return null;
+      const query = new URLSearchParams({ namespace, q: path.basename(memoryPath), limit: "100" });
+      let offset = 0;
+      for (;;) {
+        query.set("offset", String(offset));
+        const browse = await call("GET", `/engram/v1/memories?${query}`);
+        const listed = parseResponse(browseResponseSchema, browse.raw);
+        if (browse.status !== 200 || listed?.namespace !== namespace) return null;
+        const member = listed.memories.find((memory) => memory.path === memoryPath);
+        if (member) {
+          const fetched = await call(
+            "GET",
+            `/engram/v1/memories/${encodeURIComponent(member.id)}?namespace=${encodeURIComponent(namespace)}`
+          );
+          const result = parseResponse(memoryGetResponseSchema, fetched.raw);
+          return fetched.status === 200 &&
+            result?.namespace === namespace &&
+            result.found &&
+            result.memory?.id === member.id &&
+            result.memory.path === memoryPath
+            ? { content: result.memory.content, tags: result.memory.frontmatter?.tags ?? [] }
+            : null;
+        }
+        offset += listed.memories.length;
+        if (offset >= listed.total || listed.memories.length === 0) return null;
       }
-      offset += listed.memories.length;
-      if (offset >= listed.total || listed.memories.length === 0) return null;
-    }
+    })();
+    cache.set(key, pending);
+    return pending;
   };
 }
 
@@ -818,12 +906,16 @@ export interface WatercoolerStagingReport {
   query: string;
   projectsSeen: number;
   discoveries: VerifiedDiscovery[];
-  /** G19 evidence for the wired path: the plain agent query, its latency, and the adjacent repos it surfaced (local mode only). */
+  /** G19 evidence for the wired path: the plain agent query, its latency, and the adjacent repos and knowledge tags it surfaced (local mode only). */
   agentQuery?: {
     status: number;
     ms: number;
     adjacentMembers: number;
     slugs: string[];
+    breakthroughMembers: number;
+    deadEndMembers: number;
+    breakthroughSlugs: string[];
+    deadEndSlugs: string[];
   };
   scopedRecall?: ScopedAdjacentRecallResult;
   latencyMs: {
@@ -848,7 +940,7 @@ export function renderReport(report: WatercoolerStagingReport): string[] {
   ];
   if (report.agentQuery) {
     lines.push(
-      `watercooler staging: agent query answered HTTP ${report.agentQuery.status} in ${report.agentQuery.ms.toFixed(1)} ms with ${report.agentQuery.adjacentMembers} adjacent-repo member(s) from ${report.agentQuery.slugs.join(", ") || "none"}`
+      `watercooler staging: agent query answered HTTP ${report.agentQuery.status} in ${report.agentQuery.ms.toFixed(1)} ms with ${report.agentQuery.adjacentMembers} adjacent-repo member(s) from ${report.agentQuery.slugs.join(", ") || "none"}; breakthroughs (${BREAKTHROUGH_KNOWLEDGE_TAG}) ${report.agentQuery.breakthroughMembers}, dead ends (${DEAD_END_KNOWLEDGE_TAG}) ${report.agentQuery.deadEndMembers}`
     );
   }
   if (report.scopedRecall) {
@@ -1076,7 +1168,9 @@ export async function runWatercoolerStagingVerification(
       `${usable.length}/${samples.length} consecutive fuzzy samples answered HTTP 200 with a discovery; p50 ${p50.toFixed(1)} ms, p95 ${p95.toFixed(1)} ms, slowest ${slowest.ms.toFixed(1)} ms ("${slowest.query}") against the ${options.latencyBudgetMs} ms budget`
     );
 
-    const readMemory = memoryReader(call, staging?.memoryDir);
+    const readMemoryRecord = memoryRecordReader(call, staging?.memoryDir);
+    const readMemory: MemoryReader = async (namespace, memoryPath) =>
+      (await readMemoryRecord(namespace, memoryPath))?.content ?? null;
     const homeProject = watercoolerProjectKey(homeNamespace);
     const discoveries = discovery ? await verifyDiscoveries(discovery, { readMemory, homeProject }) : [];
     // G19 done-when: a plain agent query — no watercooler flag — against the
@@ -1096,11 +1190,16 @@ export async function runWatercoolerStagingVerification(
       const adjacent = members.filter((member) => member.verified);
       const slugless = members.filter((member) => member.project.length === 0);
       const slugs = [...new Set(adjacent.map((member) => member.project))].sort();
+      const knowledge = await summarizeAgentKnowledgeTags(adjacent, readMemoryRecord);
       agentQuery = {
         status: plain.status,
         ms: plain.elapsedMs,
         adjacentMembers: adjacent.length,
         slugs,
+        breakthroughMembers: knowledge.breakthroughMembers,
+        deadEndMembers: knowledge.deadEndMembers,
+        breakthroughSlugs: knowledge.breakthroughSlugs,
+        deadEndSlugs: knowledge.deadEndSlugs,
       };
       log.record(
         "agent-recall-adjacent-repo",
@@ -1113,11 +1212,27 @@ export async function runWatercoolerStagingVerification(
         [
           `plain agent query (no watercooler flag) answered HTTP ${plain.status} in ${plain.elapsedMs.toFixed(1)} ms`,
           adjacent.length > 0
-            ? `with ${adjacent.length} verified adjacent-repo member(s) from ${slugs.join(", ")}`
-            : "with no verified adjacent-repo member",
+            ? ` with ${adjacent.length} verified adjacent-repo member(s) from ${slugs.join(", ")}`
+            : " with no verified adjacent-repo member",
           slugless.length > 0
             ? `; ${slugless.length} surfaced record(s) carried no source repo slug`
             : "; every surfaced record carries its source repo slug",
+        ].join("")
+      );
+      log.record(
+        "agent-recall-breakthrough-dead-end",
+        knowledge.breakthroughMembers > 0 && knowledge.deadEndMembers > 0,
+        [
+          `plain agent query surfaced ${knowledge.breakthroughMembers} breakthrough record(s) tagged ${BREAKTHROUGH_KNOWLEDGE_TAG}`,
+          knowledge.breakthroughSlugs.length > 0 ? ` from ${knowledge.breakthroughSlugs.join(", ")}` : "",
+          ` and ${knowledge.deadEndMembers} dead-end record(s) tagged ${DEAD_END_KNOWLEDGE_TAG}`,
+          knowledge.deadEndSlugs.length > 0 ? ` from ${knowledge.deadEndSlugs.join(", ")}` : "",
+          knowledge.unreadableMembers > 0
+            ? `; ${knowledge.unreadableMembers} adjacent record(s) could not be read back`
+            : "",
+          knowledge.conflictingMembers > 0
+            ? `; ${knowledge.conflictingMembers} adjacent record(s) carried both knowledge tags`
+            : "",
         ].join("")
       );
     }
@@ -1177,7 +1292,10 @@ export async function runWatercoolerStagingVerification(
     // The cold recall uses the corpus probe, so a custom `--query` can miss the seeded
     // knowledge members entirely; only the default probe is bound to the seeded phrasings.
     if (!external && options.query === STAGE.query) {
-      const knowledgeProblems = adjacentKnowledgeRecordProblems(repos, discoveries.flatMap((item) => item.members));
+      const knowledgeProblems = adjacentKnowledgeRecordProblems(
+        repos,
+        discoveries.flatMap((item) => item.members)
+      );
       log.record(
         "adjacent-knowledge-records",
         knowledgeProblems.length === 0,
