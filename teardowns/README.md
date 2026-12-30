@@ -60,3 +60,8 @@ Open <http://127.0.0.1:8000/remnic/teardowns/>.
 | 2 | 2026-12-28 | [SelfForge-35B Gen-8.1 solves 41 of 42 unseen GPU kernels](./2026-12-28-selfforge-gen81-unseen-v5h.md) | `scripts/repro-teardown-2-selfforge-gen81-unseen-v5h.py` |
 | 3 | 2026-12-30 | [Graph-recall PageRank: fewer Map calls, identical rankings](./2026-12-30-graph-recall-pagerank.md) | [`teardowns/graph-recall-pagerank/run.sh`](./graph-recall-pagerank/run.sh) |
 | 4 | 2026-12-30 | [Sparse KV reuse and DFlash2 on Gemma 4](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/README.md) | [`docs/teardowns/sparse-kv-dflash2/run.py`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/run.py) |
+
+## Next candidate
+
+Teardown #5: [does Remnic's HNSW index miss true top-10 memories?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/hnsw-recall/README.md).
+It is a scaffold with a pinned receipt stub, ready for benchmarking, not a published teardown.
