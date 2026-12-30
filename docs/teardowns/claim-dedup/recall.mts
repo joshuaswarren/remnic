@@ -12,12 +12,15 @@ import path from "node:path";
 
 import { parseConfig } from "../../../packages/remnic-core/src/config.js";
 import { Orchestrator } from "../../../packages/remnic-core/src/orchestrator.js";
+import type { PluginConfig } from "../../../packages/remnic-core/src/types.js";
 
 interface Versions {
   id: string;
   older: string;
   newer: string;
 }
+
+type MmrSettings = Partial<Pick<PluginConfig, "recallMmrEnabled" | "recallMmrLambda">>;
 
 const DAY_MS = 86_400_000;
 
@@ -26,11 +29,11 @@ const DAY_MS = 86_400_000;
  * lambda 1, MMR only sorts by relevance, so that arm still runs dedup without the
  * diversity penalty.
  */
-const ARMS: Record<string, Record<string, unknown>> = {
-  default: {},
-  "mmr-lambda-1": { recallMmrLambda: 1 },
-  "mmr-and-dedup-off": { recallMmrEnabled: false },
-};
+const ARMS = [
+  { arm: "default", settings: {} },
+  { arm: "mmr-lambda-1", settings: { recallMmrLambda: 1 } },
+  { arm: "mmr-and-dedup-off", settings: { recallMmrEnabled: false } },
+] satisfies { arm: string; settings: MmrSettings }[];
 
 const facts: Versions[] = JSON.parse(
   readFileSync(new URL("./pairs.json", import.meta.url), "utf8"),
@@ -54,7 +57,7 @@ const editorPreference: Versions = {
   newer: "The user prefers light mode for the code editor",
 };
 
-function open(memoryDir: string, overrides: Record<string, unknown> = {}): Orchestrator {
+function open(memoryDir: string, settings: MmrSettings = {}): Orchestrator {
   return new Orchestrator(
     parseConfig({
       memoryDir,
@@ -64,7 +67,7 @@ function open(memoryDir: string, overrides: Record<string, unknown> = {}): Orche
       embeddingFallbackEnabled: false,
       // The store is never initialized, so each recall waits this long (the minimum) first.
       initGateTimeoutMs: 1_000,
-      ...overrides,
+      ...settings,
     }),
   );
 }
@@ -93,8 +96,8 @@ async function withStore(
       await write(writer, newer, 1);
     }
     await writer.destroy();
-    for (const [arm, overrides] of Object.entries(ARMS)) {
-      const orchestrator = open(memoryDir, overrides);
+    for (const { arm, settings } of ARMS) {
+      const orchestrator = open(memoryDir, settings);
       if (!(await orchestrator.qmd.probe())) throw new Error("the Orama index is not available");
       await orchestrator.qmd.update();
       await use(arm, orchestrator);
