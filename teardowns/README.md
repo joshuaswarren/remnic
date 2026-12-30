@@ -62,3 +62,4 @@ Teardown #3: [the graph-recall PageRank kernel](./candidate-3-graph-pagerank.md)
 | --- | --- | --- | --- |
 | 1 | 2026-12-24 | [Forensic audit of background maintenance cost](./2026-12-24-forensic-audit.md) | `scripts/repro-teardown-1-dec24-audit.sh` |
 | 2 | 2026-12-28 | [SelfForge-35B Gen-8.1 solves 41 of 42 unseen GPU kernels](./2026-12-28-selfforge-gen81-unseen-v5h.md) | `scripts/repro-teardown-2-selfforge-gen81-unseen-v5h.py` |
+| 4 | 2026-12-30 | [Sparse KV reuse and DFlash2 on Gemma 4](./sparse-kv-dflash2/README.md) | `teardowns/sparse-kv-dflash2/run.py` |
