@@ -1,29 +1,38 @@
 /**
- * Counts how much of the exact top 10 survives Remnic's HNSW candidate search.
- * Run it through run.sh. stdout repeats exactly; timings go to stderr.
+ * Counts how much of the exact top 20 survives Remnic's HNSW candidate search.
+ * run.sh runs it on the pinned corpora. stdout repeats exactly; timings go to stderr.
  *
  * Mirrors EmbeddingFallback.searchAnnIndex: take `ef` candidates from the graph,
- * restore index order, rescore with the production cosine, keep the top `LIMIT`.
+ * restore index order, rescore with the production cosine, keep the top `FETCHED`.
  */
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { parseArgs } from "node:util";
+
 import { prepareEmbeddingCosine } from "../../../packages/remnic-core/src/embedding-cosine.js";
 import { HnswIndex } from "../../../packages/remnic-core/src/hnsw-index.js";
 
-const LIMIT = 10;
-const DIM = 64;
-const QUERIES = 50;
-const CLUSTERS = 32;
-const CLUSTER_NOISE = 0.5;
-/** Production asks for max(64, limit * 8); the other widths are the ablation. */
-const PRODUCTION_EF = Math.max(64, LIMIT * 8);
-const EF_VALUES = [10, 20, 40, PRODUCTION_EF, 160];
-
-const sizes = process.argv.slice(2).map(Number);
-if (sizes.length === 0 || sizes.some((n) => !Number.isInteger(n) || n < LIMIT)) {
-  console.error(`usage: bench.mts <vectors>... (integers >= ${LIMIT})`);
-  process.exit(2);
-}
+/** Recall keeps qmdMaxResults (default 8) and fetches 12 more as headroom. */
+const KEPT = 8;
+const FETCHED = KEPT + 12;
+const QUERIES = 200;
+const SEEDS = [1, 2, 3];
+const UNIFORM_DIM = 64;
+/** searchAnnIndex uses max(64, limit * 8); the other widths are the ablation. */
+const DEFAULT_EF = Math.max(64, FETCHED * 8);
+const EF_VALUES = [20, 40, 80, DEFAULT_EF, 320, 640];
 
 type Entries = Record<string, { vector: number[] }>;
+/** Returns `count` vectors for one seed: the index entries, then the queries. */
+type Sampler = (count: number, rng: () => number) => number[][];
+
+function usage(message: string): never {
+  console.error(
+    `${message}\nusage: bench.mts uniform <index size>...\n       bench.mts <file.i8> --dim <d> <index size>...`,
+  );
+  process.exit(2);
+}
 
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
@@ -36,18 +45,45 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-function randomVector(rng: () => number): number[] {
-  return Array.from({ length: DIM }, () => rng() * 2 - 1);
+const uniform: Sampler = (count, rng) =>
+  Array.from({ length: count }, () => Array.from({ length: UNIFORM_DIM }, () => rng() * 2 - 1));
+
+/** Draws rows without replacement from a file written by pack-vectors.mjs. */
+function fromFile(file: string, dim: number): Sampler {
+  const bytes = readFileSync(file);
+  const data = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.length);
+  const rows = data.length / dim;
+  if (!Number.isInteger(rows)) usage(`${file} is not a whole number of ${dim}-dimensional rows`);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  console.log(`vectors ${path.basename(file)} rows=${rows} dim=${dim} sha256=${sha256}`);
+  return (count, rng) => {
+    if (count > rows) usage(`${file} has ${rows} rows; this size needs ${count}`);
+    const order = Uint32Array.from({ length: rows }, (_, row) => row);
+    return Array.from({ length: count }, (_, i) => {
+      const j = i + Math.floor(rng() * (rows - i));
+      [order[i], order[j]] = [order[j]!, order[i]!];
+      return Array.from(data.subarray(order[i]! * dim, (order[i]! + 1) * dim));
+    });
+  };
 }
 
-/** Returns a sampler. Vectors and queries come from the same distribution. */
-function makeSampler(corpus: string, rng: () => number): () => number[] {
-  if (corpus === "uniform") return () => randomVector(rng);
-  const centers = Array.from({ length: CLUSTERS }, () => randomVector(rng));
-  return () => {
-    const center = centers[Math.floor(rng() * CLUSTERS)]!;
-    return center.map((value) => value + CLUSTER_NOISE * (rng() * 2 - 1));
-  };
+/**
+ * Counts distance calculations in `index.search`. Each one reads the `vector` of
+ * exactly one graph node, so counting those reads needs no change to the kernel.
+ */
+function countDistances(index: HnswIndex): { count: number } {
+  const counter = { count: 0 };
+  const { nodes } = index as unknown as { nodes: { vector: Float32Array }[] };
+  for (const node of nodes) {
+    const { vector } = node;
+    Object.defineProperty(node, "vector", {
+      get() {
+        counter.count++;
+        return vector;
+      },
+    });
+  }
+  return counter;
 }
 
 const norms: Parameters<typeof prepareEmbeddingCosine>[1] = new WeakMap();
@@ -57,39 +93,67 @@ function rescore(entries: Entries, ids: readonly string[], query: number[]): str
   return ids
     .map((id) => ({ id, score: score(entries[id]!.vector) }))
     .sort((a, b) => b.score - a.score)
-    .slice(0, LIMIT)
+    .slice(0, FETCHED)
     .map((hit) => hit.id);
 }
 
-for (const corpus of ["uniform", "clustered"]) {
-  for (const size of sizes) {
-    const sample = makeSampler(corpus, mulberry32(size));
-    const entries: Entries = {};
-    for (let i = 0; i < size; i++) entries[`v${i}`] = { vector: sample() };
-    const queries = Array.from({ length: QUERIES }, sample);
+function measure(corpus: string, sampler: Sampler, size: number): void {
+  const tallies = EF_VALUES.map((ef) => ({ ef, found: [] as number[], complete: 0, kept: 0, distances: 0 }));
+  for (const seed of SEEDS) {
+    const vectors = sampler(size + QUERIES, mulberry32(seed));
+    const queries = vectors.splice(size);
+    const entries: Entries = Object.fromEntries(vectors.map((vector, i) => [`v${i}`, { vector }]));
     const ids = Object.keys(entries);
 
     const buildStart = performance.now();
     const index = HnswIndex.build(entries);
-    console.error(`timing ${corpus} n=${size} build-ms=${(performance.now() - buildStart).toFixed(1)}`);
+    const buildMs = (performance.now() - buildStart).toFixed(0);
+    console.error(`timing ${corpus} n=${size} seed=${seed} build-ms=${buildMs}`);
+    const counter = countDistances(index);
+    const exact = queries.map((query) => rescore(entries, ids, query));
 
-    const exact = queries.map((query) => new Set(rescore(entries, ids, query)));
-    for (const ef of EF_VALUES) {
+    for (const tally of tallies) {
       let found = 0;
-      let complete = 0;
+      counter.count = 0;
       queries.forEach((query, i) => {
-        const candidates = index.search(query, Math.min(size, ef), ef);
+        const candidates = index.search(query, Math.min(size, tally.ef), tally.ef);
         candidates.sort((a, b) => a.order - b.order);
-        const kept = rescore(entries, candidates.map((hit) => hit.id), query);
-        const matched = kept.filter((id) => exact[i]!.has(id)).length;
+        const returned = new Set(rescore(entries, candidates.map((hit) => hit.id), query));
+        const matched = exact[i]!.filter((id) => returned.has(id)).length;
         found += matched;
-        if (matched === LIMIT) complete++;
+        if (matched === FETCHED) tally.complete++;
+        tally.kept += exact[i]!.slice(0, KEPT).filter((id) => returned.has(id)).length;
       });
-      const label = ef === PRODUCTION_EF ? " production" : "";
-      console.log(
-        `recall ${corpus} n=${size} ef=${ef} found=${found}/${QUERIES * LIMIT} ` +
-          `complete-queries=${complete}/${QUERIES}${label}`,
-      );
+      tally.found.push(found);
+      tally.distances += counter.count;
     }
   }
+
+  const queryCount = QUERIES * SEEDS.length;
+  for (const { ef, found, complete, kept, distances } of tallies) {
+    const total = found.reduce((sum, value) => sum + value, 0);
+    console.log(
+      `recall ${corpus} n=${size} ef=${ef} found=${total}/${queryCount * FETCHED} ` +
+        `by-seed=${found.join(",")} complete-queries=${complete}/${queryCount} ` +
+        `top-${KEPT}=${kept}/${queryCount * KEPT} distances-per-query=${Math.round(distances / queryCount)}` +
+        (ef === DEFAULT_EF ? " default" : ""),
+    );
+  }
 }
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: { dim: { type: "string" } },
+});
+const [source, ...sizeArgs] = positionals;
+const sizes = sizeArgs.map(Number);
+if (source === undefined || sizes.length === 0 || sizes.some((n) => !Number.isInteger(n) || n < FETCHED)) {
+  usage(`index sizes must be integers >= ${FETCHED}`);
+}
+const dim = Number(values.dim);
+if (source !== "uniform" && (!Number.isInteger(dim) || dim < 1)) {
+  usage("a vector file needs --dim, a positive integer");
+}
+const corpus = path.basename(source, ".i8");
+const sampler = source === "uniform" ? uniform : fromFile(source, dim);
+for (const size of sizes) measure(corpus, sampler, size);

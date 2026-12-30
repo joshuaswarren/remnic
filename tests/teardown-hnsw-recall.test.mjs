@@ -14,13 +14,13 @@ const TEARDOWN = "docs/teardowns/hnsw-recall";
 const PINNED = readFileSync(path.join(ROOT, TEARDOWN, "receipts.log"), "utf8");
 /** What bench.mts printed in the pinned run, without run.sh's framing. */
 const BENCH = PINNED.split("\n")
-  .filter((line) => line.startsWith("[receipt] recall "))
+  .filter((line) => /^\[receipt\] (recall|vectors) /.test(line))
   .map((line) => line.slice("[receipt] ".length))
   .join("\n");
 const PIN = "docs/teardowns/hnsw-recall/receipts.log";
 const options = { skip: process.platform === "win32" ? "POSIX scripts" : false };
 
-/** A checkout with the scaffold, a stub tsx, and a `node` that replays `bench`. */
+/** A checkout with the teardown, a stub tsx, and a `node` that replays `bench`. */
 function replay(t, bench, { exitCode = 0, tsx = true } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "teardown-hnsw-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -29,10 +29,16 @@ function replay(t, bench, { exitCode = 0, tsx = true } = {}) {
   if (tsx) writeFileSync(path.join(root, "node_modules/.bin/tsx"), "", { mode: 0o755 });
   mkdirSync(path.join(root, "bin"));
   writeFileSync(path.join(root, "bench.out"), bench);
-  // run.sh asks the real node only for its version; the bench call replays the output.
+  // run.sh asks the real node only for its version. Each bench call names one corpus
+  // and replays that corpus's lines.
   writeFileSync(
     path.join(root, "bin/node"),
-    '#!/bin/sh\n[ "$1" = "--version" ] && exec "$REAL_NODE" "$@"\ncat "$BENCH_OUT"\nexit "$EXIT_CODE"\n',
+    [
+      "#!/bin/sh",
+      '[ "$1" = "--version" ] && exec "$REAL_NODE" "$@"',
+      'grep " $(basename "$4" .i8)" "$BENCH_OUT"',
+      'exit "$EXIT_CODE"\n',
+    ].join("\n"),
     { mode: 0o755 },
   );
   return spawnSync(path.join(root, TEARDOWN, "run.sh"), {
@@ -58,13 +64,21 @@ test("prints the pinned log on any commit when the results match", options, (t) 
 });
 
 test("fails and shows the line when a count drifts", options, (t) => {
-  const bench = BENCH.replace("ef=80 found=491/500", "ef=80 found=490/500");
+  const bench = BENCH.replace(/(uniform n=4000 ef=80 found=)\d+/, "$10");
   assert.notEqual(bench, BENCH);
   const { status, stdout, stderr } = replay(t, bench);
   assert.equal(status, 1);
   assert.ok(!stdout.includes("results match"), stdout);
-  assert.match(stderr, /^\+\[receipt\] recall uniform n=4000 ef=80 found=490\/500 /m);
+  assert.match(stderr, /^\+\[receipt\] recall uniform n=4000 ef=80 found=0\/6000 /m);
   assert.match(stderr, new RegExp(`FAIL: results differ from ${PIN.replaceAll(".", "\\.")}`));
+});
+
+test("fails when the vector file is not the pinned one", options, (t) => {
+  const bench = BENCH.replace(/(vectors glove-50d\.i8 .*sha256=)[0-9a-f]{64}/, `$1${"0".repeat(64)}`);
+  assert.notEqual(bench, BENCH);
+  const { status, stderr } = replay(t, bench);
+  assert.equal(status, 1);
+  assert.match(stderr, /^\+\[receipt\] vectors glove-50d\.i8 rows=20200 dim=50 sha256=0{64}$/m);
 });
 
 test("fails when the bench fails, even if it printed every receipt", options, (t) => {

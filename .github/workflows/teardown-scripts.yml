@@ -52,6 +52,32 @@ jobs:
         shell: bash
       - run: cmp "$RUNNER_TEMP/first.log" "$RUNNER_TEMP/second.log"
 
+  hnsw-recall-receipts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # `unshare --net` leaves the script no network interface but a loopback that is
+      # down. The curl check fails the job if that isolation ever stops working.
+      - name: Match the pinned receipts with no network
+        shell: bash
+        run: |
+          offline() { sudo unshare --net sudo -u "$USER" env "PATH=$PATH" "$@"; }
+          curl --silent --head --max-time 10 https://github.com > /dev/null
+          if offline curl --silent --head --max-time 10 https://github.com > /dev/null; then
+            echo "::error::the sandbox can reach the network"
+            exit 1
+          fi
+          offline ./docs/teardowns/hnsw-recall/run.sh
+
   sparse-kv-dflash2-receipts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
