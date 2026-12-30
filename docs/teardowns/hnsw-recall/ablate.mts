@@ -22,6 +22,7 @@ import { parseArgs } from "node:util";
 import { asyncBufferFromFile, parquetReadObjects } from "hyparquet";
 import { prepareEmbeddingCosine } from "../../../packages/remnic-core/src/embedding-cosine.js";
 import { HnswIndex } from "../../../packages/remnic-core/src/hnsw-index.js";
+import { expandTildePath } from "../../../packages/remnic-core/src/utils/path.js";
 
 /** What recall fetches by default: 8 results plus 12 spare (computedFetchLimit). */
 const LIMIT = 20;
@@ -56,7 +57,7 @@ function integers(name: string, text: string, min: number): number[] {
   return list;
 }
 
-const corpus = flags.corpus ?? usage("--corpus is required");
+const corpus = expandTildePath(flags.corpus ?? usage("--corpus is required"));
 const size = integers("size", flags.size, LIMIT)[0] ?? usage("--size is empty");
 if (size > ROWS - QUERIES) usage(`--size must leave ${QUERIES} of ${ROWS} rows for queries`);
 const widths = integers("ef", flags.ef, LIMIT);
