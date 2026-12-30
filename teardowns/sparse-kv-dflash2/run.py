@@ -140,10 +140,28 @@ def splice(work, native, *, draft):
         yield
 
 
+def proc_field(path, name):
+    for line in Path(path).read_text().splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == name and value.strip():
+            return value.strip()
+    raise ValueError(f"missing {name} in {path}")
+
+
 def measure(work, original, expected_prompts):
     work.mkdir(parents=True, exist_ok=True)
     output = work / ("original.json" if original else "sparse.json")
     check(not output.exists(), f"will not overwrite {output}")
+    # Refuse an incomplete hardware receipt before downloading weights or timing requests.
+    hardware = {
+        "cpu": proc_field("/proc/cpuinfo", "model name"),
+        "arch": platform.machine(),
+        "online_cpus": os.cpu_count(),
+        "mem_total_kib": int(proc_field("/proc/meminfo", "MemTotal").removesuffix(" kB")),
+        "os": platform.freedesktop_os_release()["PRETTY_NAME"],
+        "threads": 4,
+        "gpu_layers": 0,
+    }
     for port in (8080, 18092):
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -175,14 +193,10 @@ def measure(work, original, expected_prompts):
                     rows.append({"arm": "C", "request": i, "input_n": len(prompts[i]), **arms["B"](prompts[i])})
     for row in rows:
         row.pop("text", None)  # compare raw output IDs, not decoded text
-    cpu = next(s.split(":", 1)[1].strip() for s in Path("/proc/cpuinfo").read_text().splitlines()
-               if s.startswith("model name"))
     result = {
         "neuralsplice": NEURALSPLICE, "llama_cpp": LLAMA,
         "model_sha256": {name: digest for name, (_, digest) in MODELS.items()},
-        "hardware": {"cpu": cpu, "arch": platform.machine(), "online_cpus": os.cpu_count(),
-                     "mem_total_kib": int(Path("/proc/meminfo").read_text().splitlines()[0].split()[1]),
-                     "os": platform.freedesktop_os_release()["PRETTY_NAME"], "threads": 4, "gpu_layers": 0},
+        "hardware": hardware,
         "workload": {"prefix_len": prefix, "root_prefix": root, "suffix_len": bench.kv.SUFFIX_LEN,
                      "gen": gen, "requests": requests, "superblocks": blocks, "seed": 0,
                      "sparsity": 1 - root / prefix, "prompt_ids_sha256": prompt_hash},

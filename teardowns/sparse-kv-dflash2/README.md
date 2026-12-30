@@ -1,4 +1,4 @@
-# Sparse KV reuse and DFlash2 on Gemma 4
+# Teardown #4 — Sparse KV reuse and DFlash2 on Gemma 4
 
 > 2026-12-30 · [Raw-receipt teardowns](../README.md) · NeuralSplice PR #625
 
