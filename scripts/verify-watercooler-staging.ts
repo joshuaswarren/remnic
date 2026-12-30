@@ -7,7 +7,9 @@
  * embedded Orama search backend. It seeds real git repos with distinct origin
  * URLs through the public HTTP write endpoint, warms the index with the same
  * `startupSearchSync` the standalone server runs at boot, then verifies the
- * watercooler over plain HTTP.
+ * watercooler over plain HTTP. Every run records a JSON receipt: at least one
+ * verified adjacent-repo discovery over 50 warm recall queries whose p99
+ * round trip stays under the reference budget.
  *
  * `--url`/`--token` verifies an already deployed staging server instead. That
  * mode does not seed; pass `--home-namespace` and use a deployment whose
@@ -30,7 +32,8 @@ import { z } from "zod";
 import { watercoolerProjectKey } from "../packages/remnic-core/src/watercooler-recall.js";
 
 export const LATENCY_BUDGET_MS = 1000;
-const LATENCY_SAMPLES = 5;
+/** Warm recall queries per receipt; the p99 latency is taken over this set. */
+export const LATENCY_SAMPLES = 50;
 const MIN_SHARED_TERMS = 3;
 const MIN_SEED_REPOS = 3;
 const PRINCIPAL = "staging-agent";
@@ -79,6 +82,7 @@ interface SeededRepo extends RepoPlan {
 interface CliOptions {
   url?: string;
   repos: number;
+  samples: number;
   latencyBudgetMs: number;
   query: string;
   homeNamespace?: string;
@@ -104,6 +108,7 @@ export function parseArgs(argv: readonly string[]) {
   let token: string | undefined;
   const options: CliOptions = {
     repos: MIN_SEED_REPOS,
+    samples: LATENCY_SAMPLES,
     latencyBudgetMs: LATENCY_BUDGET_MS,
     query: STAGE.query,
     keep: false,
@@ -147,6 +152,10 @@ export function parseArgs(argv: readonly string[]) {
         options.repos = parsePositiveInteger(flag, value);
         index += 1;
         break;
+      case "--samples":
+        options.samples = parsePositiveInteger(flag, value);
+        index += 1;
+        break;
       case "--budget-ms":
       case "--latency-budget-ms":
         options.latencyBudgetMs = parsePositiveInteger(flag, value);
@@ -173,6 +182,9 @@ export function parseArgs(argv: readonly string[]) {
   }
   if (options.repos < MIN_SEED_REPOS) {
     throw new Error(`--repos must be at least ${MIN_SEED_REPOS}`);
+  }
+  if (options.samples < LATENCY_SAMPLES) {
+    throw new Error(`--samples must be at least ${LATENCY_SAMPLES}`);
   }
   if (options.url !== undefined && token === undefined) {
     throw new Error("--token is required with --url");
@@ -542,9 +554,12 @@ function memoryReader(
   };
 }
 
-function percentile50(values: readonly number[]): number {
+/** Nearest-rank percentile: the smallest sample that covers the quantile. */
+function percentile(values: readonly number[], quantile: number): number {
+  if (values.length === 0) return 0;
   const sorted = [...values].sort((left, right) => left - right);
-  return sorted[Math.floor(sorted.length / 2)] ?? 0;
+  const rank = Math.min(Math.ceil(quantile * sorted.length), sorted.length);
+  return sorted[rank - 1] ?? 0;
 }
 
 /** Config errors can embed key material picked up from the environment; never print it. */
@@ -586,7 +601,8 @@ export interface WatercoolerStagingReport {
   query: string;
   projectsSeen: number;
   discoveries: VerifiedDiscovery[];
-  latencyMs: { cold: number; warm: number[]; p50: number };
+  adjacentRepos: string[];
+  latencyMs: { cold: number; warm: number[]; p50: number; p99: number };
   checks: Check[];
   failures: string[];
 }
@@ -607,7 +623,8 @@ export function renderReport(report: WatercoolerStagingReport): string[] {
     }
   });
   lines.push(
-    `watercooler staging: latency cold ${report.latencyMs.cold} ms, warm p50 ${report.latencyMs.p50} ms (max ${Math.max(...report.latencyMs.warm, 0)} ms) against the ${LATENCY_BUDGET_MS} ms reference budget`,
+    `watercooler staging: adjacent repos: ${report.adjacentRepos.length > 0 ? report.adjacentRepos.join(", ") : "none"}`,
+    `watercooler staging: latency cold ${report.latencyMs.cold} ms, warm p50 ${report.latencyMs.p50} ms, p99 ${report.latencyMs.p99} ms over ${report.latencyMs.warm.length} queries (max ${Math.max(...report.latencyMs.warm, 0)} ms) against the ${LATENCY_BUDGET_MS} ms reference budget`,
     `watercooler staging: ${report.ok ? "PASS" : "FAIL"}`
   );
   for (const failure of report.failures) lines.push(`  ${failure}`);
@@ -755,7 +772,7 @@ export async function runWatercoolerStagingVerification(
     const cold = await recallWithFlag("staging-watercooler-verify-cold");
     const warm: number[] = [];
     const invalidWarm: string[] = [];
-    for (let sample = 0; sample < LATENCY_SAMPLES; sample += 1) {
+    for (let sample = 0; sample < options.samples; sample += 1) {
       const result = await recallWithFlag(`staging-watercooler-verify-warm-${sample}`);
       const discovery = result.data?.watercooler;
       if (result.status !== 200 || !discovery?.patterns?.length || discovery.unavailable !== undefined) {
@@ -764,7 +781,8 @@ export async function runWatercoolerStagingVerification(
         warm.push(result.elapsedMs);
       }
     }
-    const p50 = percentile50(warm);
+    const p50 = percentile(warm, 0.5);
+    const p99 = percentile(warm, 0.99);
     const max = Math.max(cold.elapsedMs, ...warm);
 
     const discovery = cold.status === 200 && cold.data?.watercooler ? cold.data.watercooler : null;
@@ -780,9 +798,9 @@ export async function runWatercoolerStagingVerification(
 
     log.record(
       "latency-under-budget",
-      invalidWarm.length === 0 && max < options.latencyBudgetMs,
+      invalidWarm.length === 0 && p99 < options.latencyBudgetMs,
       invalidWarm.join("; ") ||
-        `round trip max ${max.toFixed(1)} ms against ${options.latencyBudgetMs} ms budget (server latencyMs ${cold.data?.latencyMs ?? "?"})`
+        `warm p99 ${p99.toFixed(1)} ms over ${warm.length} queries against ${options.latencyBudgetMs} ms budget (max ${max.toFixed(1)} ms, server latencyMs ${cold.data?.latencyMs ?? "?"})`
     );
 
     const readMemory = memoryReader(call, staging?.memoryDir);
@@ -837,10 +855,12 @@ export async function runWatercoolerStagingVerification(
       query: options.query,
       projectsSeen: discovery?.projectsSeen ?? 0,
       discoveries,
+      adjacentRepos: spanning,
       latencyMs: {
         cold: Math.round(cold.elapsedMs),
         warm: warm.map((value) => Math.round(value)),
         p50: Math.round(p50),
+        p99: Math.round(p99),
       },
       checks: log.entries,
       failures,

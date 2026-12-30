@@ -4,6 +4,7 @@ import test from "node:test";
 
 import {
   LATENCY_BUDGET_MS,
+  LATENCY_SAMPLES,
   STAGE,
   parseArgs,
   redactKeyMaterial,
@@ -133,6 +134,9 @@ test("parseArgs validates the staging target and seed-set shape", () => {
   assert.equal(parseArgs([]).options.repos, 3);
   assert.equal(parseArgs(["--repos", "4"]).options.repos, 4);
   assert.throws(() => parseArgs(["--repos", "2"]), /at least 3/);
+  assert.equal(parseArgs([]).options.samples, LATENCY_SAMPLES);
+  assert.equal(parseArgs(["--samples", "60"]).options.samples, 60);
+  assert.throws(() => parseArgs(["--samples", `${LATENCY_SAMPLES - 1}`]), new RegExp(`at least ${LATENCY_SAMPLES}`));
   assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1"]), /--token is required/);
   assert.throws(() => parseArgs(["--url", "http://127.0.0.1:1", "--token", "t"]), /--home-namespace is required/);
   assert.throws(() => parseArgs(["--token", "t"]), /only valid with --url/);
@@ -247,7 +251,8 @@ test("renderReport prints PASS or FAIL plus every failure line", () => {
     query: STAGE.query,
     projectsSeen: 2,
     discoveries: [],
-    latencyMs: { cold: 34, warm: [10], p50: 10 },
+    adjacentRepos: ["forge-web+forge-docs"],
+    latencyMs: { cold: 34, warm: [10, 20], p50: 10, p99: 20 },
     checks: [],
   };
   const passed = renderReport({ ...base, failures: [] }).join("\n");
@@ -276,5 +281,7 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
     }
   }
   assert.ok(report.latencyMs.p50 < LATENCY_BUDGET_MS);
-  assert.equal(report.latencyMs.warm.length, 5);
+  assert.ok(report.latencyMs.p99 < LATENCY_BUDGET_MS, "p99 of the warm queries stays under the budget");
+  assert.equal(report.latencyMs.warm.length, LATENCY_SAMPLES);
+  assert.ok(report.adjacentRepos.length >= 1, "the receipt names at least one adjacent-repo discovery");
 });
