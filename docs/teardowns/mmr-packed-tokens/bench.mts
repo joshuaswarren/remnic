@@ -77,6 +77,7 @@ const versions = {
   after: await load("after", after),
 };
 type Version = keyof typeof versions;
+// SAFETY: `versions` is the literal above and nothing adds to it, so its keys are the Versions.
 const names = Object.keys(versions) as Version[];
 
 function readSnippets(): Result[][] {
@@ -117,15 +118,28 @@ const count = { hashCalls: 0, indexReads: 0, masks: 0 };
 
 /** Counts every Map and Set lookup or insert, and every read of a packed array. */
 function instrument(): void {
-  const wrap = (prototype: object, method: string): void => {
-    const original = Reflect.get(prototype, method);
-    Reflect.set(prototype, method, function (this: unknown, ...args: unknown[]) {
-      count.hashCalls++;
-      return original.apply(this, args);
-    });
+  const { get: mapGet, set: mapSet, has: mapHas } = Map.prototype;
+  Map.prototype.get = function (key) {
+    count.hashCalls++;
+    return mapGet.call(this, key);
   };
-  for (const method of ["get", "set", "has"]) wrap(Map.prototype, method);
-  for (const method of ["add", "has"]) wrap(Set.prototype, method);
+  Map.prototype.set = function (key, value) {
+    count.hashCalls++;
+    return mapSet.call(this, key, value);
+  };
+  Map.prototype.has = function (key) {
+    count.hashCalls++;
+    return mapHas.call(this, key);
+  };
+  const { add: setAdd, has: setHas } = Set.prototype;
+  Set.prototype.add = function (value) {
+    count.hashCalls++;
+    return setAdd.call(this, value);
+  };
+  Set.prototype.has = function (value) {
+    count.hashCalls++;
+    return setHas.call(this, value);
+  };
 
   // Packed arrays hold (word index, mask) pairs. Each merge step reads one index from
   // both sides, so index reads are twice the merge steps.
@@ -147,7 +161,9 @@ function instrument(): void {
 
 type Work = { hash: number; steps: number; masks: number };
 
-function measure(run: Reorder, results: Result[]): { outcome: Outcome; work: Work } {
+type Measured = { outcome: Outcome; work: Work };
+
+function measure(run: Reorder, results: Result[]): Measured {
   Object.assign(count, { hashCalls: 0, indexReads: 0, masks: 0 });
   const outcome = run(results);
   const { hashCalls, indexReads, masks } = count;

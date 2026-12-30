@@ -58,6 +58,7 @@ const numberOf = (word: string): number => {
   return numbers.get(word)!;
 };
 
+// SAFETY: README.md pins the SHA-256 of the input file, and every record in it has these fields.
 const questions = JSON.parse(readFileSync(file, "utf8")) as Question[];
 for (const { question, haystack_sessions } of questions.filter((_, i) => i % EVERY === 0)) {
   const top = rank(question, haystack_sessions.flat().map((turn) => turn.content));
