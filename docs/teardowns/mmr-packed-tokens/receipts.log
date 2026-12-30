@@ -1,10 +1,45 @@
-[receipt] mmr words=50 vocabulary=100 set-probes=689628 merge-steps=59319 mask-ands=59319 steps-per-probe=0.09 identical=20/20 head-moves=168/200
-[receipt] mmr words=50 vocabulary=400 set-probes=819477 merge-steps=150795 mask-ands=147009 steps-per-probe=0.18 identical=20/20 head-moves=165/200
-[receipt] mmr words=50 vocabulary=1600 set-probes=856004 merge-steps=237406 mask-ands=117403 steps-per-probe=0.28 identical=20/20 head-moves=150/200
-[receipt] mmr words=50 vocabulary=6400 set-probes=866496 merge-steps=154629 mask-ands=24238 steps-per-probe=0.18 identical=20/20 head-moves=137/200
-[receipt] mmr words=50 vocabulary=25600 set-probes=869205 merge-steps=77423 mask-ands=4591 steps-per-probe=0.09 identical=20/20 head-moves=123/200
-[receipt] mmr words=140 vocabulary=100 set-probes=1327146 merge-steps=67455 mask-ands=67455 steps-per-probe=0.05 identical=20/20 head-moves=170/200
-[receipt] mmr words=140 vocabulary=400 set-probes=2063133 merge-steps=197102 mask-ands=197102 steps-per-probe=0.10 identical=20/20 head-moves=165/200
-[receipt] mmr words=140 vocabulary=1600 set-probes=2334733 merge-steps=500416 mask-ands=447307 steps-per-probe=0.21 identical=20/20 head-moves=163/200
-[receipt] mmr words=140 vocabulary=6400 set-probes=2411060 merge-steps=617074 mask-ands=220393 steps-per-probe=0.26 identical=20/20 head-moves=143/200
-[receipt] mmr words=140 vocabulary=25600 set-probes=2429100 merge-steps=332996 mask-ands=36139 steps-per-probe=0.14 identical=20/20 head-moves=96/200
+[receipt] kernels before=959b9839f719ed8f7884da891f2e447c4311206d after=2e7b874877965c761f0f0eb9007d38388ebc6ee7
+[receipt] real pool=2 version=before hash-calls=39670 merge-steps=0 masks=0 work=1.44 more-work=100/100 identical=100/100 head-moves=0
+[receipt] real pool=2 version=no-masks hash-calls=27540 merge-steps=0 masks=0 work=1.00 more-work=0/100 identical=100/100 head-moves=0
+[receipt] real pool=2 version=one-word-masks hash-calls=58797 merge-steps=14406 masks=9306 work=2.66 more-work=100/100 identical=100/100 head-moves=0
+[receipt] real pool=2 version=after hash-calls=49977 merge-steps=579 masks=486 work=1.84 more-work=100/100 identical=100/100 head-moves=0
+[receipt] real pool=3 version=before hash-calls=81024 merge-steps=0 masks=0 work=1.29 more-work=100/100 identical=100/100 head-moves=32
+[receipt] real pool=3 version=no-masks hash-calls=62898 merge-steps=0 masks=0 work=1.00 more-work=0/100 identical=100/100 head-moves=32
+[receipt] real pool=3 version=one-word-masks hash-calls=87265 merge-steps=43836 masks=13831 work=2.08 more-work=100/100 identical=100/100 head-moves=32
+[receipt] real pool=3 version=after hash-calls=74293 merge-steps=2037 masks=859 work=1.21 more-work=100/100 identical=100/100 head-moves=32
+[receipt] real pool=5 version=before hash-calls=208224 merge-steps=0 masks=0 work=1.17 more-work=100/100 identical=100/100 head-moves=139
+[receipt] real pool=5 version=no-masks hash-calls=177695 merge-steps=0 masks=0 work=1.00 more-work=0/100 identical=100/100 head-moves=139
+[receipt] real pool=5 version=one-word-masks hash-calls=147231 merge-steps=151362 masks=23148 work=1.68 more-work=100/100 identical=100/100 head-moves=139
+[receipt] real pool=5 version=after hash-calls=125913 merge-steps=8565 masks=1830 work=0.76 more-work=0/100 identical=100/100 head-moves=139
+[receipt] real pool=10 version=before hash-calls=785080 merge-steps=0 masks=0 work=1.09 more-work=100/100 identical=100/100 head-moves=473
+[receipt] real pool=10 version=no-masks hash-calls=723466 merge-steps=0 masks=0 work=1.00 more-work=0/100 identical=100/100 head-moves=473
+[receipt] real pool=10 version=one-word-masks hash-calls=307658 merge-steps=733107 masks=46796 work=1.44 more-work=100/100 identical=100/100 head-moves=473
+[receipt] real pool=10 version=after hash-calls=266106 merge-steps=56433 masks=5244 work=0.45 more-work=0/100 identical=100/100 head-moves=473
+[receipt] real pool=20 version=before hash-calls=1545983 merge-steps=0 masks=0 work=1.05 more-work=100/100 identical=100/100 head-moves=519
+[receipt] real pool=20 version=no-masks hash-calls=1478571 merge-steps=0 masks=0 work=1.00 more-work=0/100 identical=100/100 head-moves=519
+[receipt] real pool=20 version=one-word-masks hash-calls=602039 merge-steps=1575332 masks=92359 work=1.47 more-work=100/100 identical=100/100 head-moves=519
+[receipt] real pool=20 version=after hash-calls=524262 merge-steps=157259 masks=14582 work=0.46 more-work=0/100 identical=100/100 head-moves=519
+[receipt] real pool=40 version=before hash-calls=4505165 merge-steps=0 masks=0 work=1.02 more-work=100/100 identical=100/100 head-moves=519
+[receipt] real pool=40 version=no-masks hash-calls=4437753 merge-steps=0 masks=0 work=1.00 more-work=0/100 identical=100/100 head-moves=519
+[receipt] real pool=40 version=one-word-masks hash-calls=1250463 merge-steps=5173189 masks=184091 work=1.45 more-work=100/100 identical=100/100 head-moves=519
+[receipt] real pool=40 version=after hash-calls=1105302 merge-steps=761732 masks=38930 work=0.42 more-work=0/100 identical=100/100 head-moves=519
+[receipt] random words=50 vocabulary=100 version=no-masks hash-calls=769527 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=166
+[receipt] random words=50 vocabulary=100 version=after hash-calls=179273 merge-steps=59024 masks=2954 work=0.31 more-work=0/20 identical=20/20 head-moves=166
+[receipt] random words=50 vocabulary=400 version=no-masks hash-calls=898406 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=164
+[receipt] random words=50 vocabulary=400 version=after hash-calls=208883 merge-steps=151169 masks=8381 work=0.40 more-work=0/20 identical=20/20 head-moves=164
+[receipt] random words=50 vocabulary=1600 version=no-masks hash-calls=936371 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=155
+[receipt] random words=50 vocabulary=1600 version=after hash-calls=232522 merge-steps=236887 masks=11867 work=0.50 more-work=0/20 identical=20/20 head-moves=155
+[receipt] random words=50 vocabulary=6400 version=no-masks hash-calls=946321 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=147
+[receipt] random words=50 vocabulary=6400 version=after hash-calls=240172 merge-steps=154142 masks=6651 work=0.42 more-work=0/20 identical=20/20 head-moves=147
+[receipt] random words=50 vocabulary=25600 version=no-masks hash-calls=948729 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=125
+[receipt] random words=50 vocabulary=25600 version=after hash-calls=241340 merge-steps=78473 masks=3392 work=0.34 more-work=0/20 identical=20/20 head-moves=125
+[receipt] random words=140 vocabulary=100 version=no-masks hash-calls=1477988 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=170
+[receipt] random words=140 vocabulary=100 version=after hash-calls=338079 merge-steps=67433 masks=3159 work=0.27 more-work=0/20 identical=20/20 head-moves=170
+[receipt] random words=140 vocabulary=400 version=no-masks hash-calls=2210646 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=160
+[receipt] random words=140 vocabulary=400 version=after hash-calls=452956 merge-steps=196971 masks=9820 work=0.29 more-work=0/20 identical=20/20 head-moves=160
+[receipt] random words=140 vocabulary=1600 version=no-masks hash-calls=2485625 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=145
+[receipt] random words=140 vocabulary=1600 version=after hash-calls=532617 merge-steps=500560 masks=28137 work=0.42 more-work=0/20 identical=20/20 head-moves=145
+[receipt] random words=140 vocabulary=6400 version=no-masks hash-calls=2560233 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=139
+[receipt] random words=140 vocabulary=6400 version=after hash-calls=587538 merge-steps=617977 masks=29197 work=0.47 more-work=0/20 identical=20/20 head-moves=139
+[receipt] random words=140 vocabulary=25600 version=no-masks hash-calls=2581000 merge-steps=0 masks=0 work=1.00 more-work=0/20 identical=20/20 head-moves=91
+[receipt] random words=140 vocabulary=25600 version=after hash-calls=601318 merge-steps=337887 masks=14213 work=0.36 more-work=0/20 identical=20/20 head-moves=91

@@ -52,10 +52,6 @@ different stdout the second time. Check locally with `node scripts/check-teardow
 From the repository root, run `uvx --from mkdocs==1.6.1 mkdocs serve`.
 Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
-## Next candidates
-
-Teardown #6: [do packed token masks always save work in recall MMR?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-packed-tokens/README.md).
-
 ## Index
 
 | # | Date | Teardown | Repro script |
@@ -65,3 +61,4 @@ Teardown #6: [do packed token masks always save work in recall MMR?](https://git
 | 3 | 2026-12-30 | [Graph-recall PageRank: fewer Map calls, identical rankings](./2026-12-30-graph-recall-pagerank.md) | [`teardowns/graph-recall-pagerank/run.sh`](./graph-recall-pagerank/run.sh) |
 | 4 | 2026-12-30 | [Sparse KV reuse and DFlash2 on Gemma 4](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/README.md) | [`docs/teardowns/sparse-kv-dflash2/run.py`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/run.py) |
 | 5 | 2026-12-30 | [Remnic's HNSW index lost 4 of 4,800 top-8 results](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/hnsw-recall/README.md) | [`docs/teardowns/hnsw-recall/run.sh`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/hnsw-recall/run.sh) |
+| 6 | 2026-12-30 | [At default settings, half of packed MMR's speedup came from caching](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-packed-tokens/README.md) | [`docs/teardowns/mmr-packed-tokens/run.sh`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-packed-tokens/run.sh) |

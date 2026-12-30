@@ -78,6 +78,27 @@ jobs:
           fi
           offline ./docs/teardowns/hnsw-recall/run.sh
 
+  mmr-packed-tokens-receipts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # run.sh reads the kernel at two pinned commits. With the full history it needs no
+      # network; the run-twice job covers a shallow clone, where it downloads them.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Match the pinned receipts with no network
+        run: |
+          sudo unshare --net sudo -u "$(id -un)" env "PATH=$PATH" \
+            ./docs/teardowns/mmr-packed-tokens/run.sh
+
   sparse-kv-dflash2-receipts:
     runs-on: ubuntu-latest
     timeout-minutes: 5

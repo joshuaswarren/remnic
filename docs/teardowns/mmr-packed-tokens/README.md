@@ -1,93 +1,178 @@
-# Teardown #6 candidate: do packed token masks always save work in recall MMR?
+# Teardown #6: at default settings, half of packed MMR's speedup came from caching
 
-> Selected 2026-12-30. This is a scaffold, not a published teardown.
-> [Teardown index](../../../teardowns/README.md)
+> 2026-12-30 · [Teardown index](../../../teardowns/README.md) · Kernel added in [#4223](https://github.com/joshuaswarren/remnic/pull/4223)
 
-| Field | Choice |
+## Claim
+
+#4223 made Remnic's MMR pass 1.64x to 1.69x faster on real chat snippets, at the 20 results
+recall asks search for by default. It made two changes, and each did about half of that:
+
+- **Caching each snippet's tokens for the whole pass:** 1.30x to 1.32x.
+- **Comparing packed token masks instead of token sets:** a further 1.25x to 1.30x.
+
+With only two results, the masks made the pass 11% to 14% slower than caching alone.
+
+## Scope
+
+Maximal marginal relevance (MMR,
+[Carbonell and Goldstein, 1998](https://doi.org/10.1145/290941.291025)) reorders recall
+results so near-duplicates do not fill the top. To do that, it compares the words of every
+pair of snippets. It is on by default.
+
+#4223 is titled "speed up MMR with packed token sets" and reports 1.87x to 2.00x on
+synthetic snippets. Its diff does two things:
+
+1. It numbers the words in a pass and stores each snippet as 32-bit masks, so one step can
+   compare up to 32 words.
+2. It shares one token cache between the reordering and the diversity report that follows.
+   Before, the report tokenized the top results a second time.
+
+This teardown measures each change on its own. It does not change the kernel.
+
+## Audit log (primary sources)
+
+| Source | What to inspect |
 | --- | --- |
-| Source PR | [#4223](https://github.com/joshuaswarren/remnic/pull/4223), merged 2026-12-27 as [`2e7b87487`](https://github.com/joshuaswarren/remnic/commit/2e7b874877965c761f0f0eb9007d38388ebc6ee7) |
-| Kernel | `reorderRecallResultsWithMmr` in [`recall-mmr.ts`](../../../packages/remnic-core/src/recall-mmr.ts), on by default in recall |
-| Paper | Carbonell and Goldstein, [The use of MMR, diversity-based reranking for reordering documents and producing summaries](https://doi.org/10.1145/290941.291025) (SIGIR 1998) |
-| Baseline | The token sets #4223 replaced, reimplemented in [`bench.mts`](./bench.mts) |
-| Target hardware | One CPU process on Node, no GPU |
-| Run script | [`run.sh`](./run.sh), which checks its output against [`receipts.log`](./receipts.log) |
+| [`959b983`](https://github.com/joshuaswarren/remnic/blob/959b9839f719ed8f7884da891f2e447c4311206d/packages/remnic-core/src/recall-mmr.ts) | The kernel before #4223 |
+| [`2e7b874`](https://github.com/joshuaswarren/remnic/blob/2e7b874877965c761f0f0eb9007d38388ebc6ee7/packages/remnic-core/src/recall-mmr.ts) | The kernel after #4223 |
+| [`recall-internal.ts`](../../../packages/remnic-core/src/orchestration/recall-internal.ts) | `computedFetchLimit`, which adds 12 to the 8 results recall keeps |
+| [`run.sh`](run.sh) | Loads both kernels by commit, checks their hashes and compares the counts |
+| [`bench.mts`](bench.mts) | The benchmark |
+| [`receipts.log`](receipts.log) | Pinned counts, checked in CI |
+| [`timings.log`](timings.log) | CPU times from three processes, not checked in CI |
 
-## Question
+## Method
 
-Maximal marginal relevance (MMR) reorders recall results so near-duplicates do not fill
-the top. To do that it compares the words of every pair of snippets.
+1. Take every fifth question of
+   [LongMemEval-S](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned) (MIT
+   license), 100 in all. Rank the turns of its chat history with BM25 and keep the best 40.
+   Cut each turn to 400 characters, as Remnic's fallback searches do.
+2. Load the kernel from both pinned commits and build two more versions from their source:
 
-Before #4223, each comparison looked up every word of one snippet in the other's set. Now
-each pass numbers its words and stores each snippet as 32-bit masks, so one step can
-compare up to 32 words. #4223 reports a 1.87x to 2.00x speedup on synthetic snippets, with
-unchanged rankings.
+   | Version | Token cache | Comparison |
+   | --- | --- | --- |
+   | `before` | Rebuilt for the report | Sets |
+   | `no-masks` | Shared | Sets: #4223 with the two old comparison functions put back |
+   | `one-word-masks` | Shared | Masks that hold one word each |
+   | `after` | Shared | Masks that hold up to 32 words |
 
-A mask saves work only when a snippet's words have nearby numbers. When they are
-scattered, a mask may hold a single word. #4223 varies the number of candidates and the
-snippet length, but does not report how much vocabulary its snippets share. How much of
-the saving survives when that changes?
+3. Run each version on the best 2, 3, 5, 10, 20 and 40 results. Check that the order and
+   the diversity report match `before`.
+4. Count the work: every `Map` and `Set` lookup or insert in the pass, plus every step
+   through the packed arrays.
+5. In separate processes, time the versions in alternating order for 40 rounds. Each
+   speedup is the median of the per-round ratios.
+6. Repeat the counts on random snippets that draw from 100 to 25,600 distinct words, with
+   five seeds per row. #4223 did not report how much vocabulary its snippets shared.
 
-## The one ablation
+[`snippets.txt`](snippets.txt) holds the real snippets with each word replaced by a number.
+The counts are the same as on the original text.
 
-Change only the vocabulary: how many distinct words the snippets draw from. The scaffold
-compares 100, 400, 1,600, 6,400 and 25,600, at the two snippet lengths #4223 measured. Each
-row covers 20 queries of 40 candidates, the default MMR window.
+## Receipts
 
-It counts work instead of timing it:
+### CPU time
 
-- `set-probes`: word lookups made by the baseline.
-- `merge-steps`: steps through the packed arrays, counted while the production code runs.
-- `mask-ands`: steps where both snippets had a mask to compare.
-- `identical`: queries where both versions gave the same order and similarity report.
-- `head-moves`: top-10 positions MMR changed. Above zero, the ranking check is not vacuous.
+Speedup over `before`, as the range of the three processes in [`timings.log`](timings.log):
 
-## Run it
+| Results | Caching alone (`no-masks`) | Caching and masks (`after`) | Added by the masks |
+| ---: | ---: | ---: | ---: |
+| 2 | 1.83x–1.91x | 1.56x–1.77x | 0.86x–0.89x |
+| 3 | 1.81x–1.90x | 1.70x–1.78x | 0.91x–0.95x |
+| 5 | 1.69x–1.75x | 1.67x–1.87x | 0.99x–1.08x |
+| 10 | 1.57x–1.63x | 1.93x–2.18x | 1.23x–1.37x |
+| **20 (default)** | **1.30x–1.32x** | **1.64x–1.69x** | **1.25x–1.30x** |
+| 40 | 1.14x–1.15x | 1.57x–1.67x | 1.35x–1.40x |
 
-From the repository root, after `pnpm install`:
+"Added by the masks" compares `after` with `no-masks` directly. Below 1x, the masks cost
+time.
+
+### Fixed-budget ablation
+
+The same 100 questions in every column. Each cell is the work a version did, relative to
+`no-masks`:
+
+| Version | 2 results | 3 | 5 | 10 | 20 (default) | 40 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `before` | 1.44 | 1.29 | 1.17 | 1.09 | 1.05 | 1.02 |
+| `no-masks` | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| `one-word-masks` | 2.66 | 2.08 | 1.68 | 1.44 | 1.47 | 1.45 |
+| `after` | **1.84** | **1.21** | 0.76 | 0.45 | 0.46 | 0.42 |
+
+> **Honest negative result:** with two or three results, the masks did more work than the
+> sets on all 100 questions. Building them costs several lookups per word, and there are too
+> few comparisons to earn that back.
+
+Every version gave the same order and the same diversity report as `before` on every
+question.
+
+### Vocabulary ablation
+
+Work done by `after` relative to `no-masks`, on 40 random snippets:
+
+| Words per snippet | 100 distinct words | 400 | 1,600 | 6,400 | 25,600 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 0.31 | 0.40 | **0.50** | 0.42 | 0.34 |
+| 140 | 0.27 | 0.29 | 0.42 | **0.47** | 0.36 |
+
+The masks save least in the middle, where snippets draw on a common vocabulary but share
+few words. Even there, they cut the counted work by about half.
+
+## honest_negative_results
+
+- **The masks are mostly empty.** At 20 results, a mask held 6.3 words on average, out of a
+  possible 32. At 40 results it held 4.7.
+- **Numbering the words was not enough.** At 20 results, `one-word-masks` ran at 0.93x to
+  0.97x the speed of `no-masks`. The gain comes from packing several words into a mask.
+- **The published speedup did not carry over.** For 40 results, #4223 reported 1.87x and
+  2.00x on synthetic snippets. Real ones gave 1.57x to 1.67x.
+- **The saving is small in absolute terms.** At 20 results, the pass went from 1.1–1.2 ms
+  of CPU time to 0.7–0.8 ms. The rest of recall was not measured.
+- **The counts overstate the saving.** At 20 results, the masks did 54% less counted work
+  but took only 20% to 23% less time. The counts leave out splitting text into words and
+  sorting the masks.
+- **The timings are noisy.** The machine was busy with other work, so the log reports CPU
+  time and the middle half of the ratios. In that range, the masks' slowdown disappears in
+  one of the three processes for two results, and in two of them for three results.
+- **How often recall sees two or three results is unknown.** It depends on the size of the
+  store and on the filters before MMR.
+- **These are chat turns, not Remnic memories.** BM25 picked them, not Remnic's own search.
+- **The current kernel was not timed.** [#4252](https://github.com/joshuaswarren/remnic/pull/4252)
+  later made tokenizing faster and left the masks alone. That should shrink the share that
+  comes from caching.
+
+## Reproduce
+
+From the repository root, with Node.js 22.13 or later:
 
 ```bash
+pnpm install --frozen-lockfile
 ./docs/teardowns/mmr-packed-tokens/run.sh
 ```
 
-Counts go to stdout and repeat exactly. Timings go to stderr. The script fails when the
-benchmark fails or when stdout differs from [`receipts.log`](./receipts.log). CI runs it
-twice on every pull request, through
-[`check-teardown-scripts.mjs`](../../../scripts/check-teardown-scripts.mjs).
+The script reads both kernels from git history and compares the counts with
+[`receipts.log`](receipts.log). In a shallow clone, it downloads them from GitHub. It exits
+nonzero if a kernel does not match its pinned hash, or if any count changes, and prints the
+differing lines. Later changes to the kernel on `main` do not affect it.
 
-A change to `bench.mts` or to how the kernel compares snippets changes the counts.
-Recapture the log in the same pull request:
+CI runs it twice in a shallow clone, and once with the full history and no network.
+
+To measure CPU time, which takes about four minutes:
 
 ```bash
-./docs/teardowns/mmr-packed-tokens/run.sh > docs/teardowns/mmr-packed-tokens/receipts.log
+./docs/teardowns/mmr-packed-tokens/run.sh --time
 ```
 
-## Pinned output
+[`timings.log`](timings.log) used the original text instead of the numbered words. To
+rebuild both, download
+[`longmemeval_s_cleaned.json`](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json)
+(277 MB, SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`), then:
 
-Merge steps per set probe, from [`receipts.log`](./receipts.log). Lower is better for #4223.
+```bash
+pack() { node --import tsx docs/teardowns/mmr-packed-tokens/pack-snippets.mts longmemeval_s_cleaned.json "$@"; }
+pack > snippets.txt
+pack --text > snippets.raw.txt
+./docs/teardowns/mmr-packed-tokens/run.sh --time "$PWD/snippets.raw.txt"
+```
 
-| Words per snippet | 100 | 400 | 1,600 | 6,400 | 25,600 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 50 | 0.09 | 0.18 | **0.28** | 0.18 | 0.09 |
-| 140 | 0.05 | 0.10 | 0.21 | **0.26** | 0.14 |
-
-Packed masks took fewer steps in all ten rows, and all 200 queries matched the baseline.
-The saving is smallest in the middle, where snippets share a vocabulary but few words. At
-the extremes, words are either shared by most snippets or mostly new, and new words get
-neighbouring numbers.
-
-A merge step and a set probe do not cost the same, so these ratios are not speedups. They
-also leave out the cost of building the masks. The words are random, from one seed per row,
-and real snippets are not.
-
-The baseline was checked once against the module from #4223's parent commit, counting its
-`Set.has` calls on the same inputs. The probe counts were equal in all ten rows. CI does not
-repeat that check, because its checkout has no history.
-
-## Before publishing
-
-- [ ] Run real memory snippets from a public dataset. Word frequency in real text is skewed.
-- [ ] Count the work of building the masks, which the set version does not do.
-- [ ] Time both versions on an idle machine, with the vocabulary as the only variable.
-- [ ] Run several seeds per row.
-- [ ] Write the page from [`TEMPLATE.md`](../../../teardowns/TEMPLATE.md), including
-      `honest_negative_results`, and add it to the index.
+`snippets.txt` should have the SHA-256
+`1e4a6ff67d2c9047fd5288b8e44816d1540bb13c3c327059334140cd2aecc3bb`.
