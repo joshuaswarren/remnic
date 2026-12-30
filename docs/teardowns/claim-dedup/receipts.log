@@ -1,0 +1,29 @@
+[receipt] claim-dedup repro start (scaffold: synthetic pairs)
+[receipt] git HEAD: 6e25db1d2
+[receipt] pair port changed=merged restated=merged
+[receipt] pair region changed=merged restated=merged
+[receipt] pair owner changed=merged restated=merged
+[receipt] pair weekday changed=merged restated=kept
+[receipt] pair negation changed=merged restated=merged
+[receipt] pair database changed=merged restated=kept
+[receipt] pair retention changed=merged restated=kept changed-has-same-tokens
+[receipt] pair editor changed=merged restated=merged
+[receipt] pair version changed=merged restated=kept changed-has-same-tokens
+[receipt] pair allergy changed=merged restated=kept
+[receipt] pair flag changed=merged restated=merged
+[receipt] pair budget changed=merged restated=kept
+[receipt] pair language changed=merged restated=kept
+[receipt] pair direction changed=merged restated=merged changed-has-same-tokens
+[receipt] pair meeting changed=merged restated=merged changed-has-same-tokens
+[receipt] pair approver changed=merged restated=kept
+[receipt] pair format changed=merged restated=merged
+[receipt] pair limit changed=merged restated=merged
+[receipt] pair city changed=merged restated=merged
+[receipt] pair branch changed=merged restated=merged
+[receipt] threshold=0.50 changed-merged=20/20 restated-merged=20/20 unrelated-merged=0/190
+[receipt] threshold=0.60 changed-merged=20/20 restated-merged=18/20 unrelated-merged=0/190
+[receipt] threshold=0.72 changed-merged=20/20 restated-merged=12/20 unrelated-merged=0/190 production
+[receipt] threshold=0.80 changed-merged=6/20 restated-merged=3/20 unrelated-merged=0/190
+[receipt] threshold=0.90 changed-merged=5/20 restated-merged=2/20 unrelated-merged=0/190
+[receipt] threshold=1.00 changed-merged=4/20 restated-merged=0/20 unrelated-merged=0/190
+[receipt] claim-dedup repro complete
