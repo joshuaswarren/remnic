@@ -51,3 +51,27 @@ jobs:
       - run: ./teardowns/graph-recall-pagerank/run.sh | tee "$RUNNER_TEMP/second.log"
         shell: bash
       - run: cmp "$RUNNER_TEMP/first.log" "$RUNNER_TEMP/second.log"
+
+  sparse-kv-dflash2-receipts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+        working-directory: docs/teardowns/sparse-kv-dflash2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sha256sum --check --strict SHA256SUMS
+      # SHA256SUMS pins receipts.log, so each run must hash to that pin.
+      - name: Run twice and compare each output hash with the pin
+        run: |
+          pinned="$(awk '$2 == "receipts.log" { print $1 }' SHA256SUMS)"
+          test -n "$pinned"
+          for n in 1 2; do
+            ./run.py > "$RUNNER_TEMP/run-$n.log"
+            actual="$(sha256sum < "$RUNNER_TEMP/run-$n.log" | cut -d ' ' -f 1)"
+            echo "run $n: $actual (pinned: $pinned)"
+            test "$actual" = "$pinned"
+          done

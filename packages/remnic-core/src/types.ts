@@ -986,6 +986,12 @@ export interface PluginConfig
   recallDirectAnswerEnabled: boolean;
   /** Recall state views (issue #1952): label current/historical/transition on change-intent queries. Default false. */
   recallStateViews: boolean;
+  /**
+   * Watercooler on every recall (G19): run the cross-project discovery for
+   * plain agent recalls, not only per-call `watercooler: true` opt-ins.
+   * Default false — the G27 opt-in contract stands unless the operator wires it.
+   */
+  watercoolerRecallEnabled: boolean;
   /** Standing memory block (issue #2971). Default false. */
   recallStandingBlock: boolean;
   standingBlockFreshDays: number;

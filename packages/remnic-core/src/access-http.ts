@@ -1077,6 +1077,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         principal,
         connector,
         namespacesEnabled: Boolean(this.service.configRef && resolveNamespaceCapabilities(this.service.configRef).namespaces),
+        watercoolerEnabled: this.service.configRef?.watercoolerRecallEnabled === true,
         res,
         respondJson: (r, status, payload) => this.respondJson(r, status, payload),
         runRecall: async () => {

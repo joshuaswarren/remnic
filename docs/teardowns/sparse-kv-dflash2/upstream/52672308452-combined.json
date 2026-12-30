@@ -1,0 +1,110 @@
+{
+ "harness": "benchmarks.aba_sparse_spec",
+ "workload": {
+  "prefix_len": 2048,
+  "sparsity": 0.0,
+  "root_prefix": 2048,
+  "suffix_len": 256,
+  "gen": 64,
+  "requests": 4,
+  "superblocks": 2,
+  "seed": 0,
+  "prompt_ids_sha256": "51e0cc8804556e3b5bf5b0eeb1d511a7e9be49830ece415cf240dc472e21633a"
+ },
+ "target": "gemma-4-E2B-it-Q4_0.gguf",
+ "arms": {
+  "baseline": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=false, no drafter"
+  },
+  "splice": {
+   "url": "http://127.0.0.1:18092",
+   "request": "door /v1/completions, session root lease, managed rounds",
+   "mode": "managed-decode",
+   "engine": "",
+   "spec_decode_active": true
+  },
+  "stock_cache_control": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=true, one slot, no drafter; not timed"
+  }
+ },
+ "drafter": {
+  "file": "gemma-4-e2b-it-dflash2-Q8_0.gguf",
+  "sha256": "6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b",
+  "bytes": 359252928,
+  "general.name": "Hf V1_S1_Nosc",
+  "architecture": "dflash",
+  "variant": "dflash2",
+  "block_size": 8,
+  "target_layers": [
+   3,
+   13,
+   23,
+   33
+  ],
+  "base_model": {},
+  "tensors": 81
+ },
+ "baseline": {
+  "requests": 16,
+  "tok_s": 155.65393587611786,
+  "prompt_n": 36864,
+  "restored": 0,
+  "mean_wall_s": 15.21425580643752
+ },
+ "splice": {
+  "requests": 16,
+  "tok_s": 262.95042251647897,
+  "prompt_n": 4096,
+  "restored": 16,
+  "mean_wall_s": 9.007264024249999
+ },
+ "parity": {
+  "identical": 16,
+  "total": 16,
+  "differences": [],
+  "baseline_repeatable_requests": 4,
+  "baseline_requests": 4
+ },
+ "stock_cache_control": {
+  "requests": 4,
+  "errors": 0,
+  "identical_to_baseline": 16,
+  "splice_identical_to_it": 16,
+  "total": 16,
+  "mean_cache_n": 2048.0
+ },
+ "spec": {
+  "offered": 64,
+  "accepted": 0,
+  "accept_rate": 0.0,
+  "rounds": 1008,
+  "tokens_per_round": 1.0158730158730158
+ },
+ "decode": {
+  "baseline": {
+   "tokens": 1024,
+   "seconds": 54.237755,
+   "tok_s": 18.87983748589889
+  },
+  "splice": {
+   "tokens": 1024,
+   "seconds": 56.726545,
+   "tok_s": 18.051513625587457
+  },
+  "ratio": 0.9561265365271233
+ },
+ "speedup": 1.689217683822554,
+ "ci95": [
+  1.6765461054988033,
+  1.7023274516634268
+ ],
+ "parity_verdict": "FAIL",
+ "verdict": "FAIL",
+ "reasons": [
+  "no draft accepted: 64 offered, 0 accepted",
+  "speedup 1.689x below 2.0x",
+  "bootstrap 95% lower bound 1.677x not above 1.8x"
+ ]
+}

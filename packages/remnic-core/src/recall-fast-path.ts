@@ -103,11 +103,17 @@ export function applyRecallCodingContextForEnvelope(
 }
 
 /** Unkeyed recalls under multi-tenant namespaces need cross-namespace budget accounting. */
-export function recallRequestAllowsFastPath(request: RecallRequest, namespacesEnabled: boolean): boolean {
+export function recallRequestAllowsFastPath(
+  request: RecallRequest,
+  namespacesEnabled: boolean,
+  watercoolerEnabled?: boolean
+): boolean {
   if (request.includeDebug === true) return false;
   // A holdout response belongs to one session and a watercooler response to
   // one caller's token; the cache key holds neither (Workbook #363, G27).
-  if (request.holdoutRate !== undefined || request.watercooler === true) return false;
+  // G19 wires the watercooler into every recall, so the deployment flag
+  // disqualifies the shared cache exactly like a per-call opt-in.
+  if (request.holdoutRate !== undefined || request.watercooler === true || watercoolerEnabled === true) return false;
   if (!namespacesEnabled) return true;
   if (request.mode === "no_recall") return true;
   return request.namespace !== undefined && request.namespace.length > 0;
@@ -198,11 +204,12 @@ export async function recallWithOptionalFastPath(options: {
   principal: string | undefined;
   connector: string | undefined;
   namespacesEnabled: boolean;
+  watercoolerEnabled?: boolean;
   runRecall: () => Promise<EngramAccessRecallResponse>;
   startedAtMs?: number;
 }): Promise<RecallFastPathHttpResult> {
   const transportStartedAtMs = options.startedAtMs ?? Date.now();
-  if (!recallRequestAllowsFastPath(options.body, options.namespacesEnabled)) {
+  if (!recallRequestAllowsFastPath(options.body, options.namespacesEnabled, options.watercoolerEnabled)) {
     return { hit: false, result: await options.runRecall() };
   }
   const fastTurn = options.recallFastPath.beginHttpTurn({
@@ -261,6 +268,7 @@ export async function respondAccessRecallWithFastPath(params: {
   principal: string | undefined;
   connector: string | undefined;
   namespacesEnabled: boolean;
+  watercoolerEnabled?: boolean;
   res: ServerResponse;
   respondJson: (res: ServerResponse, status: number, payload: EngramAccessRecallResponse) => void;
   runRecall: () => Promise<EngramAccessRecallResponse>;
@@ -273,6 +281,7 @@ export async function respondAccessRecallWithFastPath(params: {
     principal: params.principal,
     connector: params.connector,
     namespacesEnabled: params.namespacesEnabled,
+    watercoolerEnabled: params.watercoolerEnabled,
     startedAtMs: Date.now(),
     runRecall: params.runRecall,
   });

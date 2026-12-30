@@ -1,0 +1,48 @@
+{
+ "harness": "benchmarks.aba_kv_reuse",
+ "workload": {
+  "prefix_len": 4096,
+  "sparsity": 0.0,
+  "root_prefix": 4096,
+  "suffix_len": 256,
+  "gen": 64,
+  "requests": 4,
+  "superblocks": 2,
+  "seed": 0,
+  "prompt_ids_sha256": "cfb438b6f1511019965666f0236d8c1fcd205fe1153098634cf11716602c125d"
+ },
+ "arms": {
+  "baseline": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=false"
+  },
+  "splice": {
+   "url": "http://127.0.0.1:18092",
+   "model": "local",
+   "request": "door /v1/completions, session root lease, cache_prompt=true"
+  }
+ },
+ "baseline": {
+  "requests": 16,
+  "tok_s": 97.55045127096022,
+  "cache_n": 0,
+  "prompt_n": 69632
+ },
+ "splice": {
+  "requests": 16,
+  "tok_s": 288.5811289622276,
+  "cache_n": 0,
+  "prompt_n": 4096
+ },
+ "parity": {
+  "identical": 16,
+  "total": 16
+ },
+ "speedup": 2.958224078429829,
+ "ci95": [
+  2.946216705780683,
+  2.969971065482118
+ ],
+ "verdict": "PASS",
+ "reasons": []
+}
