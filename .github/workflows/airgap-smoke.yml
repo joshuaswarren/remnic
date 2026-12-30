@@ -27,8 +27,8 @@ permissions:
   contents: read
 
 concurrency:
-  # One group per pull request, and one per commit on main, where every run finishes.
-  group: airgap-smoke-${{ github.event.pull_request.number || github.sha }}
+  # A caller can test several revisions or runners in parallel on the same PR.
+  group: airgap-smoke-${{ github.event.pull_request.number || github.sha }}${{ inputs.revision && format('-{0}-{1}', inputs.revision, inputs.runner) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
