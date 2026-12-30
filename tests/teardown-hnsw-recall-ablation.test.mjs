@@ -69,10 +69,17 @@ function pooled(experiment, count) {
 }
 
 test("the page's fixed-budget table quotes the pinned counts", () => {
-  for (const graph of ["m=16 ef-construction=200", "m=8 ", "m=32 ", "ef-construction=100", "ef-construction=400"]) {
+  for (const [label, graph] of [
+    ["Production (`m=16`, `ef-construction=200`)", "m=16 ef-construction=200"],
+    ["`m=8`", "m=8 "],
+    ["`m=32`", "m=32 "],
+    ["`ef-construction=100`", "ef-construction=100"],
+    ["`ef-construction=400`", "ef-construction=400"],
+  ]) {
     const line = new RegExp(`fixed-budget .*${graph}`);
-    const cells = [pooled(line, "distances"), pooled(line, "found")];
-    assert.ok(PAGE.includes(`| ${cells.join(" | ")} |`), `${graph}: ${cells}`);
+    const row = PAGE.split("\n").find((text) => text.startsWith(`| ${label} |`));
+    const [distances, found] = row?.split(" | ").slice(2, 4) ?? [];
+    assert.deepEqual([distances, found], [pooled(line, "distances"), pooled(line, "found")], label);
   }
 });
 

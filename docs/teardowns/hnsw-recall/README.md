@@ -120,8 +120,8 @@ uses the last 200 as queries, which makes 600 queries in all.
 | `ef-construction=100` | 179–180 | 1,367,493 | 11,991 | 3,998 / 3,998 / 3,995 |
 | `ef-construction=400` | 150 | 1,367,858 | 11,987 | 3,997 / 3,995 / 3,995 |
 
-`m` is the number of links per node, and `ef-construction` is the number of candidates
-considered while building.
+`m` caps the links per node in the upper layers, and the bottom layer allows twice as many.
+`ef-construction` is the number of candidates considered while building.
 
 > **Honest negative result:** no graph setting clearly helped. The best one found 3 more
 > results out of 12,000, and none beat production on all three sets.
@@ -180,8 +180,9 @@ To rerun the graph settings on one set of OpenAI vectors (`0`, `1`, `2` or `all`
 ```
 
 Each set is a 413 MB download, checked against its SHA-256. The script fails if a measured
-count is more than 0.5% from [`real-embeddings.receipts.log`](real-embeddings.receipts.log),
-or more than 1 for small counts.
+count drifts too far from [`real-embeddings.receipts.log`](real-embeddings.receipts.log). A
+count out of a total, such as 3,988/4,000, may move by 0.5% of the total, here 20. Any other
+count may move by 0.5% of its pinned value. A drift of 1 always passes.
 [CI runs all three](https://github.com/joshuaswarren/remnic/actions/workflows/teardown-hnsw-recall.yml)
 when the index, the scorer or this experiment changes.
 
@@ -190,7 +191,7 @@ To try other settings on a downloaded file, change one flag at a time:
 | Flag | Production | What it changes |
 | --- | ---: | --- |
 | `--ef` | 160 | Search width, at any cost |
-| `--m` | 16 | Links per node, at the fixed budget |
+| `--m` | 16 | Most links per node (double in the bottom layer), at the fixed budget |
 | `--ef-construction` | 200 | Candidates considered while building, at the fixed budget |
 | `--rescore` | `on` | Whether candidates are rescored; `on,off` compares both |
 | `--budget` | what production spends | The fixed budget, in distances over all 200 queries |
