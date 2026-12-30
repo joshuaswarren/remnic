@@ -414,7 +414,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `qmdExplainEnabled` | `false` | Capture QMD explain traces in `state/last_qmd_recall.json` and `memory_qmd_debug` |
 | `embeddingFallbackEnabled` | `true` | Use embedding search when QMD is unavailable |
 | `embeddingFallbackProvider` | `auto` | `auto`, `openai`, or `local` — selects embedding API for fallback |
-| `embeddingAnnIndexEnabled` | `false` | In-memory HNSW index for the embedding-fallback vector scan; candidates are rescored exactly so ordering is unchanged (issue #3867) |
+| `embeddingAnnIndexEnabled` | `false` | In-memory HNSW index for the embedding-fallback vector scan; candidates are rescored exactly, but the approximate search can miss a true top result ([measured](teardowns/hnsw-recall/README.md), issue #3867) |
 | `recordEmptyRecallImpressions` | `false` | If `true`, write recall impression rows with empty `memoryIds` when no memory context is injected |
 | `knowledgeIndexEnabled` | `true` | Inject entity/topic index into recall context |
 | `knowledgeIndexMaxEntities` | `40` | Max entities included in the knowledge index |

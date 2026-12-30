@@ -61,7 +61,7 @@ Measured on LoCoMo's labelled evidence turns, conversations 6-10 (the ranker's w
 
 ### Embedding-fallback ANN index (opt-in)
 
-- `embeddingAnnIndexEnabled` (default `false`): serves `EmbeddingFallback.search()` through a lazily built, per-index-generation in-memory HNSW graph instead of the O(N) exact cosine scan. ANN candidates are oversampled and rescored with the exact cosine function and path-prefix filters, so `{id, path, score}` ordering is unchanged; a query whose post-filter candidate set comes back short falls back to the exact scan.
+- `embeddingAnnIndexEnabled` (default `false`): serves `EmbeddingFallback.search()` through a lazily built, per-index-generation in-memory HNSW graph instead of the O(N) exact cosine scan. ANN candidates are oversampled and rescored with the exact cosine function and path-prefix filters, so the results it returns are ordered as the exact scan would order them. The approximate search can still miss a true top result ([measured](teardowns/hnsw-recall/README.md)); only a query whose post-filter candidate set comes back short falls back to the exact scan.
 
 ### Feedback loop (thumbs up/down)
 

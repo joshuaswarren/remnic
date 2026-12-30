@@ -1,0 +1,19 @@
+vectors dbpedia-1536d.i8 rows=20200 dim=1536 sha256=ed7533abc1a3759ddd07f25b6564b16a8587c96ab70a8609046a4e1b21208a5b
+recall dbpedia-1536d n=1000 ef=20 found=11222/12000 by-seed=3743,3739,3740 complete-queries=216/600 top-8=4630/4800 distances-per-query=362
+recall dbpedia-1536d n=1000 ef=40 found=11849/12000 by-seed=3951,3953,3945 complete-queries=477/600 top-8=4771/4800 distances-per-query=545
+recall dbpedia-1536d n=1000 ef=80 found=11987/12000 by-seed=3995,3997,3995 complete-queries=587/600 top-8=4797/4800 distances-per-query=765
+recall dbpedia-1536d n=1000 ef=160 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=948 default
+recall dbpedia-1536d n=1000 ef=320 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=1024
+recall dbpedia-1536d n=1000 ef=640 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=1031
+recall dbpedia-1536d n=4000 ef=20 found=10708/12000 by-seed=3552,3572,3584 complete-queries=118/600 top-8=4506/4800 distances-per-query=485
+recall dbpedia-1536d n=4000 ef=40 found=11615/12000 by-seed=3864,3873,3878 complete-queries=342/600 top-8=4734/4800 distances-per-query=788
+recall dbpedia-1536d n=4000 ef=80 found=11921/12000 by-seed=3970,3971,3980 complete-queries=528/600 top-8=4787/4800 distances-per-query=1281
+recall dbpedia-1536d n=4000 ef=160 found=11994/12000 by-seed=3999,3996,3999 complete-queries=594/600 top-8=4800/4800 distances-per-query=1992 default
+recall dbpedia-1536d n=4000 ef=320 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=2845
+recall dbpedia-1536d n=4000 ef=640 found=12000/12000 by-seed=4000,4000,4000 complete-queries=600/600 top-8=4800/4800 distances-per-query=3610
+recall dbpedia-1536d n=20000 ef=20 found=10480/12000 by-seed=3430,3547,3503 complete-queries=109/600 top-8=4419/4800 distances-per-query=571
+recall dbpedia-1536d n=20000 ef=40 found=11427/12000 by-seed=3788,3834,3805 complete-queries=300/600 top-8=4684/4800 distances-per-query=941
+recall dbpedia-1536d n=20000 ef=80 found=11831/12000 by-seed=3936,3958,3937 complete-queries=467/600 top-8=4767/4800 distances-per-query=1607
+recall dbpedia-1536d n=20000 ef=160 found=11967/12000 by-seed=3989,3991,3987 complete-queries=570/600 top-8=4796/4800 distances-per-query=2756 default
+recall dbpedia-1536d n=20000 ef=320 found=11992/12000 by-seed=3998,3996,3998 complete-queries=592/600 top-8=4797/4800 distances-per-query=4639
+recall dbpedia-1536d n=20000 ef=640 found=11999/12000 by-seed=4000,3999,4000 complete-queries=599/600 top-8=4799/4800 distances-per-query=7472
