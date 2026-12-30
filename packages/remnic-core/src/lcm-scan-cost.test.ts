@@ -224,12 +224,20 @@ test("every LCM read behind recall and extraction seeks an index", async () => {
 
     const searches = [...statements].filter((sql) => /lcm_messages_fts MATCH|lcm_message_parts p/.test(sql));
     assert.equal(searches.length, 7, "three scopes of each search, plus structured parts");
+    // Compare against plain MATCH rather than hard-coding SQLite's virtual index flags.
+    const matchOnly = prepare<[], PlanRow>(
+      "EXPLAIN QUERY PLAN SELECT f.rowid FROM lcm_messages_fts f WHERE lcm_messages_fts MATCH 'deploy'",
+    ).get();
+    assert.ok(matchOnly);
     for (const sql of statements) {
       const unbound = Array.from(sql.matchAll(/\?/g), () => null);
       // SAFETY: EXPLAIN QUERY PLAN rows carry a `detail` column.
       const plan = (prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...unbound) as PlanRow[]).map((r) => r.detail);
       const text = `${sql}\n${plan.join("\n")}`;
       assert.doesNotMatch(text, /AUTOMATIC/, text);
+      if (sql.includes("lcm_messages_fts MATCH") && /m\.session_id (?:=|LIKE)/.test(sql)) {
+        assert.equal(plan[0], matchOnly.detail, `FTS must not sort the archive before filtering sessions:\n${text}`);
+      }
       // `INDEX n:M…` is an FTS5 MATCH lookup, and a subquery scan reads rows an inner SEARCH already found.
       const fullScans = plan.filter((d) => /^SCAN /.test(d) && !/VIRTUAL TABLE INDEX \d+:M|^SCAN \(subquery/.test(d));
       assert.deepEqual(fullScans, [], text);
