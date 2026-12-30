@@ -45,6 +45,14 @@ def verify(path, digest):
     check(actual == digest, f"{path.name}: expected SHA-256 {digest}, got {actual}")
 
 
+def verify_receipts():
+    """Check every raw receipt against SHA256SUMS. CI checks receipts.log, which is this script's own output."""
+    for line in (HERE / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        if name != "receipts.log":
+            verify(HERE / name, digest)
+
+
 def prepare(work):
     """Build the unmodified stock server and a separate, patched worker."""
     def run(*cmd, cwd=work):
@@ -305,6 +313,30 @@ def reproduce(data, variant):
         print(f"[receipt] {reason}")
 
 
+def upstream(mode):
+    """Print each Gemma report from NeuralSplice CI after re-deriving its verdict from its recorded totals."""
+    widths = {}
+    for line in (HERE / "upstream/worker-lines.log").read_text().splitlines():
+        if "verify_limit=" in line:
+            widths[line.split()[0]] = line.rpartition("=")[2]
+    for path in sorted((HERE / "upstream").glob(f"*-{mode}.json")):
+        run = path.name.split("-")[0]
+        report = json.loads(path.read_bytes())
+        w, parity, (low, high) = report["workload"], report["parity"], report["ci95"]
+        passed = parity["identical"] == parity["total"] and report["speedup"] >= 2 and low > 1.8
+        extra = ""
+        if mode == "combined":
+            spec, dec = report["spec"], report["decode"]
+            a, b = (dec[arm]["tokens"] / dec[arm]["seconds"] for arm in ("baseline", "splice"))
+            check(math.isclose(b / a, dec["ratio"], rel_tol=1e-10), f"{path.name}: decode ratio")
+            passed = passed and spec["accepted"] > 0
+            extra = f"verify_width={widths[run]} accepted={spec['accepted']}/{spec['offered']} decode={b/a:.3f}x "
+        check(report["verdict"] == ("PASS" if passed else "FAIL"), f"{path.name}: verdict")
+        print(f"[receipt] upstream {mode} run={run} root={w['root_prefix']}/{w['prefix_len']} gen={w['gen']} "
+              f"prompts={w['prompt_ids_sha256'][:8]} paired={report['speedup']:.3f}x ci95=[{low:.3f},{high:.3f}] "
+              f"identical={parity['identical']}/{parity['total']} {extra}verdict={report['verdict']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", type=Path, metavar="DIR", help="build and run in a dedicated Linux work directory")
@@ -318,13 +350,10 @@ def main():
         parser.error("--original has no lease-only arm")
     if args.original:
         args.variant = "dflash2"
-    archived = HERE / "gemma4.json"
-    verify(archived, "c34780f7749a50ab5349c6cb91e6fcc0d34ac837d38009587df8f51efa09f58d")
-    pr = json.loads(archived.read_bytes())
-    raw = HERE / "receipt.json"
-    verify(raw, "977e762ee329556cb2570484828cbe7c2acc34f319498d356e68c764dc751c2d")
-    sparse = json.loads(raw.read_bytes())
+    verify_receipts()
+    sparse = json.loads((HERE / "receipt.json").read_bytes())
     if args.live:
+        pr = json.loads((HERE / "upstream/52656198707-combined.json").read_bytes())
         workload = (pr if args.original else sparse)["workload"]
         data = measure(args.live.resolve(), args.original, args.variant, workload["prompt_ids_sha256"])
         check(data["workload"] == workload, "workload drift")
@@ -332,11 +361,10 @@ def main():
         return
 
     reproduce(sparse, args.variant)
-    if args.variant != "lease":  # the archived run used the drafter
-        dec = pr["decode"]
-        a, b = (dec[arm]["tokens"] / dec[arm]["seconds"] for arm in ("baseline", "splice"))
-        print(f"[receipt] archived PR #625 (no eviction): paired={pr['speedup']:.3f}x decode={b/a:.3f}x "
-              f"identical={pr['parity']['identical']}/{pr['parity']['total']} verdict={pr['verdict']}")
+    if args.variant != "lease":
+        upstream("combined")
+    if args.variant != "dflash2":
+        upstream("lease-only")
     print("[receipt] SKIP live inference (use --live DIR)")
 
 
