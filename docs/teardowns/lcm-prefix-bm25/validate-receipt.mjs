@@ -1,7 +1,6 @@
-// Validates the pinned JSON receipt stub for teardown candidate #10
-// (docs/teardowns/lcm-prefix-bm25). The scaffold pins the harness, not results:
-// schema v1 with zero measured rows. The counting bench lands with the teardown
-// pull request and must satisfy this same structure (README "Before publishing").
+// Validates the pinned JSON receipt for teardown candidate #10
+// (docs/teardowns/lcm-prefix-bm25): schema v1, exact harness inputs, and one
+// measured row per session scope. bench.mts must satisfy this same structure.
 //
 // Usage:
 //   node docs/teardowns/lcm-prefix-bm25/validate-receipt.mjs [receipt.json ...]
@@ -9,9 +8,9 @@
 //
 // Exit 0 when every receipt named on the command line (default: the sibling
 // receipt.json) matches the schema. Failures print one `FAIL` line each and
-// exit 1. Nothing is measured and no benchmark runs here.
+// exit 1. This validator measures nothing and runs no benchmark itself.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -32,7 +31,19 @@ export const REQUIRED_DEPENDENCIES = Object.freeze({
   "better-sqlite3": "12.11.1",
 });
 
-/** `status` is `empty-scaffold` until the bench recaptures measured rows. */
+/** The one ablation the receipt pins: same seed, corpus, queries and scopes every run. */
+export const REQUIRED_FIXED_INPUTS = Object.freeze({
+  seed: 20261230,
+  corpusMessages: 32768,
+  sessions: 256,
+  queriesPerScope: 20,
+  topK: 10,
+  secondPassSeedHits: 4,
+});
+
+export const REQUIRED_SESSION_SCOPES = Object.freeze(["archive", "s-0", "s-3", "s-00", "s-a7"]);
+
+/** `empty-scaffold` remains valid for a pre-measurement pin; the committed receipt is measured. */
 export const RECEIPT_STATUSES = Object.freeze(["empty-scaffold", "measured"]);
 
 const TOP_LEVEL_KEYS = Object.freeze([
@@ -137,6 +148,14 @@ export function receiptProblems(receipt, rawText) {
     if (fixedInputs.sessions === 0) push("fixedInputs.sessions must be at least 1");
     if (fixedInputs.queriesPerScope === 0) push("fixedInputs.queriesPerScope must be at least 1");
     if (fixedInputs.topK === 0) push("fixedInputs.topK must be at least 1");
+    for (const [key, value] of Object.entries(REQUIRED_FIXED_INPUTS)) {
+      if (fixedInputs[key] !== value) {
+        push(`fixedInputs.${key} must be ${value}, got ${JSON.stringify(fixedInputs[key])}`);
+      }
+    }
+    if (JSON.stringify(fixedInputs.sessionScopes) !== JSON.stringify(REQUIRED_SESSION_SCOPES)) {
+      push(`fixedInputs.sessionScopes must be ${JSON.stringify(REQUIRED_SESSION_SCOPES)}`);
+    }
     const scopes = fixedInputs.sessionScopes;
     if (!Array.isArray(scopes) || scopes.length === 0) {
       push("fixedInputs.sessionScopes must be a non-empty array of session scopes");
@@ -264,4 +283,15 @@ function main() {
   if (failed) process.exit(1);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) main();
+// Node resolves symlinks in import.meta.url but preserves them in argv[1] on
+// some platforms. Compare canonical paths so a symlinked checkout still runs
+// the CLI, while importing this module does not.
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+if (isMain) main();

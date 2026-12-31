@@ -1,7 +1,8 @@
-// Guards docs/teardowns/lcm-prefix-bm25/run.sh's validation of the pinned
-// empty receipt stub: structure (schema v1), dependency pins, and bytes.
-// The passing case is CI's run-twice job (scripts/check-teardown-scripts.mjs)
-// and the receipt job in .github/workflows/teardown-scripts.yml.
+// Guards docs/teardowns/lcm-prefix-bm25/run.sh's pinned measured receipt:
+// structure (schema v1), dependency pins, exact fixed inputs, bytes, and a
+// fresh counting-bench run. The passing case is CI's run-twice job
+// (scripts/check-teardown-scripts.mjs) and the receipt job in
+// .github/workflows/teardown-scripts.yml.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -22,6 +23,10 @@ function scaffoldRoot(t, name) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   cpSync(path.join(ROOT, TEARDOWN), path.join(root, TEARDOWN), { recursive: true });
   symlinkSync(path.join(ROOT, "pnpm-lock.yaml"), path.join(root, "pnpm-lock.yaml"));
+  // The bench executes repository TypeScript through tsx and better-sqlite3.
+  // A checkout has packages/ in place; linking node_modules keeps these copies small.
+  symlinkSync(path.join(ROOT, "packages"), path.join(root, "packages"));
+  symlinkSync(path.join(ROOT, "node_modules"), path.join(root, "node_modules"));
   return root;
 }
 
@@ -42,13 +47,13 @@ test("stdout repeats exactly and is the pinned receipt", options, () => {
   assert.equal(second.stdout, first.stdout);
 });
 
-test("run.sh validates the scaffold from a bare root without node_modules", options, (t) => {
-  const root = scaffoldRoot(t, "bare");
+test("run.sh validates the scaffold from a copied root outside the checkout", options, (t) => {
+  const root = scaffoldRoot(t, "copied");
   const { status, stdout, stderr } = runScript(root);
   assert.equal(status, 0, stderr);
   assert.equal(stdout, RECEIPT);
-  assert.match(stderr, /receipt structure and pins validated/);
-  assert.match(stderr, /no benchmark ran/);
+  assert.match(stderr, /running the scoped FTS counting bench/);
+  assert.match(stderr, /bench results, receipt structure and pins validated/);
 });
 
 test("print-dependencies lists the three pins run.sh checks", options, () => {
@@ -61,7 +66,7 @@ test("print-dependencies lists the three pins run.sh checks", options, () => {
   assert.equal(stdout, "node=22.13.0\npnpm=10.32.1\nbetter-sqlite3=12.11.1\n");
 });
 
-test("validator accepts the stub and fails when status claims measured rows", options, (t) => {
+test("validator accepts the measured receipt and fails when its rows are removed", options, (t) => {
   const root = scaffoldRoot(t, "measured");
   const receiptPath = path.join(root, TEARDOWN, "receipt.json");
   const valid = spawnSync(process.execPath, [path.join(root, TEARDOWN, "validate-receipt.mjs"), receiptPath], {
@@ -70,7 +75,7 @@ test("validator accepts the stub and fails when status claims measured rows", op
   assert.equal(valid.status, 0, valid.stderr);
 
   const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
-  receipt.status = "measured";
+  receipt.rows = [];
   writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
 
   const invalid = spawnSync(process.execPath, [path.join(root, TEARDOWN, "validate-receipt.mjs"), receiptPath], {
@@ -105,6 +110,38 @@ test("validator reports malformed nested objects instead of throwing", options, 
   assert.match(nullRow.stderr, /rows\[0\] must be an object/);
 });
 
+test("validator rejects a drifted fixed input", options, (t) => {
+  const root = scaffoldRoot(t, "fixed-input");
+  const receiptPath = path.join(root, TEARDOWN, "receipt.json");
+  const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
+  receipt.fixedInputs.seed = 1;
+  writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
+
+  const { status, stderr } = spawnSync(
+    process.execPath,
+    [path.join(root, TEARDOWN, "validate-receipt.mjs"), receiptPath],
+    { encoding: "utf8" },
+  );
+  assert.equal(status, 1);
+  assert.match(stderr, /fixedInputs\.seed must be 20261230/);
+});
+
+test("validator runs when invoked through a symlinked directory", options, (t) => {
+  const root = scaffoldRoot(t, "symlink-target");
+  const linkParent = mkdtempSync(path.join(tmpdir(), "teardown-symlink-parent-"));
+  t.after(() => rmSync(linkParent, { recursive: true, force: true }));
+  const link = path.join(linkParent, "checkout");
+  symlinkSync(root, link, "dir");
+
+  const { status, stdout, stderr } = spawnSync(
+    process.execPath,
+    [path.join(link, TEARDOWN, "validate-receipt.mjs"), "--print-dependencies"],
+    { encoding: "utf8" },
+  );
+  assert.equal(status, 0, stderr);
+  assert.equal(stdout, "node=22.13.0\npnpm=10.32.1\nbetter-sqlite3=12.11.1\n");
+});
+
 test("validator rejects a drifted dependency pin", options, (t) => {
   const root = scaffoldRoot(t, "deps");
   const receiptPath = path.join(root, TEARDOWN, "receipt.json");
@@ -125,7 +162,7 @@ test("run.sh fails and shows the row when the structure breaks", options, (t) =>
   const root = scaffoldRoot(t, "structure");
   const receiptPath = path.join(root, TEARDOWN, "receipt.json");
   const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
-  receipt.status = "measured";
+  receipt.rows = [];
   writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
 
   const { status, stderr } = runScript(root);
@@ -134,12 +171,9 @@ test("run.sh fails and shows the row when the structure breaks", options, (t) =>
   assert.match(stderr, /FAIL: receipt structure is invalid/);
 });
 
-test("run.sh fails when the bytes drift without refreshing SHA256SUMS", options, (t) => {
+test("run.sh fails when SHA256SUMS drifts from the pinned receipt bytes", options, (t) => {
   const root = scaffoldRoot(t, "bytes");
-  const receiptPath = path.join(root, TEARDOWN, "receipt.json");
-  const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
-  receipt.fixedInputs.seed = 1;
-  writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
+  writeFileSync(path.join(root, TEARDOWN, "SHA256SUMS"), `${"0".repeat(64)}  receipt.json\n`);
 
   const { status, stderr } = runScript(root);
   assert.equal(status, 1, stderr);

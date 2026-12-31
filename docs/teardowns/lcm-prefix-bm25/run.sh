@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Validates the teardown #10 scaffold's pinned receipt: structure, dependency
-# pins and bytes. No benchmark runs here — none exists yet, by design. The
-# counting bench lands with the teardown pull request and then feeds this same
-# gate (README "Before publishing").
+# Validates the teardown #10 scaffold's pinned receipt — structure, dependency
+# pins and bytes — and reruns the scoped FTS counting bench. The run fails
+# unless the freshly counted rows match the pinned JSON exactly.
 #
 # Spec: docs/teardowns/lcm-prefix-bm25/README.md. The byte pin follows
 # docs/teardowns/sparse-kv-dflash2/SHA256SUMS.
@@ -58,10 +57,17 @@ grep -q "better-sqlite3@${sqlite_pin}:" pnpm-lock.yaml \
 note "node $(node --version), pnpm $(pnpm --version), better-sqlite3 ${sqlite_pin}"
 
 node "$HERE/validate-receipt.mjs" "$RECEIPT" || fail "receipt structure is invalid"
+[ -x node_modules/.bin/tsx ] || fail "tsx is not installed; run pnpm install"
 
-# Byte pin: the stub ships with the hash of its exact bytes, so the pin is
-# exercised from the first commit. The verdict goes to stderr; stdout stays the
-# receipt.
+note "running the scoped FTS counting bench"
+actual="$(node --import tsx "$HERE/bench.mts")" || fail "bench.mts failed"
+if ! diff -u "$RECEIPT" <(printf '%s\n' "$actual") >&2; then
+  fail "bench results differ from $RECEIPT"
+fi
+
+# Byte pin: SHA256SUMS ships with the hash of the receipt's exact bytes, so
+# canonical-format drift fails even when the measured values are unchanged.
+# The verdict goes to stderr; stdout stays the receipt.
 # sha256sum is missing on macOS 14 and earlier; shasum -a 256 is the fallback.
 if command -v sha256sum >/dev/null; then
   checksum_check=(sha256sum --check --strict SHA256SUMS)
@@ -70,6 +76,6 @@ else
 fi
 ( cd "$HERE" && "${checksum_check[@]}" >&2 ) || fail "receipt bytes differ from SHA256SUMS"
 
-note "receipt structure and pins validated; no benchmark ran (scaffold)"
+note "bench results, receipt structure and pins validated"
 
 cat "$RECEIPT"

@@ -78,11 +78,9 @@ jobs:
           fi
           offline ./docs/teardowns/hnsw-recall/run.sh
 
-  # Teardown #10 is a scaffold: no bench exists yet, so this job validates the
-  # pinned empty receipt only — structure against schema v1, the dependency
-  # pins, and the bytes. No `pnpm install`: the receipt job needs no
-  # dependencies, and the run-twice job already covers the with-dependencies
-  # environment. Nothing here executes a benchmark.
+  # Teardown #10 counts rows in a synthetic archive. This job reruns that bench
+  # twice on the exact pinned Node toolchain and fails unless both runs reproduce
+  # the pinned measured receipt byte for byte.
   lcm-prefix-bm25-receipt:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -97,16 +95,17 @@ jobs:
         with:
           node-version: '22.13.0'
           cache: pnpm
-      - name: Validate the pinned receipt twice without installing dependencies
+      - run: pnpm install --frozen-lockfile
+      - name: Reproduce the pinned measured receipt twice
         shell: bash
         run: |
           ./docs/teardowns/lcm-prefix-bm25/run.sh | tee "$RUNNER_TEMP/receipt-first.json"
           ./docs/teardowns/lcm-prefix-bm25/run.sh | tee "$RUNNER_TEMP/receipt-second.json"
           cmp "$RUNNER_TEMP/receipt-first.json" "$RUNNER_TEMP/receipt-second.json"
-      - name: The validator rejects a receipt that claims unmeasured rows
+      - name: The validator rejects a measured receipt with no rows
         run: |
           receipt="docs/teardowns/lcm-prefix-bm25/receipt.json"
-          node -e 'const fs=require("node:fs");const p=process.argv[1];const j=JSON.parse(fs.readFileSync(p,"utf8"));j.status="measured";fs.writeFileSync(p,JSON.stringify(j,null,2)+"\n");' "$receipt"
+          node -e 'const fs=require("node:fs");const p=process.argv[1];const j=JSON.parse(fs.readFileSync(p,"utf8"));j.rows=[];fs.writeFileSync(p,JSON.stringify(j,null,2)+"\n");' "$receipt"
           if node docs/teardowns/lcm-prefix-bm25/validate-receipt.mjs "$receipt"; then
             echo "::error::the validator accepted a receipt with status measured and zero rows"
             exit 1
