@@ -42,8 +42,10 @@ const BREAKTHROUGH_DEAD_END_CHECK_FALLBACK = "adjacent-knowledge-records";
 /** The harness check for the plain, flagless live agent recall. */
 const LIVE_AGENT_CHECK = "agent-recall-adjacent-repo";
 
+/** Escape a value for one markdown table cell or bullet: backslash first, then pipe, then collapse newlines. */
 function cell(text) {
   return String(text)
+    .replace(/\\/g, "\\\\")
     .replace(/\|/g, "\\|")
     .replace(/\r?\n/g, " ")
     .trim();
@@ -188,8 +190,10 @@ function verdictWord(pass) {
 }
 
 function smokeCell(label, smoke, renderDetail) {
+  // Report-derived detail (slugs, counts) goes through the same cell escape as failures.
+  const detail = renderDetail ? ` — ${cell(renderDetail)}` : "";
   if (smoke.pass === null) return `| ${label} | n/a — not recorded in this report |`;
-  return `| ${label} | ${verdictWord(smoke.pass)}${renderDetail ? ` — ${renderDetail}` : ""} |`;
+  return `| ${label} | ${verdictWord(smoke.pass)}${detail} |`;
 }
 
 /** The receipt body posted between the runbook markers (no code fences, no heading). */

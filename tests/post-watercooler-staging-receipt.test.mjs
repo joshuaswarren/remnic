@@ -248,16 +248,24 @@ test("renderReceiptMarkdown renders the combined table, both smoke details, and 
   assert.doesNotMatch(markdown, /Bearer|token=/);
 });
 
-test("renderReceiptMarkdown lists failures and warnings on a FAIL receipt", () => {
+test("renderReceiptMarkdown lists failures and warnings on a FAIL receipt, escaping pipes, backslashes, and newlines", () => {
   const report = cleanReport({
     ok: false,
-    failures: ["adjacent-knowledge-records: label swapped | and newline\nhere"],
+    failures: ["adjacent-knowledge-records: label swapped | and newline\nhere", "odd \\ path | both"],
   });
   const receipt = buildReceipt(report, evaluateWatercoolerStagingGate(report), { generatedAt: "x", commit: null, runUrl: null, reportPath: "r.json", problem: null });
   const markdown = renderReceiptMarkdown(receipt);
   assert.match(markdown, /— FAIL\*\*/);
   assert.match(markdown, /\*\*Failures\*\*/);
   assert.match(markdown, /label swapped \\\| and newline here/);
+  assert.match(markdown, /odd \\\\ path \\\| both/, "backslash is escaped before the pipe so the cell cannot be broken out of");
+});
+
+test("report-derived slugs inside the smoke detail are escaped for the table cell", () => {
+  const report = cleanReport({ agentQuery: { ...cleanReport().agentQuery, slugs: ["forge|web", "forge\\docs"] } });
+  const receipt = buildReceipt(report, evaluateWatercoolerStagingGate(report), { generatedAt: "x", commit: null, runUrl: null, reportPath: "r.json", problem: null });
+  const markdown = renderReceiptMarkdown(receipt);
+  assert.match(markdown, /\(forge\\\|web, forge\\\\docs\)/);
 });
 
 test("upsertRunbookReceipt replaces the marker block exactly once and is idempotent", () => {
