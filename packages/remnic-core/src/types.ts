@@ -11,6 +11,7 @@ import type { ExtractionFailureClass } from "./types-extraction-failure.js";
 import type { SessionObserverBandConfig } from "./session-observer-bands.js";
 import type { ReplicaPeersConfig } from "./replica-peers-config.js";
 import type { ExternalWikiRoot } from "./external-wiki-config.js";
+import type { WebSearchConfig } from "./web-search/config.js";
 import type { StateViewResult } from "./recall-state-view.js";
 import type { ContradictionCusumConfig, ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
 import type { NativeKnowledgeOpenClawWorkspaceConfig } from "./native-knowledge-workspace-config.js";
@@ -822,6 +823,7 @@ export interface PluginConfig
   qmdPath?: string;
   memoryDir: string;
   externalWikis: ExternalWikiRoot[];
+  webSearch: WebSearchConfig;
   debug: boolean;
   identityEnabled: boolean;
   identityContinuityEnabled: boolean;

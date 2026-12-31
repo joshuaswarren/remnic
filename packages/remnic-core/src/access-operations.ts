@@ -43,6 +43,7 @@ import {
   type DeltaSurfaceRequest,
   type DeltaSurfaceResponse,
 } from "./coding/session-delta-surfaces.js";
+import { webSearchOperation } from "./web-search/access.js";
 
 // ---------------------------------------------------------------------------
 // memory_get — fetch one memory by id
@@ -722,6 +723,7 @@ export const REGISTERED_OPERATIONS = [
   memoryGetOperation.spec.name,
   memorySearchOperation.spec.name,
   externalWikiSearchOperation.spec.name,
+  webSearchOperation.spec.name,
   memoryStoreOperation.spec.name,
   codingDecisionOperation.spec.name,
   codingArchitectureOperation.spec.name,

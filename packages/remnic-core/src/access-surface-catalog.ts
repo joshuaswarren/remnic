@@ -149,6 +149,7 @@ export const MCP_TOOLS: readonly McpToolEntry[] = [
   { tool: "compression_guidelines_activate", operation: "compression_guidelines_activate" },
   { tool: "memory_search", operation: "memory_search" },
   { tool: "external_wiki_search", operation: "external_wiki_search" },
+  { tool: "web_search", operation: "web_search" },
   { tool: "memory_profile", operation: "memory_profile" },
   { tool: "memory_entities_list", operation: "memory_entities_list" },
   { tool: "memory_questions", operation: "memory_questions" },

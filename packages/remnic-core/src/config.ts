@@ -100,6 +100,7 @@ import { parseSupportPassportConfig } from "./support-passport/config.js";
 import { parseCorrectionIntentConfig, parseFaithfulnessGateConfig } from "./faithfulness-config.js";
 import { parseOfflineSyncExcludes } from "./offline-sync.js";
 import { parseExternalWikiRoots } from "./external-wiki-config.js";
+import { parseExternalLookupConfig } from "./web-search/config.js";
 import {
   parseScopeProfiles,
   parseScopeTeams,
@@ -4067,13 +4068,7 @@ export function parseConfig(
     citationsEnabled: cfg.citationsEnabled === true,
     citationsAutoDetect: cfg.citationsAutoDetect !== false,
 
-    // External enrichment pipeline (issue #365)
-    enrichmentEnabled: cfg.enrichmentEnabled === true,
-    enrichmentAutoOnCreate: cfg.enrichmentAutoOnCreate === true,
-    enrichmentMaxCandidatesPerEntity:
-      typeof cfg.enrichmentMaxCandidatesPerEntity === "number"
-        ? Math.max(0, Math.floor(cfg.enrichmentMaxCandidatesPerEntity))
-        : 20,
+    ...parseExternalLookupConfig(cfg),
 
     // Memory extensions discovery (#382)
     memoryExtensionsEnabled: cfg.memoryExtensionsEnabled !== false,
