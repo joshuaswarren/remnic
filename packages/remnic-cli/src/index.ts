@@ -127,6 +127,8 @@ import {
   type MarketplaceInstallType,
   EnrichmentProviderRegistry,
   WebSearchProvider,
+  enrichmentSnippetConfig,
+  createWebSearchSnippetFn,
   runEnrichmentPipeline,
   appendAuditEntry,
   readAuditLog,
@@ -5445,12 +5447,13 @@ async function cmdEnrich(rest: string[]): Promise<void> {
     await orchestrator.initialize();
     await orchestrator.deferredReady;
     const searchBackend = orchestrator.qmd;
-    const searchFn = searchBackend.isAvailable()
+    const localSearchFn = searchBackend.isAvailable()
       ? async (query: string): Promise<string[]> => {
           const results = await searchBackend.search(query, undefined, 10);
           return results.map((r) => r.snippet);
         }
       : undefined;
+    const searchFn = createWebSearchSnippetFn(enrichmentSnippetConfig(config.webSearch, config.enrichmentWebSearchEnabled), localSearchFn);
 
     const registry = new EnrichmentProviderRegistry();
     registry.register(new WebSearchProvider({ searchFn }));
@@ -5525,12 +5528,14 @@ async function cmdEnrich(rest: string[]): Promise<void> {
 
   // Wire the real search backend into the web-search provider (issue #425 P1)
   const searchBackend = orchestrator.qmd;
-  const searchFn = searchBackend.isAvailable()
+  const localSearchFn = searchBackend.isAvailable()
     ? async (query: string): Promise<string[]> => {
         const results = await searchBackend.search(query, undefined, 10);
         return results.map((r) => r.snippet);
       }
     : undefined;
+  // Live web search (Exa) when configured; the configured searchBackend otherwise.
+  const searchFn = createWebSearchSnippetFn(enrichmentSnippetConfig(config.webSearch, config.enrichmentWebSearchEnabled), localSearchFn);
 
   const registry = new EnrichmentProviderRegistry();
   registry.register(new WebSearchProvider({ searchFn }));
@@ -5553,7 +5558,8 @@ async function cmdEnrich(rest: string[]): Promise<void> {
   }
 
   console.log(`Enriching ${inputs.length} entity(ies)...`);
-  const noopLog = { info() {}, warn() {}, error() {}, debug() {} };
+  // Errors only: a failed web search must not look like "nothing found".
+  const noopLog = { info() {}, warn() {}, error: (msg: string) => console.error(msg), debug() {} };
   const results = await runEnrichmentPipeline(inputs, registry, pipelineConfig, noopLog);
 
   if (results.length === 0) {
@@ -5627,14 +5633,16 @@ async function cmdEnrich(rest: string[]): Promise<void> {
     }
   }
 
+  let providerFailures = 0;
   for (const result of results) {
-    console.log(
-      `  ${result.entityName} via ${result.provider}: ${result.candidatesAccepted} accepted, ${result.candidatesRejected} rejected (${result.elapsed}ms)`,
-    );
+    if (result.error) providerFailures++;
+    console.log(`  ${result.entityName} via ${result.provider}: ${result.candidatesAccepted} accepted, ${result.candidatesRejected} rejected (${result.elapsed}ms)${result.error ? ` — FAILED: ${result.error}` : ""}`);
   }
   if (totalPersisted > 0) {
     console.log(`\n  ${totalPersisted} candidate(s) persisted to memory store.`);
   }
+  // A failed provider must fail the run, not look like "nothing found".
+  if (providerFailures > 0) { console.error(`\n  ${providerFailures} provider lookup(s) failed.`); process.exitCode = 1; }
 }
 
 

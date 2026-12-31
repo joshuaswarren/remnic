@@ -1,0 +1,40 @@
+/**
+ * Config parsing for web search and the enrichment candidate cap, kept out of
+ * the size-capped `config.ts`.
+ */
+import { isRecord } from "../config-record.js";
+import { coerceBool } from "../connectors/coerce.js";
+import type { PluginConfig } from "../types.js";
+
+/** Supported web search providers. The first entry is the default. */
+export const WEB_SEARCH_PROVIDERS = ["exa"] as const;
+export type WebSearchProviderId = (typeof WEB_SEARCH_PROVIDERS)[number];
+
+export interface WebSearchConfig {
+  enabled: boolean;
+  provider: WebSearchProviderId;
+}
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- parses raw operator config.
+function parseWebSearchConfig(value: unknown): WebSearchConfig {
+  const raw = value === undefined ? {} : value;
+  if (!isRecord(raw)) throw new Error("webSearch must be an object");
+  const provider = WEB_SEARCH_PROVIDERS.find((id) => id === (raw.provider ?? WEB_SEARCH_PROVIDERS[0]));
+  if (!provider) throw new Error(`webSearch.provider must be one of: ${WEB_SEARCH_PROVIDERS.join(", ")}`);
+  return { enabled: coerceBool(raw.enabled, "webSearch.enabled") ?? true, provider };
+}
+
+export function parseExternalLookupConfig(
+  // Raw plugin config is arbitrary operator JSON, coerced key by key.
+  // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
+  cfg: Record<string, unknown>,
+): Pick<PluginConfig, "enrichmentMaxCandidatesPerEntity" | "webSearch"> {
+  return {
+    webSearch: parseWebSearchConfig(cfg.webSearch),
+    enrichmentMaxCandidatesPerEntity:
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- unchanged parsing, moved from config.ts.
+      typeof cfg.enrichmentMaxCandidatesPerEntity === "number"
+        ? Math.max(0, Math.floor(cfg.enrichmentMaxCandidatesPerEntity))
+        : 20,
+  };
+}

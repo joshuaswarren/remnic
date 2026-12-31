@@ -371,6 +371,25 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 }
 ```
 
+## Web Search
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `webSearch.enabled` | `true` | Allow live web search. Still inactive until `EXA_API_KEY` is set. |
+| `webSearch.provider` | `exa` | Web search provider. `exa` is the only one today. |
+
+```json
+{
+  "webSearch": {
+    "enabled": true,
+    "provider": "exa"
+  }
+}
+```
+
+The API key is read from the `EXA_API_KEY` environment variable only; there is no
+config field for it. See [Web search](web-search.md).
+
 ## Retrieval & Recall Budget
 
 | Setting | Default | Description |
@@ -1733,6 +1752,7 @@ retain the guarantee.
 |---------|---------|-------------|
 | `enrichmentEnabled` | `false` | Enable external entity enrichment pipeline |
 | `enrichmentAutoOnCreate` | `false` | Auto-enrich newly created entities |
+| `enrichmentWebSearchEnabled` | `false` | Let enrichment use live web search (Exa) for entity lookups |
 | `enrichmentMaxCandidatesPerEntity` | `20` | Max enrichment candidates per entity per run |
 
 ## Binary Lifecycle (issue #367)
@@ -2626,6 +2646,7 @@ value matches the shipped default.
 | `taxonomyAutoGenResolver` | `true` | `true` |
 | `enrichmentEnabled` | `false` | `false` |
 | `enrichmentAutoOnCreate` | `false` | `false` |
+| `enrichmentWebSearchEnabled` | `false` | `false` |
 | `enrichmentMaxCandidatesPerEntity` | `20` | `20` |
 | `binaryLifecycleEnabled` | `false` | `false` |
 | `binaryLifecycleGracePeriodDays` | `7` | `7` |

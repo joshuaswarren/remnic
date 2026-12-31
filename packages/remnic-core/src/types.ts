@@ -11,6 +11,7 @@ import type { ExtractionFailureClass } from "./types-extraction-failure.js";
 import type { SessionObserverBandConfig } from "./session-observer-bands.js";
 import type { ReplicaPeersConfig } from "./replica-peers-config.js";
 import type { ExternalWikiRoot } from "./external-wiki-config.js";
+import type { WebSearchConfig } from "./web-search/config.js";
 import type { StateViewResult } from "./recall-state-view.js";
 import type { ContradictionCusumConfig, ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
 import type { NativeKnowledgeOpenClawWorkspaceConfig } from "./native-knowledge-workspace-config.js";
@@ -98,13 +99,7 @@ export type CodexCompactionFlushMode = "signal" | "heuristic" | "auto";
 export type DreamingNarrativePromptStyle = "reflective" | "diary" | "analytical";
 export type HeartbeatDetectionMode = "runtime-signal" | "heuristic" | "auto";
 export type ActiveRecallQueryMode = "message" | "recent" | "full";
-export type ActiveRecallPromptStyle =
-  | "balanced"
-  | "strict"
-  | "contextual"
-  | "recall-heavy"
-  | "precision-heavy"
-  | "preference-only";
+export type ActiveRecallPromptStyle = "balanced" | "strict" | "contextual" | "recall-heavy" | "precision-heavy" | "preference-only";
 export type ActiveRecallThinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "adaptive";
 export type ActiveRecallChatType = "direct" | "group" | "channel";
 export type ActiveRecallModelFallbackPolicy = "default-remote" | "resolved-only";
@@ -822,6 +817,7 @@ export interface PluginConfig
   qmdPath?: string;
   memoryDir: string;
   externalWikis: ExternalWikiRoot[];
+  webSearch: WebSearchConfig;
   debug: boolean;
   identityEnabled: boolean;
   identityContinuityEnabled: boolean;
@@ -2344,6 +2340,8 @@ export interface PluginConfig
   enrichmentAutoOnCreate: boolean;
   /** Max candidates accepted per entity per enrichment run. Default 20. */
   enrichmentMaxCandidatesPerEntity: number;
+  /** Let enrichment use live web search (Exa) for entity lookups. Default false; the `web_search` tool is unaffected. */
+  enrichmentWebSearchEnabled: boolean;
 
   // Memory extensions discovery (#382)
   /** Whether third-party memory extensions are discovered and injected into consolidation. Default true. */

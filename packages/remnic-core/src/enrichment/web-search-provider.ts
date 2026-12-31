@@ -14,7 +14,8 @@ import type {
   EntityEnrichmentInput,
 } from "./types.js";
 
-export type WebSearchFn = (query: string) => Promise<string[]>;
+/** A bare snippet, or one that keeps its source URL for the audit log. */
+export type WebSearchFn = (query: string) => Promise<(string | { snippet: string; url?: string })[]>;
 
 export interface WebSearchProviderOptions {
   /**
@@ -44,15 +45,21 @@ export class WebSearchProvider implements EnrichmentProvider {
     const query = `${entity.name} ${entity.type}`;
     const snippets = await this.searchFn(query);
 
-    return snippets
-      .filter((s) => typeof s === "string" && s.trim().length > 0)
-      .map((snippet) => ({
-        text: snippet.trim(),
-        source: this.id,
-        sourceUrl: undefined,
-        confidence: 0.5,
-        category: "fact" as const,
-        tags: ["web-search"],
-      }));
+    return snippets.flatMap((raw) => {
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- an injected searchFn returns either shape.
+      const hit = typeof raw === "string" ? { snippet: raw, url: undefined } : raw;
+      const text = hit?.snippet?.trim();
+      if (!text) return [];
+      return [
+        {
+          text,
+          source: this.id,
+          sourceUrl: hit.url,
+          confidence: 0.5,
+          category: "fact" as const,
+          tags: ["web-search"],
+        },
+      ];
+    });
   }
 }

@@ -59,6 +59,8 @@ export interface EnrichmentResult {
   candidatesRejected: number;
   acceptedCandidates: EnrichmentCandidate[];
   elapsed: number;
+  /** Set when the provider call threw, so callers can tell a failure from "nothing found". */
+  error?: string;
 }
 
 // ---------------------------------------------------------------------------

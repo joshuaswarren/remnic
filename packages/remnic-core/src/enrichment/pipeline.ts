@@ -151,9 +151,8 @@ export async function runEnrichmentPipeline(
       try {
         candidates = await provider.enrich(entity);
       } catch (err) {
-        log.error?.(
-          `enrichment: provider ${provider.id} failed for ${entity.name}: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        const message = err instanceof Error ? err.message : String(err);
+        log.error?.(`enrichment: provider ${provider.id} failed for ${entity.name}: ${message}`);
         results.push({
           entityName: entity.name,
           provider: provider.id,
@@ -162,6 +161,7 @@ export async function runEnrichmentPipeline(
           candidatesRejected: 0,
           acceptedCandidates: [],
           elapsed: Date.now() - start,
+          error: message,
         });
         continue;
       }

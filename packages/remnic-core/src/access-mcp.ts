@@ -87,6 +87,7 @@ import { STANDUP_MCP_TOOLS } from "./standup/mcp-tools.js";
 import { RECALL_WHY_MCP_TOOLS } from "./access-recall-diagnostics.js";
 import { PROMOTION_CANDIDATES_MCP_TOOLS } from "./memory-subject.js";
 import { EXTERNAL_WIKI_MCP_TOOLS } from "./external-wiki-mcp-tools.js";
+import { WEB_SEARCH_MCP_TOOLS } from "./web-search/mcp-tools.js";
 import { MEMORY_WRITE_MCP_KEYS, MEMORY_WRITE_MCP_PROPS } from "./memory-write-mcp-props.js";
 import { abortError, isAbortError } from "./abort-error.js";
 import { SUPPORT_PASSPORT_MCP_MIGRATED_OPERATIONS, SUPPORT_PASSPORT_MCP_TOOLS } from "./support-passport/mcp-tools.js";
@@ -191,10 +192,12 @@ function isReadOnlyToolName(name: string): boolean {
     (MCP_READ_ONLY_TOOL_SUFFIXES[suffix] === true || MCP_READ_ONLY_CORE_TOOL_SUFFIXES.has(suffix))
   );
 }
+// oxlint-disable-next-line anti-slop/no-known-value-widening -- keyed by wire tool name.
 export const MCP_MIGRATED_OPERATIONS: Readonly<Record<string, OperationName>> = {
   "engram.memory_get": "memory_get",
   "engram.memory_search": "memory_search",
   "engram.external_wiki_search": "external_wiki_search",
+  "engram.web_search": "web_search",
   "engram.memory_store": "memory_store",
   "engram.coding_decision": "coding_decision",
   "engram.coding_architecture": "coding_architecture",
@@ -1405,6 +1408,7 @@ export class EngramMcpServer {
         },
       },
       ...EXTERNAL_WIKI_MCP_TOOLS,
+      ...WEB_SEARCH_MCP_TOOLS,
       {
         name: "engram.memory_search",
         description: "Search memory files using the QMD index.",

@@ -79,6 +79,7 @@ function browseResultSchema(): Record<string, unknown> {
  * The `chatgpt_memory_inspector` tool ships its own precise schema and is
  * intentionally absent — the apply pass skips tools that already have one.
  */
+// oxlint-disable-next-line anti-slop/no-known-value-widening -- keyed by wire tool name.
 const TOOL_OUTPUT_SCHEMAS: Readonly<Record<string, Record<string, unknown>>> = {
   recall: objectSchema({
     query: T_STRING,
@@ -362,6 +363,7 @@ const TOOL_OUTPUT_SCHEMAS: Readonly<Record<string, Record<string, unknown>>> = {
     guidelineVersion: { type: ["number", "null"] } as const,
   }),
   memory_search: objectSchema({ query: T_STRING, results: T_ARRAY, count: T_NUMBER }),
+  web_search: objectSchema({ status: T_STRING, provider: T_STRING, message: T_STRING, results: T_ARRAY }, ["status"]),
   external_wiki_search: objectSchema(
     {
       query: T_STRING,

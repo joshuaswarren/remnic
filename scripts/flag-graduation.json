@@ -255,6 +255,12 @@
       "graduationCriterion": "Write-path behavior runs clean in the extraction and lifecycle-matrix suites, and a 7-day beta soak shows no store-corruption, dedup, or reindex regression across 2 consecutive stable releases."
     },
     {
+      "flag": "enrichmentWebSearchEnabled",
+      "addedIn": "10.1.0",
+      "issue": 4313,
+      "graduationCriterion": "Entity-name queries go to Exa by default during enrichment only after an operator-visible beta soak shows no privacy complaints and enrichment quality (accepted-candidate rate, recall lift on entity facts) holds across 2 consecutive stable releases; no open `regression` or `privacy` issue names the flag."
+    },
+    {
       "flag": "episodeNoteModeEnabled",
       "addedIn": "<=9.69.55",
       "issue": 3032,
