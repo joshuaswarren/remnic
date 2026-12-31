@@ -1,6 +1,6 @@
 /**
- * Config parsing for web search and the enrichment pipeline that consumes it,
- * kept out of the size-capped `config.ts`.
+ * Config parsing for web search and the enrichment candidate cap, kept out of
+ * the size-capped `config.ts`.
  */
 import { isRecord } from "../config-record.js";
 import { coerceBool } from "../connectors/coerce.js";
@@ -28,15 +28,9 @@ export function parseExternalLookupConfig(
   // Raw plugin config is arbitrary operator JSON, coerced key by key.
   // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
   cfg: Record<string, unknown>,
-): Pick<
-  PluginConfig,
-  "enrichmentEnabled" | "enrichmentAutoOnCreate" | "enrichmentMaxCandidatesPerEntity" | "webSearch"
-> {
+): Pick<PluginConfig, "enrichmentMaxCandidatesPerEntity" | "webSearch"> {
   return {
     webSearch: parseWebSearchConfig(cfg.webSearch),
-    // External enrichment pipeline (issue #365)
-    enrichmentEnabled: cfg.enrichmentEnabled === true,
-    enrichmentAutoOnCreate: cfg.enrichmentAutoOnCreate === true,
     enrichmentMaxCandidatesPerEntity:
       // oxlint-disable-next-line anti-slop/no-runtime-typeof -- unchanged parsing, moved from config.ts.
       typeof cfg.enrichmentMaxCandidatesPerEntity === "number"

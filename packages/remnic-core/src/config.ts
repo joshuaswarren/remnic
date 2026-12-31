@@ -4068,6 +4068,9 @@ export function parseConfig(
     citationsEnabled: cfg.citationsEnabled === true,
     citationsAutoDetect: cfg.citationsAutoDetect !== false,
 
+    // External enrichment pipeline (issue #365)
+    enrichmentEnabled: cfg.enrichmentEnabled === true,
+    enrichmentAutoOnCreate: cfg.enrichmentAutoOnCreate === true,
     ...parseExternalLookupConfig(cfg),
 
     // Memory extensions discovery (#382)
