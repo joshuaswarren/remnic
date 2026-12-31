@@ -5452,7 +5452,10 @@ async function cmdEnrich(rest: string[]): Promise<void> {
           return results.map((r) => r.snippet);
         }
       : undefined;
-    const searchFn = createWebSearchSnippetFn(config.webSearch, localSearchFn);
+    const searchFn = createWebSearchSnippetFn(
+      config.enrichmentWebSearchEnabled ? config.webSearch : { ...config.webSearch, enabled: false },
+      localSearchFn,
+    );
 
     const registry = new EnrichmentProviderRegistry();
     registry.register(new WebSearchProvider({ searchFn }));
@@ -5534,7 +5537,10 @@ async function cmdEnrich(rest: string[]): Promise<void> {
       }
     : undefined;
   // Live web search (Exa) when configured; the configured searchBackend otherwise.
-  const searchFn = createWebSearchSnippetFn(config.webSearch, localSearchFn);
+  const searchFn = createWebSearchSnippetFn(
+    config.enrichmentWebSearchEnabled ? config.webSearch : { ...config.webSearch, enabled: false },
+    localSearchFn,
+  );
 
   const registry = new EnrichmentProviderRegistry();
   registry.register(new WebSearchProvider({ searchFn }));

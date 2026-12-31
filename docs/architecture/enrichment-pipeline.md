@@ -55,7 +55,8 @@ Add these to your Remnic config:
 ```
 
 The CLI's `web-search` provider uses [live web search](../web-search.md) (Exa)
-when `EXA_API_KEY` is set and `webSearch.enabled` is true. Otherwise it uses the
+when `EXA_API_KEY` is set, `webSearch.enabled` is true, and the opt-in
+`enrichmentWebSearchEnabled` flag (default `false`) is true. Otherwise it uses the
 configured `searchBackend`, which may be remote. If that backend is unavailable,
 the provider is skipped.
 
@@ -63,6 +64,7 @@ the provider is skipped.
 |-----|------|---------|-------------|
 | `enrichmentEnabled` | boolean | `false` | Enable the enrichment pipeline |
 | `enrichmentAutoOnCreate` | boolean | `false` | Auto-enrich new entities on creation |
+| `enrichmentWebSearchEnabled` | boolean | `false` | Let enrichment use live web search (Exa) for entity lookups |
 | `enrichmentMaxCandidatesPerEntity` | integer | `20` | Max candidates accepted per entity per run |
 
 ### Pipeline config (programmatic)

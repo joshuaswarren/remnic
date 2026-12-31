@@ -4071,6 +4071,7 @@ export function parseConfig(
     // External enrichment pipeline (issue #365)
     enrichmentEnabled: cfg.enrichmentEnabled === true,
     enrichmentAutoOnCreate: cfg.enrichmentAutoOnCreate === true,
+    enrichmentWebSearchEnabled: coerceBooleanLike(cfg.enrichmentWebSearchEnabled, "enrichmentWebSearchEnabled") ?? false,
     ...parseExternalLookupConfig(cfg),
 
     // Memory extensions discovery (#382)

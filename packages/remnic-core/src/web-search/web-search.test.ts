@@ -185,6 +185,29 @@ test("enrichment uses Exa when configured and keeps the search-backend fallback 
   assert.equal(createWebSearchSnippetFn(ON, undefined), undefined);
 });
 
+test("enrichment web search is opt-in and off by default", () => {
+  assert.equal(parseConfig({}).enrichmentWebSearchEnabled, false);
+  assert.equal(parseConfig({ enrichmentWebSearchEnabled: "true" }).enrichmentWebSearchEnabled, true);
+  assert.equal(parseConfig({ enrichmentWebSearchEnabled: "false" }).enrichmentWebSearchEnabled, false);
+});
+
+test("enrichment gates Exa behind enrichmentWebSearchEnabled", async (t) => {
+  setKey(t, KEY);
+  const fetchMock = t.mock.method(globalThis, "fetch", json({ results: [{ url: "https://a.example", title: "A", highlights: ["from exa"] }] }));
+  const local = async () => ["from local index"];
+  // Mirrors the CLI wiring: the flag off pins webSearch.enabled to false, so
+  // enrichment keeps the search-backend fallback even with a key set.
+  const snippetConfig = (flag: boolean) => (flag ? ON : { ...ON, enabled: false });
+
+  assert.equal(createWebSearchSnippetFn(snippetConfig(false), local), local);
+  assert.equal(fetchMock.mock.callCount(), 0);
+
+  assert.deepEqual(await createWebSearchSnippetFn(snippetConfig(true), local)?.("Acme company"), [
+    { snippet: "from exa", url: "https://a.example" },
+  ]);
+  assert.equal(fetchMock.mock.callCount(), 1);
+});
+
 test("enrichment config parsing keeps its defaults after moving out of config.ts", () => {
   const pick = (raw: { [key: string]: boolean | number | string }) => {
     const { enrichmentEnabled, enrichmentAutoOnCreate, enrichmentMaxCandidatesPerEntity } = parseConfig(raw);

@@ -2346,6 +2346,8 @@ export interface PluginConfig
   enrichmentAutoOnCreate: boolean;
   /** Max candidates accepted per entity per enrichment run. Default 20. */
   enrichmentMaxCandidatesPerEntity: number;
+  /** Let enrichment use live web search (Exa) for entity lookups. Default false; the `web_search` tool is unaffected. */
+  enrichmentWebSearchEnabled: boolean;
 
   // Memory extensions discovery (#382)
   /** Whether third-party memory extensions are discovered and injected into consolidation. Default true. */

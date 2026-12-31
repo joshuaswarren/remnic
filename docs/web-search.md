@@ -26,16 +26,19 @@ Both settings shown are the defaults.
 - **`remnic.web_search` MCP tool** (alias `engram.web_search`). Arguments:
   `query` (required), `limit` (1-25, default 5), `includeDomains`,
   `excludeDomains`. Results are returned to the agent and are not stored.
-- **Enrichment.** With `enrichmentEnabled: true`, `remnic enrich` looks each
-  entity up with Exa. Accepted snippets are stored as memories and their source
+- **Enrichment.** With `enrichmentEnabled: true` and
+  `enrichmentWebSearchEnabled: true` (default `false`), `remnic enrich` looks
+  each entity up with Exa. Accepted snippets are stored as memories and their source
   URLs are written to the enrichment audit log. Without web search, enrichment
   uses the configured `searchBackend`, which may be remote.
 
 ## Privacy
 
 Queries leave your machine and go to Exa. For enrichment the query is the entity
-name and type, which can include names of people. Set `webSearch.enabled` to
-`false` to stop Exa lookups even when `EXA_API_KEY` is set for other tools.
+name and type, which can include names of people. Enrichment web lookups are
+opt-in: set `enrichmentWebSearchEnabled: true` to enable them. Set
+`webSearch.enabled` to `false` to stop Exa lookups even when `EXA_API_KEY` is
+set for other tools.
 Enrichment then queries the configured `searchBackend`, so it stays on your
 machine only if that backend is local.
 

@@ -464,7 +464,7 @@ Remnic's default web search provider is [Exa](https://exa.ai). Set a key in the 
 export EXA_API_KEY=your-exa-key
 ```
 
-Agents connected over MCP can then call `remnic.web_search` for current information, and `remnic enrich` uses Exa to look up entities when `enrichmentEnabled` is on. Search queries (for enrichment: entity names and types) are sent to Exa. Without a key, web search is disabled and the rest of Remnic works as before. See [Web search](docs/web-search.md).
+Agents connected over MCP can then call `remnic.web_search` for current information. `remnic enrich` uses Exa to look up entities only when both `enrichmentEnabled` and `enrichmentWebSearchEnabled` are on (default off, so existing enrichment users never send entity names to Exa unintentionally). Search queries (for enrichment: entity names and types) are sent to Exa. Without a key, web search is disabled and the rest of Remnic works as before. See [Web search](docs/web-search.md).
 
 ## Privacy and your data
 
