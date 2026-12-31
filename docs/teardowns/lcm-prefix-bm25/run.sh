@@ -54,6 +54,13 @@ process.exit(newEnough?0:1);' "$(pnpm --version)" "$pnpm_pin" \
 grep -q "better-sqlite3@${sqlite_pin}:" pnpm-lock.yaml \
   || fail "pnpm-lock.yaml does not pin better-sqlite3@${sqlite_pin}"
 
+# The bench loads the installed package, not the lockfile. Resolve the package
+# through node_modules exactly as the bench does and reject a stale or mismatched install.
+sqlite_installed="$(node -p 'require("better-sqlite3/package.json").version' 2>/dev/null)" \
+  || fail "better-sqlite3 is not installed; run pnpm install"
+[ "$sqlite_installed" = "$sqlite_pin" ] \
+  || fail "installed better-sqlite3 must be exactly ${sqlite_pin}, found ${sqlite_installed}"
+
 note "node $(node --version), pnpm $(pnpm --version), better-sqlite3 ${sqlite_pin}"
 
 node "$HERE/validate-receipt.mjs" "$RECEIPT" || fail "receipt structure is invalid"

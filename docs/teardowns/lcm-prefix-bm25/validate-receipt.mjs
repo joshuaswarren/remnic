@@ -1,5 +1,5 @@
 // Validates the pinned JSON receipt for teardown candidate #10
-// (docs/teardowns/lcm-prefix-bm25): schema v1, exact harness inputs, and one
+// (docs/teardowns/lcm-prefix-bm25): schema v2, exact harness inputs, and one
 // measured row per session scope. bench.mts must satisfy this same structure.
 //
 // Usage:
@@ -16,7 +16,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 /** Bump when the receipt gains or changes fields; update README "Receipt schema" too. */
-export const RECEIPT_SCHEMA_VERSION = 1;
+export const RECEIPT_SCHEMA_VERSION = 2;
 
 export const TEARDOWN_SLUG = "lcm-prefix-bm25";
 
@@ -69,8 +69,8 @@ const ROW_KEYS = Object.freeze([
   "sessionScope",
   "archiveMatchRows",
   "scopedMatchRows",
-  "sortRowsBefore",
-  "sortRowsAfter",
+  "candidateRowsBeforeUpperBound",
+  "candidateRowsAfterUpperBound",
   "identicalQueries",
   "headMoves",
   "queries",
@@ -213,8 +213,8 @@ export function receiptProblems(receipt, rawText) {
       if (row.headMoves > row.queries * topK) {
         push(`${label}.headMoves must not exceed queries * topK (${row.queries * topK})`);
       }
-      if (row.sortRowsAfter > row.sortRowsBefore) {
-        push(`${label}.sortRowsAfter must not exceed ${label}.sortRowsBefore`);
+      if (row.candidateRowsAfterUpperBound > row.candidateRowsBeforeUpperBound) {
+        push(`${label}.candidateRowsAfterUpperBound must not exceed ${label}.candidateRowsBeforeUpperBound`);
       }
       if (row.scopedMatchRows > row.archiveMatchRows) {
         push(`${label}.scopedMatchRows must not exceed ${label}.archiveMatchRows`);

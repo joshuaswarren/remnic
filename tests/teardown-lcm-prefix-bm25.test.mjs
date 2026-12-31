@@ -1,12 +1,12 @@
 // Guards docs/teardowns/lcm-prefix-bm25/run.sh's pinned measured receipt:
-// structure (schema v1), dependency pins, exact fixed inputs, bytes, and a
+// structure (schema v2), dependency pins, exact fixed inputs, bytes, and a
 // fresh counting-bench run. The passing case is CI's run-twice job
 // (scripts/check-teardown-scripts.mjs) and the receipt job in
 // .github/workflows/teardown-scripts.yml.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -156,6 +156,18 @@ test("validator rejects a drifted dependency pin", options, (t) => {
   );
   assert.equal(status, 1);
   assert.match(stderr, /better-sqlite3 must be pinned to 12\.11\.1/);
+});
+
+test("run.sh rejects an installed better-sqlite3 version that differs from the pin", options, (t) => {
+  const root = scaffoldRoot(t, "installed-sqlite");
+  const modules = path.join(root, "node_modules");
+  rmSync(modules, { force: true });
+  mkdirSync(path.join(modules, "better-sqlite3"), { recursive: true });
+  writeFileSync(path.join(modules, "better-sqlite3", "package.json"), `${JSON.stringify({ version: "0.0.0" })}\n`);
+
+  const { status, stderr } = runScript(root);
+  assert.equal(status, 1, stderr);
+  assert.match(stderr, /installed better-sqlite3 must be exactly 12\.11\.1, found 0\.0\.0/);
 });
 
 test("run.sh fails and shows the row when the structure breaks", options, (t) => {

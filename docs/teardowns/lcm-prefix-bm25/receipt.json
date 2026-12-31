@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "teardown": "lcm-prefix-bm25",
   "status": "measured",
   "dependencies": {
@@ -27,8 +27,8 @@
       "sessionScope": "archive",
       "archiveMatchRows": 93722,
       "scopedMatchRows": 93722,
-      "sortRowsBefore": 145830,
-      "sortRowsAfter": 145830,
+      "candidateRowsBeforeUpperBound": 145830,
+      "candidateRowsAfterUpperBound": 145830,
       "identicalQueries": 20,
       "headMoves": 0,
       "queries": 20
@@ -37,8 +37,8 @@
       "sessionScope": "s-0",
       "archiveMatchRows": 93722,
       "scopedMatchRows": 5828,
-      "sortRowsBefore": 145625,
-      "sortRowsAfter": 9040,
+      "candidateRowsBeforeUpperBound": 145625,
+      "candidateRowsAfterUpperBound": 9040,
       "identicalQueries": 20,
       "headMoves": 0,
       "queries": 20
@@ -47,8 +47,8 @@
       "sessionScope": "s-3",
       "archiveMatchRows": 93722,
       "scopedMatchRows": 5887,
-      "sortRowsBefore": 145326,
-      "sortRowsAfter": 9216,
+      "candidateRowsBeforeUpperBound": 145326,
+      "candidateRowsAfterUpperBound": 9216,
       "identicalQueries": 20,
       "headMoves": 0,
       "queries": 20
@@ -57,8 +57,8 @@
       "sessionScope": "s-00",
       "archiveMatchRows": 93722,
       "scopedMatchRows": 364,
-      "sortRowsBefore": 145384,
-      "sortRowsAfter": 615,
+      "candidateRowsBeforeUpperBound": 145384,
+      "candidateRowsAfterUpperBound": 615,
       "identicalQueries": 20,
       "headMoves": 0,
       "queries": 20
@@ -67,8 +67,8 @@
       "sessionScope": "s-a7",
       "archiveMatchRows": 93722,
       "scopedMatchRows": 368,
-      "sortRowsBefore": 686,
-      "sortRowsAfter": 686,
+      "candidateRowsBeforeUpperBound": 686,
+      "candidateRowsAfterUpperBound": 686,
       "identicalQueries": 20,
       "headMoves": 0,
       "queries": 20

@@ -2,11 +2,14 @@
  * Builds the seeded LCM archive pinned by teardown #10 and compares the two
  * scoped FTS ranking statements from either side of #4280.
  *
- * The measured unit is rows, not time. `archiveMatchRows` and
- * `scopedMatchRows` count the original user query's MATCH rows. `sortRows*`
- * count every row fed to a rank sort across both BM25 passes: the pre-#4280
- * native-`rank` statement sorts archive-wide matches before the session filter,
- * while the replacement scores and sorts only rows inside the scope.
+ * The measured unit is candidate rows, not time. `archiveMatchRows` and
+ * `scopedMatchRows` count the original user query's MATCH rows.
+ * `candidateRows*UpperBound` count each statement's rank-input candidate rows
+ * across both BM25 passes. For the pre-#4280 native-`rank` statement this is
+ * an archive-wide worst-case upper bound, not a measured scan count: FTS5 owns
+ * the rank order and `LIMIT` can stop once enough rows survive the session
+ * filter. For the replacement's explicit-BM25 statement it is the exact input
+ * to SQLite's temporary sorter, because only scoped rows are scored there.
  *
  * stdout is canonical JSON only. It repeats exactly for the pinned corpus,
  * queries, SQLite library and receipt schema.
@@ -75,8 +78,8 @@ type CountStatements = {
 type Measurement = {
   beforeStatement: Database.Statement;
   afterStatement: Database.Statement;
-  beforeSortRows: "archive" | "scoped";
-  afterSortRows: "archive" | "scoped";
+  beforeCandidateRows: "archive" | "scoped";
+  afterCandidateRows: "archive" | "scoped";
   searchParams: readonly string[];
   countArchive: (ftsQuery: string) => number;
   countScoped: (ftsQuery: string) => number;
@@ -87,8 +90,8 @@ type ComparisonResult = {
   headMoves: number;
   archiveMatchRows: number;
   scopedMatchRows: number;
-  sortRowsBefore: number;
-  sortRowsAfter: number;
+  candidateRowsBeforeUpperBound: number;
+  candidateRowsAfterUpperBound: number;
 };
 
 /** Splitmix-style deterministic noise; the teardown never reads the clock. */
@@ -217,8 +220,8 @@ function scopePredicate(scope: Scope): ScopePredicate {
 
 type StatementSpec = {
   sql: string;
-  /** Rows fed to the rank ordering: archive-wide for native rank, scoped for explicit BM25. */
-  sortRows: "archive" | "scoped";
+  /** MATCH candidate set the rank ordering can consume: archive-wide for native rank, scoped for explicit BM25. */
+  candidateRows: "archive" | "scoped";
 };
 
 type StatementPair = {
@@ -237,7 +240,7 @@ function statementsFor(scope: Scope): StatementPair {
       WHERE lcm_messages_fts MATCH ?${predicate.sql}
       ORDER BY rank
       LIMIT ?`,
-    sortRows: "archive",
+    candidateRows: "archive",
   };
   const scopedBm25: StatementSpec = {
     sql: `${select}, bm25(lcm_messages_fts) AS rank
@@ -246,7 +249,7 @@ function statementsFor(scope: Scope): StatementPair {
       WHERE lcm_messages_fts MATCH ?${predicate.sql}
       ORDER BY rank, f.rowid
       LIMIT ?`,
-    sortRows: "scoped",
+    candidateRows: "scoped",
   };
 
   // Mirror the dispatch on both sides of #4280 rather than inventing a uniform
@@ -295,10 +298,10 @@ function verifyRankPlan(
   const nativeRankOrdered = details.some((detail) => detail.includes("VIRTUAL TABLE INDEX 32:"));
   const explicitScan = details.some((detail) => detail.includes("VIRTUAL TABLE INDEX 0:"));
   const temporarySort = details.some((detail) => detail === "USE TEMP B-TREE FOR ORDER BY");
-  if (spec.sortRows === "archive" && (!nativeRankOrdered || temporarySort)) {
+  if (spec.candidateRows === "archive" && (!nativeRankOrdered || temporarySort)) {
     throw new Error(`${label} no longer uses the archive-wide native-rank plan: ${details.join(" | ")}`);
   }
-  if (spec.sortRows === "scoped" && (!explicitScan || !temporarySort)) {
+  if (spec.candidateRows === "scoped" && (!explicitScan || !temporarySort)) {
     throw new Error(`${label} no longer uses the scoped explicit-BM25 sort plan: ${details.join(" | ")}`);
   }
 }
@@ -332,8 +335,8 @@ function measurementFor(db: Database.Database, scope: Scope): Measurement {
   return {
     beforeStatement,
     afterStatement,
-    beforeSortRows: search.before.sortRows,
-    afterSortRows: search.after.sortRows,
+    beforeCandidateRows: search.before.candidateRows,
+    afterCandidateRows: search.after.candidateRows,
     searchParams: search.params,
     countArchive: (ftsQuery) => count("archive", ftsQuery),
     countScoped: (ftsQuery) => scope.kind === "archive"
@@ -352,12 +355,15 @@ function compareImplementations(
 
   const run = (implementation: "before" | "after") => {
     const statement = implementation === "before" ? measurement.beforeStatement : measurement.afterStatement;
-    const sortMode = implementation === "before" ? measurement.beforeSortRows : measurement.afterSortRows;
-    let sortRows = 0;
+    const candidateMode = implementation === "before" ? measurement.beforeCandidateRows : measurement.afterCandidateRows;
+    let candidateRowsUpperBound = 0;
     const fetchHits = (ftsQuery: string, limit: number): Hit[] => {
-      // The native-rank cursor is archive-wide even when a later join filter
-      // discards out-of-scope rows. The explicit-BM25 sorter sees only scoped rows.
-      sortRows += sortMode === "archive"
+      // COUNT is a worst-case upper bound for native-rank cursors because
+      // ORDER BY rank + LIMIT can stop once enough rows survive the scalar
+      // scope filter. It is exact input for the explicit-BM25 temporary sort.
+      // The receipt field names carry UpperBound so neither case is presented
+      // as a measured scan-row count.
+      candidateRowsUpperBound += candidateMode === "archive"
         ? measurement.countArchive(ftsQuery)
         : measurement.countScoped(ftsQuery);
       // SAFETY: both statements project the Hit shape in insertion order.
@@ -374,7 +380,7 @@ function compareImplementations(
     const expansionQuery = buildSecondPassFtsQuery(expansionTerms);
     const secondPass = expansionQuery ? fetchHits(expansionQuery, TOP_K) : [];
     const merged = mergeTwoPassRankedResults(firstPass, secondPass, TOP_K);
-    return { ids: merged.map((hit) => hit.id), sortRows };
+    return { ids: merged.map((hit) => hit.id), candidateRowsUpperBound };
   };
 
   const before = run("before");
@@ -390,8 +396,8 @@ function compareImplementations(
     headMoves,
     archiveMatchRows,
     scopedMatchRows,
-    sortRowsBefore: before.sortRows,
-    sortRowsAfter: after.sortRows,
+    candidateRowsBeforeUpperBound: before.candidateRowsUpperBound,
+    candidateRowsAfterUpperBound: after.candidateRowsUpperBound,
   };
 }
 
@@ -402,8 +408,8 @@ try {
     const totals = {
       archiveMatchRows: 0,
       scopedMatchRows: 0,
-      sortRowsBefore: 0,
-      sortRowsAfter: 0,
+      candidateRowsBeforeUpperBound: 0,
+      candidateRowsAfterUpperBound: 0,
       identicalQueries: 0,
       headMoves: 0,
     };
@@ -411,8 +417,8 @@ try {
       const result = compareImplementations(measurement, query);
       totals.archiveMatchRows += result.archiveMatchRows;
       totals.scopedMatchRows += result.scopedMatchRows;
-      totals.sortRowsBefore += result.sortRowsBefore;
-      totals.sortRowsAfter += result.sortRowsAfter;
+      totals.candidateRowsBeforeUpperBound += result.candidateRowsBeforeUpperBound;
+      totals.candidateRowsAfterUpperBound += result.candidateRowsAfterUpperBound;
       totals.identicalQueries += result.identical ? 1 : 0;
       totals.headMoves += result.headMoves;
     }
@@ -424,7 +430,7 @@ try {
   });
 
   const receipt = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     teardown: "lcm-prefix-bm25",
     status: "measured",
     dependencies: REQUIRED_DEPENDENCIES,
