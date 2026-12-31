@@ -371,6 +371,25 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 }
 ```
 
+## Web Search
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `webSearch.enabled` | `true` | Allow live web search. Still inactive until `EXA_API_KEY` is set. |
+| `webSearch.provider` | `exa` | Web search provider. `exa` is the only one today. |
+
+```json
+{
+  "webSearch": {
+    "enabled": true,
+    "provider": "exa"
+  }
+}
+```
+
+The API key is read from the `EXA_API_KEY` environment variable only; there is no
+config field for it. See [Web search](web-search.md).
+
 ## Retrieval & Recall Budget
 
 | Setting | Default | Description |

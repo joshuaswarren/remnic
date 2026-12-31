@@ -456,6 +456,16 @@ Config gates, lint finding codes, and the full category-to-type mapping: [docs/o
 - [Shared context](docs/shared-context.md) — cross-agent shared intelligence for multi-agent teams.
 - [Coding-agent memory](docs/coding-agent.md) — repo conventions, review behavior, and ask-before rules for coding tools.
 
+## Web search with Exa
+
+Remnic's default web search provider is [Exa](https://exa.ai). Set a key in the environment of the Remnic server process:
+
+```bash
+export EXA_API_KEY=your-exa-key
+```
+
+Agents connected over MCP can then call `remnic.web_search` for current information, and `remnic enrich` uses Exa to look up entities when `enrichmentEnabled` is on. Search queries (for enrichment: entity names and types) are sent to Exa. Without a key, web search is disabled and the rest of Remnic works as before. See [Web search](docs/web-search.md).
+
 ## Privacy and your data
 
 Memory records live in your configured directory. Local-first storage does not make every model or integration local-only.
