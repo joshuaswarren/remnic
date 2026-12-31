@@ -30,7 +30,9 @@ synthetic snippets. Its diff does two things that matter here:
 It also stops comparing once enough results are picked. Recall keeps every result it
 reorders, so nothing is left to skip: removing that line changes none of the counts below.
 
-This teardown measures the two changes separately. It does not change the kernel.
+[Teardown #6](../mmr-packed-tokens/README.md) compares the masks with the sets they replaced,
+on 40 candidates. This one measures the two changes separately, on 2 to 40 results. It does
+not change the kernel.
 
 ## Audit log (primary sources)
 
