@@ -91,9 +91,19 @@ node docs/teardowns/lcm-prefix-bm25/validate-receipt.mjs
 - [ ] Write `bench.mts`: build the synthetic archive with better-sqlite3 from seed
       20261230, run both statements for the five scopes and the 20 queries, and print the
       receipt JSON with one row per scope.
-- [ ] Recapture the pin in the same pull request:
-      `node docs/teardowns/lcm-prefix-bm25/bench.mts > docs/teardowns/lcm-prefix-bm25/receipt.json`,
-      then refresh [`SHA256SUMS`](./SHA256SUMS).
+- [ ] Recapture the pin in the same pull request, writing beside the receipt and moving
+      over it only when the bench succeeds (a bare redirect truncates the pin before the
+      bench starts):
+
+      ```bash
+      node --import tsx docs/teardowns/lcm-prefix-bm25/bench.mts \
+        > docs/teardowns/lcm-prefix-bm25/receipt.json.next \
+        && mv docs/teardowns/lcm-prefix-bm25/receipt.json.next docs/teardowns/lcm-prefix-bm25/receipt.json
+      ```
+
+      then refresh [`SHA256SUMS`](./SHA256SUMS). The pinned Node 22.13.0 does not strip
+      `.mts` types without the loader, so `bench.mts` runs through `node --import tsx`
+      like the sibling teardowns.
 - [ ] Extend [`run.sh`](./run.sh) to execute `bench.mts` between the structure validation
       and the byte check, so the counts are CI-pinned the day they land.
 - [ ] Capture `EXPLAIN QUERY PLAN` for both statements, so "the old plan sorts every

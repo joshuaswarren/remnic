@@ -44,9 +44,10 @@ if [ "${REMNIC_TEARDOWN_REQUIRE_EXACT_NODE:-0}" = "1" ] && [ "$(node --version)"
   fail "REMNIC_TEARDOWN_REQUIRE_EXACT_NODE=1: node must be exactly v${node_pin}, found $(node --version)"
 fi
 
-node -e 'const [major,minor]=process.argv[1].split(".").map(Number);
-const [wantMajor,wantMinor]=process.argv[2].split(".").map(Number);
-process.exit(major>wantMajor||(major===wantMajor&&minor>=wantMinor)?0:1);' "$(pnpm --version)" "$pnpm_pin" \
+node -e 'const [major,minor,patch]=process.argv[1].split(".").map(Number);
+const [wantMajor,wantMinor,wantPatch]=process.argv[2].split(".").map(Number);
+const newEnough=major>wantMajor||(major===wantMajor&&(minor>wantMinor||(minor===wantMinor&&patch>=wantPatch)));
+process.exit(newEnough?0:1);' "$(pnpm --version)" "$pnpm_pin" \
   || fail "pnpm ${pnpm_pin} or newer is required, found $(pnpm --version)"
 
 # The lockfile must carry the exact better-sqlite3 pin; a drifted lockfile is
@@ -61,7 +62,13 @@ node "$HERE/validate-receipt.mjs" "$RECEIPT" || fail "receipt structure is inval
 # Byte pin: the stub ships with the hash of its exact bytes, so the pin is
 # exercised from the first commit. The verdict goes to stderr; stdout stays the
 # receipt.
-( cd "$HERE" && sha256sum --check --strict SHA256SUMS >&2 ) || fail "receipt bytes differ from SHA256SUMS"
+# sha256sum is missing on macOS 14 and earlier; shasum -a 256 is the fallback.
+if command -v sha256sum >/dev/null; then
+  checksum_check=(sha256sum --check --strict SHA256SUMS)
+else
+  checksum_check=(shasum -a 256 --check --strict SHA256SUMS)
+fi
+( cd "$HERE" && "${checksum_check[@]}" >&2 ) || fail "receipt bytes differ from SHA256SUMS"
 
 note "receipt structure and pins validated; no benchmark ran (scaffold)"
 

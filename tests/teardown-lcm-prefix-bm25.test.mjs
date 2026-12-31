@@ -80,6 +80,31 @@ test("validator accepts the stub and fails when status claims measured rows", op
   assert.match(invalid.stderr, /status measured requires at least one row/);
 });
 
+test("validator reports malformed nested objects instead of throwing", options, (t) => {
+  const root = scaffoldRoot(t, "nested");
+  const receiptPath = path.join(root, TEARDOWN, "receipt.json");
+  const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
+  receipt.dependencies = 1;
+  writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
+
+  const scalarDeps = spawnSync(process.execPath, [path.join(root, TEARDOWN, "validate-receipt.mjs"), receiptPath], {
+    encoding: "utf8",
+  });
+  assert.equal(scalarDeps.status, 1);
+  assert.match(scalarDeps.stderr, /dependencies must be an object/);
+
+  const measured = JSON.parse(readFileSync(path.join(ROOT, TEARDOWN, "receipt.json"), "utf8"));
+  measured.status = "measured";
+  measured.rows = [null];
+  writeFileSync(receiptPath, `${JSON.stringify(measured, null, 2)}\n`);
+
+  const nullRow = spawnSync(process.execPath, [path.join(root, TEARDOWN, "validate-receipt.mjs"), receiptPath], {
+    encoding: "utf8",
+  });
+  assert.equal(nullRow.status, 1);
+  assert.match(nullRow.stderr, /rows\[0\] must be an object/);
+});
+
 test("validator rejects a drifted dependency pin", options, (t) => {
   const root = scaffoldRoot(t, "deps");
   const receiptPath = path.join(root, TEARDOWN, "receipt.json");

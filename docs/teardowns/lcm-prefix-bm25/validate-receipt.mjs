@@ -67,6 +67,10 @@ const ROW_KEYS = Object.freeze([
 
 const isInt = (value) => Number.isSafeInteger(value) && value >= 0;
 
+/** JSON.parse yields plain objects for `{...}` documents; anything else is not one. */
+const isPlainJsonObject = (value) =>
+  value !== null && !Array.isArray(value) && value.constructor === Object;
+
 /** Returns null when `value` is a non-negative integer, else why not. */
 function checkCount(value, label) {
   return isInt(value) ? null : `${label} must be a non-negative integer, got ${JSON.stringify(value)}`;
@@ -96,26 +100,34 @@ export function receiptProblems(receipt, rawText) {
     push(`status must be one of ${RECEIPT_STATUSES.join(", ")}, got ${JSON.stringify(receipt.status)}`);
   }
 
-  const dependencyKeys = Object.keys(REQUIRED_DEPENDENCIES);
-  const dependencyEntries = Object.entries(receipt.dependencies ?? {});
-  for (const [name, pin] of dependencyEntries) {
-    if (!dependencyKeys.includes(name)) push(`unexpected dependency ${name}`);
-    else if (pin !== REQUIRED_DEPENDENCIES[name]) {
-      push(`dependency ${name} must be pinned to ${REQUIRED_DEPENDENCIES[name]}, got ${JSON.stringify(pin)}`);
+  if (!isPlainJsonObject(receipt.dependencies)) {
+    push("dependencies must be an object of exact pins");
+  } else {
+    const dependencyKeys = Object.keys(REQUIRED_DEPENDENCIES);
+    const dependencyEntries = Object.entries(receipt.dependencies);
+    for (const [name, pin] of dependencyEntries) {
+      if (!dependencyKeys.includes(name)) push(`unexpected dependency ${name}`);
+      else if (pin !== REQUIRED_DEPENDENCIES[name]) {
+        push(`dependency ${name} must be pinned to ${REQUIRED_DEPENDENCIES[name]}, got ${JSON.stringify(pin)}`);
+      }
+    }
+    for (const name of dependencyKeys) {
+      if (!(name in receipt.dependencies)) push(`missing dependency ${name}`);
     }
   }
-  for (const name of dependencyKeys) {
-    if (!(name in (receipt.dependencies ?? {}))) push(`missing dependency ${name}`);
-  }
 
-  const inputKeys = Object.keys(receipt.fixedInputs ?? {});
-  for (const key of FIXED_INPUT_KEYS) {
-    if (!inputKeys.includes(key)) push(`fixedInputs missing key ${key}`);
+  if (!isPlainJsonObject(receipt.fixedInputs)) {
+    push("fixedInputs must be an object with the fixed ablation inputs");
+  } else {
+    const inputKeys = Object.keys(receipt.fixedInputs);
+    for (const key of FIXED_INPUT_KEYS) {
+      if (!inputKeys.includes(key)) push(`fixedInputs missing key ${key}`);
+    }
+    for (const key of inputKeys) {
+      if (!FIXED_INPUT_KEYS.includes(key)) push(`fixedInputs unexpected key ${key}`);
+    }
   }
-  for (const key of inputKeys) {
-    if (!FIXED_INPUT_KEYS.includes(key)) push(`fixedInputs unexpected key ${key}`);
-  }
-  if (inputKeys.length === FIXED_INPUT_KEYS.length) {
+  if (isPlainJsonObject(receipt.fixedInputs) && Object.keys(receipt.fixedInputs).length === FIXED_INPUT_KEYS.length) {
     const { fixedInputs } = receipt;
     for (const key of ["seed", "corpusMessages", "sessions", "queriesPerScope", "topK", "secondPassSeedHits"]) {
       const problem = checkCount(fixedInputs[key], `fixedInputs.${key}`);
@@ -153,6 +165,10 @@ export function receiptProblems(receipt, rawText) {
     const { sessionScopes, queriesPerScope, topK } = receipt.fixedInputs;
     receipt.rows.forEach((row, index) => {
       const label = `rows[${index}]`;
+      if (!isPlainJsonObject(row)) {
+        push(`${label} must be an object`);
+        return;
+      }
       const rowKeys = Object.keys(row);
       for (const key of ROW_KEYS) {
         if (!rowKeys.includes(key)) push(`${label} missing key ${key}`);
@@ -219,10 +235,7 @@ function validateFile(file) {
   } catch (error) {
     return [`invalid JSON: ${error.message}`];
   }
-  // JSON.parse yields plain objects for `{...}` documents; anything else (an
-  // array, a scalar, null) is not a receipt.
-  const isPlainJsonObject = receipt !== null && !Array.isArray(receipt) && receipt.constructor === Object;
-  if (!isPlainJsonObject) {
+  if (!isPlainJsonObject(receipt)) {
     return ["top level must be a JSON object"];
   }
   const problems = receiptProblems(receipt, raw);
