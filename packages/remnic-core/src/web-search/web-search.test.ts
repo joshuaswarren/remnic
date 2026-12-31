@@ -16,14 +16,17 @@ import { createWebSearchSnippetFn, enrichmentSnippetConfig, runWebSearch } from 
 const KEY = "exa-test-key-not-real";
 const ON = { enabled: true, provider: "exa" } as const;
 
+// SAFETY: tests own EXA_API_KEY for this file; nothing else in the process
+// mutates it, so restoring this import-time value is always correct even when
+// setKey is called twice in one test (hooks then restore the same original).
+const ORIGINAL_KEY = process.env.EXA_API_KEY;
 function setKey(t: TestContext, value: string | undefined): void {
-  const previous = process.env.EXA_API_KEY;
   const restore = (next: string | undefined) => {
     if (next === undefined) delete process.env.EXA_API_KEY;
     else process.env.EXA_API_KEY = next;
   };
   restore(value);
-  t.after(() => restore(previous));
+  t.after(() => restore(ORIGINAL_KEY));
 }
 
 type FetchStub = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
