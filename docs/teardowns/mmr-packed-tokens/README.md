@@ -4,13 +4,13 @@
 
 ## Claim
 
-#4223 made Remnic's MMR pass 1.64x to 1.69x faster on real chat snippets, at the 20 results
+#4223 made Remnic's MMR pass 1.64x to 1.80x faster on real chat snippets, at the 20 results
 recall asks search for by default. It made two changes, and each did about half of that:
 
-- **Caching each snippet's tokens for the whole pass:** 1.30x to 1.32x.
-- **Comparing packed token masks instead of token sets:** a further 1.25x to 1.30x.
+- **Caching each snippet's tokens for the whole pass:** 1.30x to 1.34x.
+- **Comparing packed token masks instead of token sets:** a further 1.25x to 1.33x.
 
-With only two results, the masks made the pass 11% to 14% slower than caching alone.
+With only two results, the masks made the pass 7% to 14% slower than caching alone.
 
 ## Scope
 
@@ -20,14 +20,17 @@ results so near-duplicates do not fill the top. To do that, it compares the word
 pair of snippets. It is on by default.
 
 #4223 is titled "speed up MMR with packed token sets" and reports 1.87x to 2.00x on
-synthetic snippets. Its diff does two things:
+synthetic snippets. Its diff does two things that matter here:
 
 1. It numbers the words in a pass and stores each snippet as 32-bit masks, so one step can
    compare up to 32 words.
 2. It shares one token cache between the reordering and the diversity report that follows.
    Before, the report tokenized the top results a second time.
 
-This teardown measures each change on its own. It does not change the kernel.
+It also stops comparing once enough results are picked. Recall keeps every result it
+reorders, so nothing is left to skip: removing that line changes none of the counts below.
+
+This teardown measures the two changes separately. It does not change the kernel.
 
 ## Audit log (primary sources)
 
@@ -39,7 +42,7 @@ This teardown measures each change on its own. It does not change the kernel.
 | [`run.sh`](run.sh) | Loads both kernels by commit, checks their hashes and compares the counts |
 | [`bench.mts`](bench.mts) | The benchmark |
 | [`receipts.log`](receipts.log) | Pinned counts, checked in CI |
-| [`timings.log`](timings.log) | CPU times from three processes, not checked in CI |
+| [`timings.log`](timings.log) | CPU times from six processes on the original text and three on the numbered words, not checked in CI |
 
 ## Method
 
@@ -72,16 +75,17 @@ The counts are the same as on the original text.
 
 ### CPU time
 
-Speedup over `before`, as the range of the three processes in [`timings.log`](timings.log):
+Speedup over `before`, as the range of the six original-text processes in
+[`timings.log`](timings.log). They ran in two sessions of three:
 
 | Results | Caching alone (`no-masks`) | Caching and masks (`after`) | Added by the masks |
 | ---: | ---: | ---: | ---: |
-| 2 | 1.83x–1.91x | 1.56x–1.77x | 0.86x–0.89x |
-| 3 | 1.81x–1.90x | 1.70x–1.78x | 0.91x–0.95x |
-| 5 | 1.69x–1.75x | 1.67x–1.87x | 0.99x–1.08x |
-| 10 | 1.57x–1.63x | 1.93x–2.18x | 1.23x–1.37x |
-| **20 (default)** | **1.30x–1.32x** | **1.64x–1.69x** | **1.25x–1.30x** |
-| 40 | 1.14x–1.15x | 1.57x–1.67x | 1.35x–1.40x |
+| 2 | 1.82x–1.91x | 1.56x–1.77x | 0.86x–0.93x |
+| 3 | 1.78x–1.90x | 1.70x–1.80x | 0.91x–0.98x |
+| 5 | 1.69x–1.81x | 1.67x–1.99x | 0.99x–1.08x |
+| 10 | 1.56x–1.63x | 1.93x–2.18x | 1.23x–1.37x |
+| **20 (default)** | **1.30x–1.34x** | **1.64x–1.80x** | **1.25x–1.33x** |
+| 40 | 1.14x–1.15x | 1.57x–1.74x | 1.35x–1.52x |
 
 "Added by the masks" compares `after` with `no-masks` directly. Below 1x, the masks cost
 time.
@@ -122,17 +126,20 @@ few words. Even there, they cut the counted work by about half.
 - **The masks are mostly empty.** At 20 results, a mask held 6.3 words on average, out of a
   possible 32. At 40 results it held 4.7.
 - **Numbering the words was not enough.** At 20 results, `one-word-masks` ran at 0.93x to
-  0.97x the speed of `no-masks`. The gain comes from packing several words into a mask.
+  1.00x the speed of `no-masks`. The gain comes from packing several words into a mask.
 - **The published speedup did not carry over.** For 40 results, #4223 reported 1.87x and
-  2.00x on synthetic snippets. Real ones gave 1.57x to 1.67x.
-- **The saving is small in absolute terms.** At 20 results, the pass went from 1.1–1.2 ms
-  of CPU time to 0.7–0.8 ms. The rest of recall was not measured.
+  2.00x on synthetic snippets. Real ones gave 1.57x to 1.74x.
+- **The saving is small in absolute terms.** At 20 results, the pass went from 1.0–1.3 ms
+  of CPU time to 0.6–0.8 ms. The rest of recall was not measured.
 - **The counts overstate the saving.** At 20 results, the masks did 54% less counted work
-  but took only 20% to 23% less time. The counts leave out splitting text into words and
+  but took only 20% to 25% less time. The counts leave out splitting text into words and
   sorting the masks.
 - **The timings are noisy.** The machine was busy with other work, so the log reports CPU
   time and the middle half of the ratios. In that range, the masks' slowdown disappears in
-  one of the three processes for two results, and in two of them for three results.
+  two of the six processes for two results, and in five of them for three results.
+- **The numbered words flatter the masks.** They match the original text in counts but not
+  in time. At 20 results they gave 1.91x to 1.96x overall, with 1.55x to 1.61x from the
+  masks. The tables above use the original text.
 - **How often recall sees two or three results is unknown.** It depends on the size of the
   store and on the filters before MMR.
 - **These are chat turns, not Remnic memories.** BM25 picked them, not Remnic's own search.
@@ -162,8 +169,9 @@ To measure CPU time, which takes about four minutes:
 ./docs/teardowns/mmr-packed-tokens/run.sh --time
 ```
 
-[`timings.log`](timings.log) used the original text instead of the numbered words. To
-rebuild both, download
+That times the numbered words, so expect the larger speedups listed under
+[honest_negative_results](#honest_negative_results), not the ones in the CPU time table. To
+time the original text, as the table does, download
 [`longmemeval_s_cleaned.json`](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json)
 (277 MB, SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`), then:
 
