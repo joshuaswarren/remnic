@@ -236,6 +236,23 @@ test("buildReceipt fails the verdict when the recorded knowledge evidence is mis
   const staleAgentless = cleanReport({ agentQuery: undefined, checks: cleanReport().checks.filter((check) => check.name !== "agent-recall-adjacent-repo" && check.name !== "agent-recall-breakthrough-dead-end") });
   const agentless = buildReceipt(staleAgentless, evaluateWatercoolerStagingGate(staleAgentless), { generatedAt: "x", commit: null, runUrl: null, reportPath: "r.json", problem: null });
   assert.equal(agentless.verdict, "FAIL");
+
+  // A recorded failed knowledge row is not masked by positive tag counts.
+  const failedRow = cleanReport({
+    checks: cleanReport().checks.map((check) =>
+      check.name === "agent-recall-breakthrough-dead-end" ? { ...check, passed: false } : check
+    ),
+  });
+  const failedRowReceipt = buildReceipt(failedRow, evaluateWatercoolerStagingGate(failedRow), {
+    generatedAt: "x",
+    commit: null,
+    runUrl: null,
+    reportPath: "r.json",
+    problem: null,
+  });
+  assert.equal(failedRowReceipt.smokes.adjacentBreakthroughDeadEnd.pass, false);
+  assert.equal(failedRowReceipt.verdict, "FAIL");
+  assert.equal(failedRowReceipt.combinedGate.pass, false);
 });
 
 test("buildReceipt fails the verdict when the gate fails, the harness failed, or the report is unusable", () => {

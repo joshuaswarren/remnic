@@ -140,11 +140,15 @@ export function buildReceipt(report, gate, meta) {
 
   let adjacentBreakthroughDeadEnd;
   if (agentQuery) {
-    // With an agent query recorded, its tag counts are the decisive evidence;
-    // a check row cannot turn a zero-tag surface into a PASS knowledge smoke.
+    // With an agent query recorded, both the tag counts and the recorded check
+    // row must pass: a check row cannot turn a zero-tag surface into a PASS
+    // knowledge smoke, and a failed row cannot be masked by positive counts.
     const primary = checkEntry(report, BREAKTHROUGH_DEAD_END_CHECK);
     adjacentBreakthroughDeadEnd = {
-      pass: (agentQuery.breakthroughMembers ?? 0) > 0 && (agentQuery.deadEndMembers ?? 0) > 0,
+      pass:
+        (primary ? primary.passed === true : true) &&
+        (agentQuery.breakthroughMembers ?? 0) > 0 &&
+        (agentQuery.deadEndMembers ?? 0) > 0,
       source: primary ? primary.name : "agentQuery",
     };
   } else if (knowledgeCheck) {
