@@ -13,8 +13,9 @@ the packed kernel walks 4.4–4.9× fewer comparison steps than the replaced cod
 order and diversity report on all 1,320 measured queries. The saving is stable
 across the vocabulary sweep — the work ratio never exceeds 0.28 anywhere — and
 the deep dip in the sweep (0.28 at a 1,600-word vocabulary) disappears once
-words carry real text frequencies (0.17–0.22 at the dip's vocabularies;
-0.20–0.23 including the 16,000-word rows and real-text windows).
+words carry real text frequencies (0.21 and 0.17 at the 1,600-word rows, 0.22
+and 0.20 at the 6,400-word rows; 0.20–0.23 including the 16,000-word rows and
+real-text windows).
 
 ## Scope
 
@@ -52,7 +53,8 @@ on idle hardware, and memory-store snippets — see
 ## Method
 
 1. Build the corpus from a public-domain book: *Moby Dick* (Project Gutenberg
-   `pg2701.txt`, SHA-256 `b5e88b71a1cda068e9ab1d94344c9d932338ba6da1a66def97a1aecd9cfcc87`),
+   `pg2701.txt`, SHA-256
+   `b5e88b71a1cda068e9ab1d94344c9d932338ba6da1a66def97a1aecd9cfcc87d`),
    stripped to the book body, lowercased, and cut into letter/number runs exactly
    like the kernel's `normalizeTokens`, one word per line:
    219,410 words, 17,144 distinct.
@@ -125,25 +127,26 @@ Zipf — the corpus's real frequencies, top-V words:
 | 50 | 0.09 | 0.16 | 0.21 | 0.22 | 0.23 |
 | 140 | 0.06 | 0.11 | 0.17 | 0.20 | 0.20 |
 
-Windows — real text, whole-book vocabulary: **0.23** (50 words) and **0.20**
+Windows — real text, whole-book vocabulary: **0.23** (50 words) and **0.21**
 (140 words), from the table above.
 
 > **Honest negative result:** the sweep's worst case is manufactured by uniform
 > sampling. With even word draws the ratio peaks at 0.28 (50-word snippets,
 > 1,600-word vocabulary) and 0.26 (140-word snippets, 6,400-word vocabulary);
-> with real word frequencies the same rows sit at 0.17–0.22, and real text sits
-> at 0.21–0.23. A benchmark whose snippets share a mid-size vocabulary evenly
-> overstates how bad the packed kernel's worst case can get on text.
+> with real word frequencies those two rows sit at 0.21 and 0.20, and real text
+> sits at 0.21–0.23. A benchmark whose snippets share a mid-size vocabulary
+> evenly overstates how bad the packed kernel's worst case can get on text.
 
 ### Baseline fidelity and parity
 
 `check-baseline.mts` against the pre-#4223 kernel, same 1,320 queries:
 
 - `mmr baseline-check queries=1320 old-probes=84079769 baseline-probes=84079769 mismatches=0`
-- Per row, probe counts are equal to the digit — e.g. the real-text 140-word
-  row: `old-probes=5083930 baseline-probes=5083930 mismatches=0/60` — and every
-  query's order and diversity report match the packed kernel's (`identical=60/60`
-  on every one of the 22 rows).
+- Per row, the old kernel's probe counts equal `setBaseline`'s to the digit —
+  e.g. the real-text 140-word row: `old-probes=5083930 baseline-probes=5083930
+  mismatches=0/60`. This check compares the old kernel with `setBaseline` only;
+  the packed kernel's parity with `setBaseline` is the `identical=60/60` line
+  on every one of the 22 rows in [`receipts.log`](receipts.log).
 
 The packed kernel also kept the ranking honest: `head-moves` spans 332–511 per
 600 head positions across the 22 rows, so MMR reorders a third to most head

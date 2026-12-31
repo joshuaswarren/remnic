@@ -73,7 +73,7 @@ function countOldKernel(results: readonly Result[]) {
 }
 
 console.log(corpusReceipt());
-console.log(`mmr baseline-check commit=${BASE_COMMIT} baseline=setBaseline packed=reorderRecallResultsWithMmr`);
+console.log(`mmr baseline-check commit=${BASE_COMMIT} compared=old-kernel-vs-setBaseline`);
 
 let failures = 0;
 let queries = 0;
