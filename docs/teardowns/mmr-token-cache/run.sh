@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Reruns teardown #6 against the kernels at two pinned commits and fails unless the
+# Reruns teardown #9 against the kernels at two pinned commits and fails unless the
 # counts match receipts.log.
 #
-# Usage: ./docs/teardowns/mmr-packed-tokens/run.sh   (after pnpm install)
+# Usage: ./docs/teardowns/mmr-token-cache/run.sh   (after pnpm install)
 #          Counts go to stdout and repeat exactly. Everything else goes to stderr.
-#        ./docs/teardowns/mmr-packed-tokens/run.sh --time [snippets]
+#        ./docs/teardowns/mmr-token-cache/run.sh --time [snippets]
 #          Prints CPU times instead. They vary, so nothing checks them.
 set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
-HERE="docs/teardowns/mmr-packed-tokens"
+HERE="docs/teardowns/mmr-token-cache"
 KERNEL="packages/remnic-core/src/recall-mmr.ts"
 # The commit #4223 was merged onto, then #4223, each with the git blob hash of KERNEL.
 BEFORE_COMMIT="959b9839f719ed8f7884da891f2e447c4311206d"

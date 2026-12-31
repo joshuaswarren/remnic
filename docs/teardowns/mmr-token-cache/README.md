@@ -1,4 +1,4 @@
-# Teardown #6: at default settings, half of packed MMR's speedup came from caching
+# Teardown #9: at default settings, half of packed MMR's speedup came from caching
 
 > 2026-12-30 · [Teardown index](../../../teardowns/README.md) · Kernel added in [#4223](https://github.com/joshuaswarren/remnic/pull/4223)
 
@@ -153,7 +153,7 @@ From the repository root, with Node.js 22.13 or later:
 
 ```bash
 pnpm install --frozen-lockfile
-./docs/teardowns/mmr-packed-tokens/run.sh
+./docs/teardowns/mmr-token-cache/run.sh
 ```
 
 The script reads both kernels from git history and compares the counts with
@@ -166,7 +166,7 @@ CI runs it twice in a shallow clone, and once with the full history and no netwo
 To measure CPU time, which takes about four minutes:
 
 ```bash
-./docs/teardowns/mmr-packed-tokens/run.sh --time
+./docs/teardowns/mmr-token-cache/run.sh --time
 ```
 
 That times the numbered words, so expect the larger speedups listed under
@@ -176,10 +176,10 @@ time the original text, as the table does, download
 (277 MB, SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`), then:
 
 ```bash
-pack() { node --import tsx docs/teardowns/mmr-packed-tokens/pack-snippets.mts longmemeval_s_cleaned.json "$@"; }
+pack() { node --import tsx docs/teardowns/mmr-token-cache/pack-snippets.mts longmemeval_s_cleaned.json "$@"; }
 pack > snippets.txt
 pack --text > snippets.raw.txt
-./docs/teardowns/mmr-packed-tokens/run.sh --time "$PWD/snippets.raw.txt"
+./docs/teardowns/mmr-token-cache/run.sh --time "$PWD/snippets.raw.txt"
 ```
 
 `snippets.txt` should have the SHA-256

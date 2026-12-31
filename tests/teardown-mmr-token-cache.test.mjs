@@ -1,4 +1,4 @@
-// Runs docs/teardowns/mmr-packed-tokens/run.sh in a synthetic checkout whose `node`
+// Runs docs/teardowns/mmr-token-cache/run.sh in a synthetic checkout whose `node`
 // replays chosen bench output and whose `git` and `curl` serve chosen kernels. CI runs
 // the real script in the teardown-scripts workflow.
 
@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const TEARDOWN = "docs/teardowns/mmr-packed-tokens";
+const TEARDOWN = "docs/teardowns/mmr-token-cache";
 const PINNED = readFileSync(path.join(ROOT, TEARDOWN, "receipts.log"), "utf8");
 /** What bench.mts printed in the pinned run, without run.sh's framing. */
 const BENCH = PINNED.replace(/^\[receipt\] /gm, "").replace(/^kernels .*\n/, "");
@@ -25,7 +25,7 @@ const options = { skip: process.platform === "win32" ? "POSIX scripts" : false }
 
 /** `hasCommits: false` is a shallow clone. `blob` overrides the hash of both kernels. */
 function replay(t, { bench = BENCH, hasCommits = true, online = true, blob } = {}) {
-  const root = mkdtempSync(path.join(tmpdir(), "teardown-mmr-test-"));
+  const root = mkdtempSync(path.join(tmpdir(), "teardown-mmr-cache-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   cpSync(path.join(ROOT, TEARDOWN), path.join(root, TEARDOWN), { recursive: true });
   const executable = (file, body) => {
