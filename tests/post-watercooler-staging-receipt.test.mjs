@@ -129,6 +129,19 @@ async function runCli(t, { report, reportJson = null, runbook = null, extraArgs 
   return { result, dir, reportPath, runbookPath, summaryPath };
 }
 
+test("the CLI rejects valueless options before touching the runbook", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "watercooler-receipt-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const runbookPath = path.join(dir, "watercooler-discovery-runbook.md");
+  await writeFile(runbookPath, placeholderRunbook());
+  const result = spawnSync(process.execPath, [SCRIPT, path.join(dir, "g19-fuzzy-recall-latency.json"), "--runbook"], {
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /expected a value after --runbook/);
+  assert.equal(await readFile(runbookPath, "utf8"), placeholderRunbook(), "the default runbook was not touched");
+});
+
 test("parseReceiptArgs reads the report path, flags, and the step-summary default", () => {
   const previous = process.env.GITHUB_STEP_SUMMARY;
   try {
@@ -144,6 +157,13 @@ test("parseReceiptArgs reads the report path, flags, and the step-summary defaul
     assert.equal(parseReceiptArgs(["--runbook", "rb.md", "report.json"]).runbook, "rb.md");
     assert.match(parseReceiptArgs(["--wat"]).error, /unknown flag/);
     assert.match(parseReceiptArgs([]).error, /exactly one report path/);
+    // Value-taking options reject missing, empty, or option-like values.
+    assert.match(parseReceiptArgs(["report.json", "--runbook"]).error, /expected a value after --runbook/);
+    assert.match(parseReceiptArgs(["report.json", "--run-url", ""]).error, /expected a value after --run-url/);
+    assert.match(
+      parseReceiptArgs(["report.json", "--summary", "--run-url", "https://example.invalid/r/1"]).error,
+      /expected a value after --summary/
+    );
   } finally {
     if (previous === undefined) delete process.env.GITHUB_STEP_SUMMARY;
     else process.env.GITHUB_STEP_SUMMARY = previous;

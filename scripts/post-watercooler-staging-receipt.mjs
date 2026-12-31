@@ -65,12 +65,19 @@ export function parseReceiptArgs(argv) {
   const options = { runbook: DEFAULT_RUNBOOK, runUrl: null, summary: process.env.GITHUB_STEP_SUMMARY || null };
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (arg === "--runbook") {
-      options.runbook = args[++index];
-    } else if (arg === "--run-url") {
-      options.runUrl = args[++index] || null;
-    } else if (arg === "--summary") {
-      options.summary = args[++index] || null;
+    if (arg === "--runbook" || arg === "--run-url" || arg === "--summary") {
+      const value = args[index + 1];
+      if (value === undefined || value.length === 0 || value.startsWith("--")) {
+        return { error: `expected a value after ${arg}` };
+      }
+      if (arg === "--runbook") {
+        options.runbook = value;
+      } else if (arg === "--run-url") {
+        options.runUrl = value;
+      } else {
+        options.summary = value;
+      }
+      index += 1;
     } else if (arg.startsWith("--")) {
       return { error: `unknown flag ${arg}` };
     } else {
