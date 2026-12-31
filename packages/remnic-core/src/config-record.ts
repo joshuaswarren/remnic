@@ -1,4 +1,5 @@
-function isRecord(value: unknown): value is Record<string, unknown> {
+// oxlint-disable-next-line anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type -- this guard is the parse boundary.
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 

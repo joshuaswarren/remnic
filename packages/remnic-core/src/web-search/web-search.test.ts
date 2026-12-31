@@ -4,6 +4,7 @@ import test, { type TestContext } from "node:test";
 import { EngramMcpServer } from "../access-mcp.js";
 import type { EngramAccessService } from "../access-service.js";
 import { parseConfig } from "../config.js";
+import { WebSearchProvider } from "../enrichment/web-search-provider.js";
 import { initLogger } from "../logger.js";
 
 import { createExaBackend } from "./exa.js";
@@ -138,7 +139,10 @@ test("parseConfig defaults web search to Exa and rejects unknown providers", () 
   assert.deepEqual(parseConfig({}).webSearch, ON);
   assert.deepEqual(parseConfig({ webSearch: { enabled: "false" } }).webSearch, { enabled: false, provider: "exa" });
   assert.throws(() => parseConfig({ webSearch: { provider: "bing" } }), /webSearch\.provider must be one of: exa/);
+  assert.throws(() => parseConfig({ webSearch: { provider: "" } }), /webSearch\.provider must be one of: exa/);
   assert.throws(() => parseConfig({ webSearch: "exa" }), /webSearch must be an object/);
+  assert.throws(() => parseConfig({ webSearch: null }), /webSearch must be an object/);
+  assert.throws(() => parseConfig({ webSearch: ["exa"] }), /webSearch must be an object/);
 });
 
 async function callWebSearchTool(args: { query: string }) {
@@ -179,4 +183,45 @@ test("enrichment uses Exa when configured and keeps the local fallback otherwise
   setKey(t, undefined);
   assert.equal(createWebSearchSnippetFn(ON, local), local);
   assert.equal(createWebSearchSnippetFn(ON, undefined), undefined);
+});
+
+test("enrichment config parsing keeps its defaults after moving out of config.ts", () => {
+  const pick = (raw: { [key: string]: boolean | number | string }) => {
+    const { enrichmentEnabled, enrichmentAutoOnCreate, enrichmentMaxCandidatesPerEntity } = parseConfig(raw);
+    return [enrichmentEnabled, enrichmentAutoOnCreate, enrichmentMaxCandidatesPerEntity];
+  };
+  assert.deepEqual(pick({}), [false, false, 20]);
+  assert.deepEqual(
+    pick({ enrichmentEnabled: true, enrichmentAutoOnCreate: true, enrichmentMaxCandidatesPerEntity: 3.7 }),
+    [true, true, 3],
+  );
+  assert.deepEqual(pick({ enrichmentEnabled: "yes", enrichmentMaxCandidatesPerEntity: -5 }), [false, false, 0]);
+});
+
+test("the enrichment provider turns snippets into candidates and keeps source URLs", async () => {
+  const entity = { name: "Acme", type: "company", knownFacts: [], importanceLevel: "normal" } as const;
+  const queries: string[] = [];
+  const provider = new WebSearchProvider({
+    searchFn: async (query) => {
+      queries.push(query);
+      // Junk from an untyped searchFn is ignored, not fatal.
+      const junk = JSON.parse("[null, {}]");
+      return [" local hit ", { snippet: "web hit", url: "https://a.example" }, "  ", ...junk];
+    },
+  });
+
+  const candidates = await provider.enrich({ ...entity, knownFacts: [] });
+
+  assert.equal(await provider.isAvailable(), true);
+  assert.deepEqual(queries, ["Acme company"]);
+  assert.deepEqual(
+    candidates.map(({ text, sourceUrl }) => [text, sourceUrl]),
+    [
+      ["local hit", undefined],
+      ["web hit", "https://a.example"],
+    ],
+  );
+  const unconfigured = new WebSearchProvider();
+  assert.equal(await unconfigured.isAvailable(), false);
+  assert.deepEqual(await unconfigured.enrich({ ...entity, knownFacts: [] }), []);
 });

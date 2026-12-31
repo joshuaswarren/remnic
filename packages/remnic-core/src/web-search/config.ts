@@ -2,6 +2,7 @@
  * Config parsing for web search and the enrichment pipeline that consumes it,
  * kept out of the size-capped `config.ts`.
  */
+import { isRecord } from "../config-record.js";
 import { coerceBool } from "../connectors/coerce.js";
 import type { PluginConfig } from "../types.js";
 
@@ -16,13 +17,8 @@ export interface WebSearchConfig {
 
 // oxlint-disable-next-line anti-slop/no-unknown-parameters -- parses raw operator config.
 function parseWebSearchConfig(value: unknown): WebSearchConfig {
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- this is the config trust boundary.
-  if (value !== undefined && (typeof value !== "object" || value === null || Array.isArray(value))) {
-    throw new Error("webSearch must be an object");
-  }
-  // SAFETY: checked above to be absent or a non-array object.
-  // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
-  const raw = (value ?? {}) as Record<string, unknown>;
+  const raw = value === undefined ? {} : value;
+  if (!isRecord(raw)) throw new Error("webSearch must be an object");
   const provider = WEB_SEARCH_PROVIDERS.find((id) => id === (raw.provider ?? WEB_SEARCH_PROVIDERS[0]));
   if (!provider) throw new Error(`webSearch.provider must be one of: ${WEB_SEARCH_PROVIDERS.join(", ")}`);
   return { enabled: coerceBool(raw.enabled, "webSearch.enabled") ?? true, provider };
