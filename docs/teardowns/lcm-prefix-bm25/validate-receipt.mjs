@@ -1,0 +1,254 @@
+// Validates the pinned JSON receipt stub for teardown candidate #10
+// (docs/teardowns/lcm-prefix-bm25). The scaffold pins the harness, not results:
+// schema v1 with zero measured rows. The counting bench lands with the teardown
+// pull request and must satisfy this same structure (README "Before publishing").
+//
+// Usage:
+//   node docs/teardowns/lcm-prefix-bm25/validate-receipt.mjs [receipt.json ...]
+//   node docs/teardowns/lcm-prefix-bm25/validate-receipt.mjs --print-dependencies
+//
+// Exit 0 when every receipt named on the command line (default: the sibling
+// receipt.json) matches the schema. Failures print one `FAIL` line each and
+// exit 1. Nothing is measured and no benchmark runs here.
+
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+/** Bump when the receipt gains or changes fields; update README "Receipt schema" too. */
+export const RECEIPT_SCHEMA_VERSION = 1;
+
+export const TEARDOWN_SLUG = "lcm-prefix-bm25";
+
+/**
+ * The toolchain the teardown pins, exactly as the lockfile and the CI jobs use
+ * them. `--print-dependencies` is the single source of truth run.sh checks the
+ * environment against.
+ */
+export const REQUIRED_DEPENDENCIES = Object.freeze({
+  node: "22.13.0",
+  pnpm: "10.32.1",
+  "better-sqlite3": "12.11.1",
+});
+
+/** `status` is `empty-scaffold` until the bench recaptures measured rows. */
+export const RECEIPT_STATUSES = Object.freeze(["empty-scaffold", "measured"]);
+
+const TOP_LEVEL_KEYS = Object.freeze([
+  "schemaVersion",
+  "teardown",
+  "status",
+  "dependencies",
+  "fixedInputs",
+  "rows",
+]);
+
+const FIXED_INPUT_KEYS = Object.freeze([
+  "seed",
+  "corpusMessages",
+  "sessions",
+  "sessionScopes",
+  "queriesPerScope",
+  "topK",
+  "secondPassSeedHits",
+]);
+
+const ROW_KEYS = Object.freeze([
+  "sessionScope",
+  "archiveMatchRows",
+  "scopedMatchRows",
+  "sortRowsBefore",
+  "sortRowsAfter",
+  "identicalQueries",
+  "headMoves",
+  "queries",
+]);
+
+const isInt = (value) => Number.isSafeInteger(value) && value >= 0;
+
+/** Returns null when `value` is a non-negative integer, else why not. */
+function checkCount(value, label) {
+  return isInt(value) ? null : `${label} must be a non-negative integer, got ${JSON.stringify(value)}`;
+}
+
+/** Returns an array of problem strings; empty means the receipt is valid. */
+export function receiptProblems(receipt, rawText) {
+  const problems = [];
+  const push = (problem) => problems.push(problem);
+
+  const keys = Object.keys(receipt);
+  for (const key of TOP_LEVEL_KEYS) {
+    if (!keys.includes(key)) push(`missing key ${key}`);
+  }
+  for (const key of keys) {
+    if (!TOP_LEVEL_KEYS.includes(key)) push(`unexpected key ${key}`);
+  }
+  if (problems.length > 0) return problems;
+
+  if (receipt.schemaVersion !== RECEIPT_SCHEMA_VERSION) {
+    push(`schemaVersion must be ${RECEIPT_SCHEMA_VERSION}, got ${JSON.stringify(receipt.schemaVersion)}`);
+  }
+  if (receipt.teardown !== TEARDOWN_SLUG) {
+    push(`teardown must be ${JSON.stringify(TEARDOWN_SLUG)}, got ${JSON.stringify(receipt.teardown)}`);
+  }
+  if (!RECEIPT_STATUSES.includes(receipt.status)) {
+    push(`status must be one of ${RECEIPT_STATUSES.join(", ")}, got ${JSON.stringify(receipt.status)}`);
+  }
+
+  const dependencyKeys = Object.keys(REQUIRED_DEPENDENCIES);
+  const dependencyEntries = Object.entries(receipt.dependencies ?? {});
+  for (const [name, pin] of dependencyEntries) {
+    if (!dependencyKeys.includes(name)) push(`unexpected dependency ${name}`);
+    else if (pin !== REQUIRED_DEPENDENCIES[name]) {
+      push(`dependency ${name} must be pinned to ${REQUIRED_DEPENDENCIES[name]}, got ${JSON.stringify(pin)}`);
+    }
+  }
+  for (const name of dependencyKeys) {
+    if (!(name in (receipt.dependencies ?? {}))) push(`missing dependency ${name}`);
+  }
+
+  const inputKeys = Object.keys(receipt.fixedInputs ?? {});
+  for (const key of FIXED_INPUT_KEYS) {
+    if (!inputKeys.includes(key)) push(`fixedInputs missing key ${key}`);
+  }
+  for (const key of inputKeys) {
+    if (!FIXED_INPUT_KEYS.includes(key)) push(`fixedInputs unexpected key ${key}`);
+  }
+  if (inputKeys.length === FIXED_INPUT_KEYS.length) {
+    const { fixedInputs } = receipt;
+    for (const key of ["seed", "corpusMessages", "sessions", "queriesPerScope", "topK", "secondPassSeedHits"]) {
+      const problem = checkCount(fixedInputs[key], `fixedInputs.${key}`);
+      if (problem) push(problem);
+    }
+    if (fixedInputs.corpusMessages === 0) push("fixedInputs.corpusMessages must be at least 1");
+    if (fixedInputs.sessions === 0) push("fixedInputs.sessions must be at least 1");
+    if (fixedInputs.queriesPerScope === 0) push("fixedInputs.queriesPerScope must be at least 1");
+    if (fixedInputs.topK === 0) push("fixedInputs.topK must be at least 1");
+    const scopes = fixedInputs.sessionScopes;
+    if (!Array.isArray(scopes) || scopes.length === 0) {
+      push("fixedInputs.sessionScopes must be a non-empty array of session scopes");
+    } else {
+      if (new Set(scopes).size !== scopes.length) push("fixedInputs.sessionScopes must not repeat a scope");
+      if (scopes[0] !== "archive") push("fixedInputs.sessionScopes must start with the archive scope");
+      for (const scope of scopes) {
+        // A scope is the archive keyword or a session id drawn from the same
+        // alphabet the synthetic corpus uses: s- plus up to four hex digits.
+        if (scope !== "archive" && !/^s-[0-9a-f]{1,4}$/.test(scope)) {
+          push(`fixedInputs.sessionScopes entry ${JSON.stringify(scope)} is not the archive keyword or a session id or prefix`);
+        }
+      }
+    }
+  }
+
+  if (!Array.isArray(receipt.rows)) push("rows must be an array");
+  if (receipt.status === "empty-scaffold" && Array.isArray(receipt.rows) && receipt.rows.length > 0) {
+    push(`status empty-scaffold pins zero rows, got ${receipt.rows.length}`);
+  }
+  if (receipt.status === "measured" && Array.isArray(receipt.rows) && receipt.rows.length === 0) {
+    push("status measured requires at least one row");
+  }
+
+  if (Array.isArray(receipt.rows) && Array.isArray(receipt.fixedInputs?.sessionScopes)) {
+    const { sessionScopes, queriesPerScope, topK } = receipt.fixedInputs;
+    receipt.rows.forEach((row, index) => {
+      const label = `rows[${index}]`;
+      const rowKeys = Object.keys(row);
+      for (const key of ROW_KEYS) {
+        if (!rowKeys.includes(key)) push(`${label} missing key ${key}`);
+      }
+      for (const key of rowKeys) {
+        if (!ROW_KEYS.includes(key)) push(`${label} unexpected key ${key}`);
+      }
+      if (!rowKeys.every((key) => ROW_KEYS.includes(key))) return;
+      for (const key of ROW_KEYS.slice(1)) {
+        const problem = checkCount(row[key], `${label}.${key}`);
+        if (problem) push(problem);
+      }
+      const expectedScope = sessionScopes[index];
+      if (row.sessionScope !== expectedScope) {
+        push(`${label}.sessionScope must be ${JSON.stringify(expectedScope)}, got ${JSON.stringify(row.sessionScope)}`);
+      }
+      if (row.queries !== queriesPerScope) {
+        push(`${label}.queries must equal fixedInputs.queriesPerScope (${queriesPerScope}), got ${row.queries}`);
+      }
+      if (row.identicalQueries > row.queries) {
+        push(`${label}.identicalQueries must not exceed ${label}.queries`);
+      }
+      if (row.headMoves > row.queries * topK) {
+        push(`${label}.headMoves must not exceed queries * topK (${row.queries * topK})`);
+      }
+      if (row.sortRowsAfter > row.sortRowsBefore) {
+        push(`${label}.sortRowsAfter must not exceed ${label}.sortRowsBefore`);
+      }
+      if (row.scopedMatchRows > row.archiveMatchRows) {
+        push(`${label}.scopedMatchRows must not exceed ${label}.archiveMatchRows`);
+      }
+      if (row.sessionScope === "archive" && row.archiveMatchRows !== row.scopedMatchRows) {
+        push(`${label}: the archive scope filters nothing, so its match counts must be equal`);
+      }
+    });
+    if (receipt.rows.length > 0 && receipt.rows.length !== sessionScopes.length) {
+      push(`measured rows must cover every scope (${sessionScopes.length}), got ${receipt.rows.length}`);
+    }
+  }
+
+  // The receipt is byte-pinned, so it must also be canonically formatted: two
+  // space indent, one trailing newline, no other bytes.
+  if (rawText !== undefined) {
+    const canonical = `${JSON.stringify(receipt, null, 2)}\n`;
+    if (rawText !== canonical) {
+      push("file is not the canonical formatting: two-space indent, one trailing newline");
+    }
+  }
+
+  return problems;
+}
+
+/** Reads and validates one file. Returns null, or the problems found. */
+function validateFile(file) {
+  let raw;
+  try {
+    raw = readFileSync(file, "utf8");
+  } catch (error) {
+    return [`cannot read: ${error.message}`];
+  }
+  let receipt;
+  try {
+    receipt = JSON.parse(raw);
+  } catch (error) {
+    return [`invalid JSON: ${error.message}`];
+  }
+  // JSON.parse yields plain objects for `{...}` documents; anything else (an
+  // array, a scalar, null) is not a receipt.
+  const isPlainJsonObject = receipt !== null && !Array.isArray(receipt) && receipt.constructor === Object;
+  if (!isPlainJsonObject) {
+    return ["top level must be a JSON object"];
+  }
+  const problems = receiptProblems(receipt, raw);
+  return problems.length > 0 ? problems : null;
+}
+
+function main() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const args = process.argv.slice(2);
+
+  if (args.includes("--print-dependencies")) {
+    for (const [name, pin] of Object.entries(REQUIRED_DEPENDENCIES)) {
+      process.stdout.write(`${name}=${pin}\n`);
+    }
+    return;
+  }
+
+  const files = args.length > 0 ? args : [path.join(here, "receipt.json")];
+  let failed = false;
+  for (const file of files) {
+    const problems = validateFile(file);
+    if (problems === null) continue;
+    failed = true;
+    for (const problem of problems) process.stderr.write(`FAIL ${file}: ${problem}\n`);
+  }
+  if (failed) process.exit(1);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();

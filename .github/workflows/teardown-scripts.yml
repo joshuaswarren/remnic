@@ -78,6 +78,41 @@ jobs:
           fi
           offline ./docs/teardowns/hnsw-recall/run.sh
 
+  # Teardown #10 is a scaffold: no bench exists yet, so this job validates the
+  # pinned empty receipt only — structure against schema v1, the dependency
+  # pins, and the bytes. No `pnpm install`: the receipt job needs no
+  # dependencies, and the run-twice job already covers the with-dependencies
+  # environment. Nothing here executes a benchmark.
+  lcm-prefix-bm25-receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      REMNIC_TEARDOWN_REQUIRE_EXACT_NODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      - name: Validate the pinned receipt twice without installing dependencies
+        shell: bash
+        run: |
+          ./docs/teardowns/lcm-prefix-bm25/run.sh | tee "$RUNNER_TEMP/receipt-first.json"
+          ./docs/teardowns/lcm-prefix-bm25/run.sh | tee "$RUNNER_TEMP/receipt-second.json"
+          cmp "$RUNNER_TEMP/receipt-first.json" "$RUNNER_TEMP/receipt-second.json"
+      - name: The validator rejects a receipt that claims unmeasured rows
+        run: |
+          receipt="docs/teardowns/lcm-prefix-bm25/receipt.json"
+          node -e 'const fs=require("node:fs");const p=process.argv[1];const j=JSON.parse(fs.readFileSync(p,"utf8"));j.status="measured";fs.writeFileSync(p,JSON.stringify(j,null,2)+"\n");' "$receipt"
+          if node docs/teardowns/lcm-prefix-bm25/validate-receipt.mjs "$receipt"; then
+            echo "::error::the validator accepted a receipt with status measured and zero rows"
+            exit 1
+          fi
+          git checkout -- "$receipt"
+
   sparse-kv-dflash2-receipts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
