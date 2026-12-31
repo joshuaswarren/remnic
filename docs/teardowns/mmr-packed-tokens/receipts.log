@@ -1,10 +1,27 @@
-[receipt] mmr words=50 vocabulary=100 set-probes=689628 merge-steps=59319 mask-ands=59319 steps-per-probe=0.09 identical=20/20 head-moves=168/200
-[receipt] mmr words=50 vocabulary=400 set-probes=819477 merge-steps=150795 mask-ands=147009 steps-per-probe=0.18 identical=20/20 head-moves=165/200
-[receipt] mmr words=50 vocabulary=1600 set-probes=856004 merge-steps=237406 mask-ands=117403 steps-per-probe=0.28 identical=20/20 head-moves=150/200
-[receipt] mmr words=50 vocabulary=6400 set-probes=866496 merge-steps=154629 mask-ands=24238 steps-per-probe=0.18 identical=20/20 head-moves=137/200
-[receipt] mmr words=50 vocabulary=25600 set-probes=869205 merge-steps=77423 mask-ands=4591 steps-per-probe=0.09 identical=20/20 head-moves=123/200
-[receipt] mmr words=140 vocabulary=100 set-probes=1327146 merge-steps=67455 mask-ands=67455 steps-per-probe=0.05 identical=20/20 head-moves=170/200
-[receipt] mmr words=140 vocabulary=400 set-probes=2063133 merge-steps=197102 mask-ands=197102 steps-per-probe=0.10 identical=20/20 head-moves=165/200
-[receipt] mmr words=140 vocabulary=1600 set-probes=2334733 merge-steps=500416 mask-ands=447307 steps-per-probe=0.21 identical=20/20 head-moves=163/200
-[receipt] mmr words=140 vocabulary=6400 set-probes=2411060 merge-steps=617074 mask-ands=220393 steps-per-probe=0.26 identical=20/20 head-moves=143/200
-[receipt] mmr words=140 vocabulary=25600 set-probes=2429100 merge-steps=332996 mask-ands=36139 steps-per-probe=0.14 identical=20/20 head-moves=96/200
+[receipt] mmr-packed-tokens repro start
+[receipt] git HEAD: a8eb7f791
+[receipt] mmr corpus words=219421 distinct=17145 sha256=cb4422b1ea55a612eb8729fadd28f8d750db2443a1c320246ebfc698fa91e441
+[receipt] mmr words=50 sample=uniform vocabulary=100 seeds=3 set-probes=2073198 merge-steps=177358 mask-ands=177358 mask-slots=17736 steps-per-probe=0.09 identical=60/60 head-moves=505/600
+[receipt] mmr words=50 sample=uniform vocabulary=400 seeds=3 set-probes=2453971 merge-steps=454044 mask-ands=441708 mask-slots=50366 steps-per-probe=0.19 identical=60/60 head-moves=485/600
+[receipt] mmr words=50 sample=uniform vocabulary=1600 seeds=3 set-probes=2570835 merge-steps=713217 mask-ands=350357 mask-slots=71476 steps-per-probe=0.28 identical=60/60 head-moves=447/600
+[receipt] mmr words=50 sample=uniform vocabulary=6400 seeds=3 set-probes=2600817 merge-steps=466026 mask-ands=73627 mask-slots=40264 steps-per-probe=0.18 identical=60/60 head-moves=402/600
+[receipt] mmr words=50 sample=uniform vocabulary=25600 seeds=3 set-probes=2607157 merge-steps=236165 mask-ands=14260 mask-slots=20308 steps-per-probe=0.09 identical=60/60 head-moves=351/600
+[receipt] mmr words=50 sample=zipf vocabulary=100 seeds=3 set-probes=1597375 merge-steps=147151 mask-ands=147151 mask-slots=15210 steps-per-probe=0.09 identical=60/60 head-moves=508/600
+[receipt] mmr words=50 sample=zipf vocabulary=400 seeds=3 set-probes=1924097 merge-steps=317218 mask-ands=295253 mask-slots=35348 steps-per-probe=0.16 identical=60/60 head-moves=496/600
+[receipt] mmr words=50 sample=zipf vocabulary=1600 seeds=3 set-probes=2091428 merge-steps=436196 mask-ands=336801 mask-slots=46686 steps-per-probe=0.21 identical=60/60 head-moves=486/600
+[receipt] mmr words=50 sample=zipf vocabulary=6400 seeds=3 set-probes=2193847 merge-steps=490309 mask-ands=326829 mask-slots=49962 steps-per-probe=0.22 identical=60/60 head-moves=482/600
+[receipt] mmr words=50 sample=zipf vocabulary=16000 seeds=3 set-probes=2231967 merge-steps=510371 mask-ands=322732 mask-slots=51088 steps-per-probe=0.23 identical=60/60 head-moves=502/600
+[receipt] mmr words=50 sample=windows vocabulary=17145 seeds=3 set-probes=2146619 merge-steps=490585 mask-ands=299578 mask-slots=48380 steps-per-probe=0.23 identical=60/60 head-moves=483/600
+[receipt] mmr words=140 sample=uniform vocabulary=100 seeds=3 set-probes=3979643 merge-steps=202124 mask-ands=202124 mask-slots=18948 steps-per-probe=0.05 identical=60/60 head-moves=511/600
+[receipt] mmr words=140 sample=uniform vocabulary=400 seeds=3 set-probes=6178669 merge-steps=590738 mask-ands=590738 mask-slots=58898 steps-per-probe=0.10 identical=60/60 head-moves=486/600
+[receipt] mmr words=140 sample=uniform vocabulary=1600 seeds=3 set-probes=6999005 merge-steps=1499907 mask-ands=1339590 mask-slots=168624 steps-per-probe=0.21 identical=60/60 head-moves=459/600
+[receipt] mmr words=140 sample=uniform vocabulary=6400 seeds=3 set-probes=7228477 merge-steps=1856817 mask-ands=667170 mask-slots=175602 steps-per-probe=0.26 identical=60/60 head-moves=389/600
+[receipt] mmr words=140 sample=uniform vocabulary=25600 seeds=3 set-probes=7288010 merge-steps=1001554 mask-ands=109037 mask-slots=84134 steps-per-probe=0.14 identical=60/60 head-moves=332/600
+[receipt] mmr words=140 sample=zipf vocabulary=100 seeds=3 set-probes=2961973 merge-steps=178827 mask-ands=178827 mask-slots=17738 steps-per-probe=0.06 identical=60/60 head-moves=502/600
+[receipt] mmr words=140 sample=zipf vocabulary=400 seeds=3 set-probes=4193146 merge-steps=465728 mask-ands=460678 mask-slots=49986 steps-per-probe=0.11 identical=60/60 head-moves=504/600
+[receipt] mmr words=140 sample=zipf vocabulary=1600 seeds=3 set-probes=4868937 merge-steps=819027 mask-ands=698928 mask-slots=90266 steps-per-probe=0.17 identical=60/60 head-moves=481/600
+[receipt] mmr words=140 sample=zipf vocabulary=6400 seeds=3 set-probes=5320926 merge-steps=1042917 mask-ands=751164 mask-slots=109130 steps-per-probe=0.20 identical=60/60 head-moves=496/600
+[receipt] mmr words=140 sample=zipf vocabulary=16000 seeds=3 set-probes=5485143 merge-steps=1109938 mask-ands=747363 mask-slots=112836 steps-per-probe=0.20 identical=60/60 head-moves=475/600
+[receipt] mmr words=140 sample=windows vocabulary=17145 seeds=3 set-probes=5077665 merge-steps=1039746 mask-ands=664613 mask-slots=103606 steps-per-probe=0.20 identical=60/60 head-moves=489/600
+[receipt] mmr-packed-tokens repro complete
+[receipt] results match docs/teardowns/mmr-packed-tokens/receipts.log
