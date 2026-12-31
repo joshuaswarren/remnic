@@ -56,6 +56,14 @@ export async function runWebSearch(
 }
 
 /**
+ * Enrichment is opt-in for web lookups: with the flag off the web backend is
+ * pinned disabled so the pipeline keeps its (possibly local) fallback.
+ */
+export function enrichmentSnippetConfig(config: WebSearchConfig, flag: boolean): WebSearchConfig {
+  return flag ? config : { ...config, enabled: false };
+}
+
+/**
  * Snippet source for the enrichment pipeline's `web-search` provider: the
  * configured web search when usable, otherwise the caller's fallback.
  */

@@ -4,11 +4,13 @@ import test, { type TestContext } from "node:test";
 import { EngramMcpServer } from "../access-mcp.js";
 import type { EngramAccessService } from "../access-service.js";
 import { parseConfig } from "../config.js";
+import { EnrichmentProviderRegistry } from "../enrichment/provider-registry.js";
+import { runEnrichmentPipeline } from "../enrichment/pipeline.js";
 import { WebSearchProvider } from "../enrichment/web-search-provider.js";
 import { initLogger } from "../logger.js";
 
 import { createExaBackend } from "./exa.js";
-import { createWebSearchSnippetFn, runWebSearch } from "./index.js";
+import { createWebSearchSnippetFn, enrichmentSnippetConfig, runWebSearch } from "./index.js";
 
 const KEY = "exa-test-key-not-real";
 const ON = { enabled: true, provider: "exa" } as const;
@@ -195,17 +197,36 @@ test("enrichment gates Exa behind enrichmentWebSearchEnabled", async (t) => {
   setKey(t, KEY);
   const fetchMock = t.mock.method(globalThis, "fetch", json({ results: [{ url: "https://a.example", title: "A", highlights: ["from exa"] }] }));
   const local = async () => ["from local index"];
-  // Mirrors the CLI wiring: the flag off pins webSearch.enabled to false, so
-  // enrichment keeps the search-backend fallback even with a key set.
-  const snippetConfig = (flag: boolean) => (flag ? ON : { ...ON, enabled: false });
 
-  assert.equal(createWebSearchSnippetFn(snippetConfig(false), local), local);
+  assert.equal(createWebSearchSnippetFn(enrichmentSnippetConfig(ON, false), local), local);
   assert.equal(fetchMock.mock.callCount(), 0);
 
-  assert.deepEqual(await createWebSearchSnippetFn(snippetConfig(true), local)?.("Acme company"), [
+  assert.deepEqual(await createWebSearchSnippetFn(enrichmentSnippetConfig(ON, true), local)?.("Acme company"), [
     { snippet: "from exa", url: "https://a.example" },
   ]);
   assert.equal(fetchMock.mock.callCount(), 1);
+});
+
+test("a failed provider lookup is reported on the enrichment result", async () => {
+  const inputs = [{ name: "Acme", type: "company", knownFacts: [], importanceLevel: "normal" as const }];
+  const failing = {
+    id: "web-search",
+    costTier: "cheap" as const,
+    isAvailable: async () => true,
+    enrich: async () => {
+      throw new Error("exa down");
+    },
+  };
+  const registry = new EnrichmentProviderRegistry();
+  registry.register(failing);
+  const config = {
+    enabled: true,
+    providers: [{ id: "web-search", enabled: true, costTier: "cheap" as const }],
+    importanceThresholds: { critical: [], high: [], normal: ["web-search"], low: [] },
+  } as unknown as Parameters<typeof runEnrichmentPipeline>[2];
+  const results = await runEnrichmentPipeline(inputs, registry, config, { info() {}, warn() {}, error() {}, debug() {} });
+  assert.equal(results.length, 1);
+  assert.match(results[0]?.error ?? "", /exa down/);
 });
 
 test("enrichment config parsing keeps its defaults after moving out of config.ts", () => {

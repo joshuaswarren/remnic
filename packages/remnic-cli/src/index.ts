@@ -127,6 +127,7 @@ import {
   type MarketplaceInstallType,
   EnrichmentProviderRegistry,
   WebSearchProvider,
+  enrichmentSnippetConfig,
   createWebSearchSnippetFn,
   runEnrichmentPipeline,
   appendAuditEntry,
@@ -5452,7 +5453,7 @@ async function cmdEnrich(rest: string[]): Promise<void> {
           return results.map((r) => r.snippet);
         }
       : undefined;
-    const searchFn = createWebSearchSnippetFn(config.enrichmentWebSearchEnabled ? config.webSearch : { ...config.webSearch, enabled: false }, localSearchFn);
+    const searchFn = createWebSearchSnippetFn(enrichmentSnippetConfig(config.webSearch, config.enrichmentWebSearchEnabled), localSearchFn);
 
     const registry = new EnrichmentProviderRegistry();
     registry.register(new WebSearchProvider({ searchFn }));
@@ -5534,7 +5535,7 @@ async function cmdEnrich(rest: string[]): Promise<void> {
       }
     : undefined;
   // Live web search (Exa) when configured; the configured searchBackend otherwise.
-  const searchFn = createWebSearchSnippetFn(config.enrichmentWebSearchEnabled ? config.webSearch : { ...config.webSearch, enabled: false }, localSearchFn);
+  const searchFn = createWebSearchSnippetFn(enrichmentSnippetConfig(config.webSearch, config.enrichmentWebSearchEnabled), localSearchFn);
 
   const registry = new EnrichmentProviderRegistry();
   registry.register(new WebSearchProvider({ searchFn }));
@@ -5632,14 +5633,16 @@ async function cmdEnrich(rest: string[]): Promise<void> {
     }
   }
 
+  let providerFailures = 0;
   for (const result of results) {
-    console.log(
-      `  ${result.entityName} via ${result.provider}: ${result.candidatesAccepted} accepted, ${result.candidatesRejected} rejected (${result.elapsed}ms)`,
-    );
+    if (result.error) providerFailures++;
+    console.log(`  ${result.entityName} via ${result.provider}: ${result.candidatesAccepted} accepted, ${result.candidatesRejected} rejected (${result.elapsed}ms)${result.error ? ` — FAILED: ${result.error}` : ""}`);
   }
   if (totalPersisted > 0) {
     console.log(`\n  ${totalPersisted} candidate(s) persisted to memory store.`);
   }
+  // A failed provider must fail the run, not look like "nothing found".
+  if (providerFailures > 0) { console.error(`\n  ${providerFailures} provider lookup(s) failed.`); process.exitCode = 1; }
 }
 
 
