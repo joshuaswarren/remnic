@@ -206,8 +206,8 @@ The harness writes memories over HTTP using each repo's `cwd`, then restarts the
 It verifies adjacent-project discoveries against the staged files, namespace browse, and stored text.
 It then asks the seeded queries from every seeded repo scope. Each response must include verified adjacent-repo memories up to the per-pattern member cap, and the responses together must cover every seeded repo.
 It also asks 50 consecutive fuzzy recalls, each phrased differently at random. Every one must answer HTTP 200 with a discovery; their p50 and p95 round-trip latency must both be under 1,000 ms by default, and the slowest sample is gated on the same budget.
-The CI staging job writes the machine-readable result to `docs/verification/g19-fuzzy-recall-latency.json` and uploads it as the `g19-fuzzy-recall-latency-staging` artifact.
-The `staging-watercooler-latency-gate` job then recomputes p99 from the raw samples in that artifact. It fails when p99 is above 1,000 ms, when fewer than 50 usable samples were recorded, or when the report is missing, and it warns when p99 is above 900 ms.
+The CI staging job runs the live agent watercooler smoke, writes the machine-readable result to `docs/verification/g19-fuzzy-recall-latency.json`, and uploads it as the `g19-fuzzy-recall-latency-staging` artifact.
+The `staging-watercooler-latency-gate` job then validates that artifact: it fails if the live agent query did not return HTTP 200 with verified adjacent-repo records inside 1,000 ms, if no verified adjacent-repo discovery or scoped recall passed, if p99 across the 50 raw samples is above 1,000 ms, if fewer than 50 usable samples were recorded, or if the report is missing or marked failed, and it warns above 900 ms.
 One adjacent repo stores a breakthrough (`know_fact`) and another a dead end (`know_fail`); both must come back labelled, and the plain live agent query (no watercooler flag) must surface one of each — verified against the stored frontmatter tags through the memory endpoint — or the harness exits nonzero.
 
 Use `--repos 4` to test four repos.

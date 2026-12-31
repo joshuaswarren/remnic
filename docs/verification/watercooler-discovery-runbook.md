@@ -1,0 +1,141 @@
+# Runbook: verifying live cross-repo watercooler discovery (G19)
+
+This runbook verifies that live cross-repo watercooler discovery surfaces verified adjacent-repo records and stays under the 1,000 ms latency budget.
+
+Related references:
+
+- [Watercooler HTTP API contract](../api.md#watercooler)
+- [Staging CI workflow](../../.github/workflows/ci-staging.yml)
+- [Reference smoke receipt (2026-12-30)](./2026-12-30-watercooler-agent-smoke-receipt.md)
+
+## Prerequisites
+
+- Node.js 22.13.0 or newer and `pnpm` 10.x (pinned in root `package.json`).
+- Dependencies installed from the repository root (`pnpm install --frozen-lockfile`).
+- No external API key or running Remnic daemon is required for local staging mode. The smoke harness provisions an isolated staging server with the embedded Orama backend on an ephemeral loopback port.
+
+## 1. Execute the smoke script (local staging mode)
+
+Run the staging smoke harness from the repository root and write a machine-readable JSON report:
+
+```bash
+mkdir -p docs/verification
+pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json
+```
+
+If you invoke the script through `npm`, include `--` before harness flags:
+
+```bash
+npm run verify:watercooler-staging -- --report docs/verification/g19-fuzzy-recall-latency.json
+```
+
+What local mode runs:
+
+1. Provisions an isolated memory directory, generated bearer token, ephemeral loopback HTTP server, `namespacesEnabled: true`, `namespaceCatalogEnabled: true`, and `watercoolerRecallEnabled: true`.
+2. Creates three real local git repositories with distinct origins (`forge-api` as the home repo, `forge-web` seeded with a `know_fact` breakthrough, and `forge-docs` seeded with a `know_fail` dead end) and writes one shared failure-retry memory plus one unique-topic memory per repo through `POST /engram/v1/memories`.
+3. Reboots the staging server onto the seeded corpus with explicit `namespacePolicies` for the resolved project namespaces and completes `startupSearchSync`.
+4. Issues a plain live agent recall (`POST /engram/v1/recall` with query `"failing webhook deliveries under load"` and **no** `watercooler` flag) to verify the wired `watercoolerRecallEnabled` path.
+5. Runs one cold `watercooler: true` recall, 50 consecutive randomized fuzzy recalls for the latency profile, and a scoped-recall matrix across all seeded repo scopes and 3 seeded fuzzy queries.
+6. Verifies every surfaced member against its namespace's browse endpoint (`GET /engram/v1/memories`), full memory fetch (`GET /engram/v1/memories/:id`), at least 3 shared terms in the stored text, and on-disk file existence under the staged store.
+
+Useful optional flags:
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--report <path>` | unset | Write pretty-printed `WatercoolerStagingReport` JSON to `<path>` (parent directories created automatically). |
+| `--repos <n>` | `3` | Number of local seed git repos (integer `>= 3`). |
+| `--budget-ms <ms>` / `--latency-budget-ms <ms>` | `1000` | Per-query and percentile latency budget in milliseconds. |
+| `--query <text>` | `"failing webhook deliveries under load"` | Override the probe query. Custom queries skip `adjacent-knowledge-records` and repeat the custom query across the 50 latency samples. |
+| `--keep` | `false` | Retain the temporary staging directory on disk for post-run inspection. |
+
+## 2. Run the p99 latency gate
+
+Recompute nearest-rank p99 directly from the raw samples recorded in the JSON report (matching the `staging-watercooler-latency-gate` job in `.github/workflows/ci-staging.yml`):
+
+```bash
+node scripts/check-watercooler-latency.mjs docs/verification/g19-fuzzy-recall-latency.json
+```
+
+Expected passing output shape:
+
+```text
+watercooler latency gate: PASS - p99 <ms> ms over 50 samples (limit 1000 ms, minimum 50 samples)
+```
+
+Gate thresholds:
+
+- **Clean target:** `p99 <= 900 ms` (exits `0`, no warnings).
+- **Warning band:** `900 ms < p99 <= 1000 ms` (exits `0` with a `::warning::` line).
+- **Failure:** `p99 > 1000 ms`, fewer than 50 usable samples, non-consecutive sample indexes, or a missing/malformed report (exits `1`).
+
+## 3. Verification checklist
+
+Confirm every item before treating a run as passed:
+
+### Execution and exit status
+
+- [ ] `pnpm run verify:watercooler-staging --report <path>` exited `0`.
+- [ ] Final summary line prints `watercooler staging: PASS` and the JSON report has `"ok": true` and `"failures": []`.
+- [ ] All 12 local checks report `PASS`: `staging-provisioned`, `seeded-repos-stored`, `distinct-project-namespaces`, `server-restarted-on-corpus`, `search-index-warmed`, `watercooler-recall-ok`, `fuzzy-p50-p95-under-budget`, `agent-recall-adjacent-repo`, `scoped-adjacent-recall`, `adjacent-repo-discovery`, `adjacent-knowledge-records`, and `discovery-verified`.
+
+### Adjacent-repo records
+
+- [ ] `agent-recall-adjacent-repo` reports `PASS`: the plain flagless agent query returned HTTP 200 with at least one verified adjacent-repo member (`agentQuery.adjacentMembers >= 1`), `agentQuery.slugs` contains only non-home project keys, and every surfaced record carries a non-empty source repo slug (`member.project`).
+- [ ] `adjacent-repo-discovery` reports `PASS`: at least one verified pattern crosses the home repo boundary (`discoveries[].verified === true`).
+- [ ] `adjacent-knowledge-records` reports `PASS` (local default query): `forge-web` surfaces its `know_fact` record labelled `"Verified fact"` and `forge-docs` surfaces its `know_fail` record labelled `"Ruled out"`, with no swapped labels or labels on plain-fact repos.
+- [ ] `scoped-adjacent-recall` reports `PASS`: all 3 seeded repo scopes × 3 seeded queries meet the adjacent-repo member target, and `scopedRecall.foundAdjacentSlugs` includes all seeded repos (`forge-api`, `forge-docs`, `forge-web`).
+- [ ] `discovery-verified` reports `PASS`: every member in `discoveries[].members` has `"verified": true` and `"problems": []` (confirmed via browse, memory GET, `>= 3` shared terms, and local store file check).
+
+### Sub-1s latency
+
+- [ ] Plain live agent recall latency is under 1,000 ms (`agentQuery.ms < 1000` in the report JSON and `agent-recall-adjacent-repo` stdout line).
+- [ ] `fuzzy-p50-p95-under-budget` reports `PASS`: `50/50` consecutive fuzzy samples returned HTTP 200 with `discoveries > 0` and no `unavailable` field, and `latencyMs.p50`, `latencyMs.p95`, and `latencyMs.slowest` are all `< 1000` ms.
+- [ ] `node scripts/check-watercooler-latency.mjs <report.json>` exited `0` with `PASS`, `>= 50` consecutive usable samples, and `p99 <= 1000 ms`.
+
+### Evidence and privacy hygiene
+
+- [ ] If committing a run log or report under `docs/verification/`, verify no bearer tokens, API keys, hostnames, or raw user home paths are present (rewrite operator-home paths to `~`).
+- [ ] Do not leave temporary `--report` files untracked unless you are committing a sanitized verification receipt.
+
+## 4. Verifying a deployed staging server (external mode)
+
+To check a live staging deployment instead of provisioning a local server, supply `--url`, `--token`, and `--home-namespace`:
+
+```bash
+pnpm run verify:watercooler-staging \
+  --url https://staging-remnic.example.invalid \
+  --token "$REMNIC_STAGING_TOKEN" \
+  --home-namespace default-project-origin-<home-hash> \
+  --query "<query-answered-by-seeded-corpus>" \
+  --report /tmp/g19-external-staging-report.json
+
+node scripts/check-watercooler-latency.mjs /tmp/g19-external-staging-report.json
+```
+
+Requirements and differences in external mode:
+
+- **Transport:** `--url` requires HTTPS outside loopback (`http://` is accepted only for `localhost`, `127.*`, or `[::1]`) and rejects embedded credentials, query strings, or fragments.
+- **Token scope:** the bearer token must be permitted to call `recall`, `memory_search`, `memory_list`, and `memory_get`.
+- **Corpus:** external mode does not seed repositories or memories. Ensure the target server already holds multi-project memories that answer `--query` (default: `"failing webhook deliveries under load"`).
+- **Checks run:** `external-staging-target`, `no-flag-no-field` (expects a plain recall without `watercooler: true` to omit `watercooler` when global `watercoolerRecallEnabled` is off), `watercooler-recall-ok`, `fuzzy-p50-p95-under-budget`, `adjacent-repo-discovery`, and `discovery-verified` (remote disk check skipped). Local-only checks (`agent-recall-adjacent-repo`, `scoped-adjacent-recall`, `adjacent-knowledge-records`) are skipped.
+
+## 5. Optional: in-process operation-dispatch and isolation canary check
+
+To additionally verify the shared `recall` operation dispatch and confirm an unreadable project namespace never leaks into recall or watercooler discovery across 50 consecutive calls:
+
+```bash
+node --conditions=remnic-source --import tsx scripts/bench/cross-repo-watercooler-recall.ts
+```
+
+Confirm the output ends with `PASS  live cross-repo watercooler recall`, `50/50` adjacent-repo discoveries with source repo keys, `0/50` unreadable-namespace canary leaks, and `p99 < 1000ms`.
+
+## 6. Troubleshooting
+
+| Symptom | Likely cause | What to check |
+| --- | --- | --- |
+| `watercooler-recall-ok` fails with `watercooler.unavailable` | Caller token cannot call `memory_search` at `scope: "all"`, or cross-project search exceeded the 3 s cap. | Verify token permissions and namespace `readPrincipals` policies; check server logs for search timeouts. |
+| `search-index-warmed` fails or discoveries are empty right after seeding | Boot-time namespace discovery cached the pre-seed namespace list. | Confirm the server restarted onto the seeded corpus before `startupSearchSync` ran (handled automatically in local mode). |
+| `agent-recall-adjacent-repo` fails with no `watercooler` field | `watercoolerRecallEnabled` is not enabled on the server. | Confirm `watercoolerRecallEnabled: true` in config when testing the wired live agent path. |
+| `adjacent-knowledge-records` fails | Seeded `know_fact` / `know_fail` labels missing, swapped, or emitted on a plain fact. | Re-run with `--keep` and inspect the seeded markdown files under the staged `memory/namespaces/` directory. |
+| `fuzzy-p50-p95-under-budget` or `check-watercooler-latency.mjs` fails on latency | One or more of the 50 samples exceeded 1,000 ms (at 50 samples, nearest-rank p99 equals the slowest sample) or returned `discoveries: 0`. | Inspect `latencyMs.samples` in the `--report` JSON to see which phrasing spiked or missed, and check host CPU contention. |
+| `no-flag-no-field` fails in external mode | Target server has `watercoolerRecallEnabled: true` enabled globally. | Expected on deployments wired for automatic watercooler recall; the opt-out assertion targets servers using per-call `watercooler: true`. |
