@@ -99,13 +99,7 @@ export type CodexCompactionFlushMode = "signal" | "heuristic" | "auto";
 export type DreamingNarrativePromptStyle = "reflective" | "diary" | "analytical";
 export type HeartbeatDetectionMode = "runtime-signal" | "heuristic" | "auto";
 export type ActiveRecallQueryMode = "message" | "recent" | "full";
-export type ActiveRecallPromptStyle =
-  | "balanced"
-  | "strict"
-  | "contextual"
-  | "recall-heavy"
-  | "precision-heavy"
-  | "preference-only";
+export type ActiveRecallPromptStyle = "balanced" | "strict" | "contextual" | "recall-heavy" | "precision-heavy" | "preference-only";
 export type ActiveRecallThinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "adaptive";
 export type ActiveRecallChatType = "direct" | "group" | "channel";
 export type ActiveRecallModelFallbackPolicy = "default-remote" | "resolved-only";

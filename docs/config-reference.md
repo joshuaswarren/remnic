@@ -1752,6 +1752,7 @@ retain the guarantee.
 |---------|---------|-------------|
 | `enrichmentEnabled` | `false` | Enable external entity enrichment pipeline |
 | `enrichmentAutoOnCreate` | `false` | Auto-enrich newly created entities |
+| `enrichmentWebSearchEnabled` | `false` | Let enrichment use live web search (Exa) for entity lookups |
 | `enrichmentMaxCandidatesPerEntity` | `20` | Max enrichment candidates per entity per run |
 
 ## Binary Lifecycle (issue #367)
@@ -2645,6 +2646,7 @@ value matches the shipped default.
 | `taxonomyAutoGenResolver` | `true` | `true` |
 | `enrichmentEnabled` | `false` | `false` |
 | `enrichmentAutoOnCreate` | `false` | `false` |
+| `enrichmentWebSearchEnabled` | `false` | `false` |
 | `enrichmentMaxCandidatesPerEntity` | `20` | `20` |
 | `binaryLifecycleEnabled` | `false` | `false` |
 | `binaryLifecycleGracePeriodDays` | `7` | `7` |
