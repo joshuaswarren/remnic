@@ -45,7 +45,7 @@ Useful optional flags:
 | `--report <path>` | unset | Write pretty-printed `WatercoolerStagingReport` JSON to `<path>` (parent directories created automatically). |
 | `--repos <n>` | `3` | Number of local seed git repos (integer `>= 3`). |
 | `--budget-ms <ms>` / `--latency-budget-ms <ms>` | `1000` | Per-query and percentile latency budget in milliseconds. |
-| `--query <text>` | `"failing webhook deliveries under load"` | Override the probe query. Custom queries skip `adjacent-knowledge-records` and repeat the custom query across the 50 latency samples. |
+| `--query <text>` | `"failing webhook deliveries under load"` | Override the probe query. Custom queries skip `adjacent-knowledge-records` and `agent-recall-breakthrough-dead-end` (the seeded knowledge records answer only the default probe; the knowledge counts still appear in `agentQuery`) and repeat the custom query across the 50 latency samples. |
 | `--keep` | `false` | Retain the temporary staging directory on disk for post-run inspection. |
 
 ## 2. Run the p99 latency gate

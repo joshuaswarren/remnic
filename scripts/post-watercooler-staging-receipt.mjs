@@ -99,17 +99,26 @@ function checkEntry(report, name) {
   return entries.find((entry) => entry && entry.name === name) ?? null;
 }
 
+function integerOrNull(value) {
+  return Number.isInteger(value) ? value : null;
+}
+
+function textList(value) {
+  return Array.isArray(value) ? value.filter((item) => item !== null && item !== undefined && item.constructor === String) : [];
+}
+
+/** The report is untrusted input: keep only well-typed agent-query fields so the evaluator and the markdown never coerce an arbitrary value. */
 function smokeFromAgentQuery(agentQuery) {
   if (!isPlainObject(agentQuery)) return null;
   return {
-    status: agentQuery.status,
+    status: integerOrNull(agentQuery.status),
     ms: Number.isFinite(agentQuery.ms) ? agentQuery.ms : null,
-    adjacentMembers: agentQuery.adjacentMembers,
-    slugs: Array.isArray(agentQuery.slugs) ? [...agentQuery.slugs] : [],
-    breakthroughMembers: agentQuery.breakthroughMembers,
-    deadEndMembers: agentQuery.deadEndMembers,
-    breakthroughSlugs: Array.isArray(agentQuery.breakthroughSlugs) ? [...agentQuery.breakthroughSlugs] : [],
-    deadEndSlugs: Array.isArray(agentQuery.deadEndSlugs) ? [...agentQuery.deadEndSlugs] : [],
+    adjacentMembers: integerOrNull(agentQuery.adjacentMembers),
+    slugs: textList(agentQuery.slugs),
+    breakthroughMembers: integerOrNull(agentQuery.breakthroughMembers),
+    deadEndMembers: integerOrNull(agentQuery.deadEndMembers),
+    breakthroughSlugs: textList(agentQuery.breakthroughSlugs),
+    deadEndSlugs: textList(agentQuery.deadEndSlugs),
   };
 }
 
@@ -123,13 +132,16 @@ export function buildReceipt(report, gate, meta) {
   const agentCheck = checkEntry(report, LIVE_AGENT_CHECK);
 
   let adjacentBreakthroughDeadEnd;
-  if (knowledgeCheck) {
-    adjacentBreakthroughDeadEnd = { pass: knowledgeCheck.passed === true, source: knowledgeCheck.name };
-  } else if (agentQuery) {
+  if (agentQuery) {
+    // With an agent query recorded, its tag counts are the decisive evidence;
+    // a check row cannot turn a zero-tag surface into a PASS knowledge smoke.
+    const primary = checkEntry(report, BREAKTHROUGH_DEAD_END_CHECK);
     adjacentBreakthroughDeadEnd = {
       pass: (agentQuery.breakthroughMembers ?? 0) > 0 && (agentQuery.deadEndMembers ?? 0) > 0,
-      source: "agentQuery",
+      source: primary ? primary.name : "agentQuery",
     };
+  } else if (knowledgeCheck) {
+    adjacentBreakthroughDeadEnd = { pass: knowledgeCheck.passed === true, source: knowledgeCheck.name };
   } else {
     adjacentBreakthroughDeadEnd = { pass: null, source: "unavailable" };
   }
@@ -141,13 +153,17 @@ export function buildReceipt(report, gate, meta) {
   }
 
   let liveAgentWatercooler;
-  if (agentCheck) {
-    liveAgentWatercooler = { pass: agentCheck.passed === true, source: agentCheck.name };
-  } else if (agentQuery) {
+  if (agentQuery) {
     liveAgentWatercooler = {
-      pass: agentQuery.status === 200 && (agentQuery.adjacentMembers ?? 0) >= 1 && agentQuery.ms !== null,
-      source: "agentQuery",
+      pass:
+        (agentCheck ? agentCheck.passed === true : true) &&
+        agentQuery.status === 200 &&
+        (agentQuery.adjacentMembers ?? 0) >= 1 &&
+        agentQuery.ms !== null,
+      source: agentCheck ? agentCheck.name : "agentQuery",
     };
+  } else if (agentCheck) {
+    liveAgentWatercooler = { pass: agentCheck.passed === true, source: agentCheck.name };
   } else {
     liveAgentWatercooler = { pass: null, source: "unavailable" };
   }
@@ -158,10 +174,27 @@ export function buildReceipt(report, gate, meta) {
     liveAgentWatercooler.slugs = agentQuery.slugs;
   }
 
-  const failures = usable ? [...gate.failures] : [meta.problem];
+  // The combined verdict covers both smokes, not only the gate: a report whose
+  // recorded knowledge evidence is missing or failed gets a FAIL receipt even
+  // when the shared evaluator passes it, so a PASS receipt never shows a FAIL row.
+  const smokeFailures = [];
+  if (adjacentBreakthroughDeadEnd.pass !== true) {
+    smokeFailures.push(
+      adjacentBreakthroughDeadEnd.pass === null
+        ? "the adjacent breakthrough/dead-end smoke is not recorded in the report; the combined verdict requires it"
+        : "the adjacent breakthrough/dead-end smoke did not pass in the report"
+    );
+  }
+  if (liveAgentWatercooler.pass !== true) {
+    smokeFailures.push(
+      liveAgentWatercooler.pass === null
+        ? "the live agent watercooler smoke is not recorded in the report; the combined verdict requires it"
+        : "the live agent watercooler smoke did not pass in the report"
+    );
+  }
+  const failures = usable ? [...gate.failures, ...smokeFailures] : [meta.problem];
   const warnings = usable ? [...gate.warnings] : [];
-  const pass = usable && harnessOk && gate.ok;
-  // The gate already fails a report marked ok=false, so the verdict follows the gate alone.
+  const pass = usable && harnessOk && gate.ok && smokeFailures.length === 0;
 
   const checks = usable && Array.isArray(report.checks) ? report.checks : [];
   return {
@@ -181,7 +214,7 @@ export function buildReceipt(report, gate, meta) {
       limitMs: P99_LIMIT_MS,
       targetMs: P99_TARGET_MS,
     },
-    combinedGate: { pass: usable && gate.ok, harnessOk, failures, warnings },
+    combinedGate: { pass, harnessOk, failures, warnings },
   };
 }
 
@@ -211,7 +244,7 @@ export function renderReceiptMarkdown(receipt) {
           : "no `know_fail` dead-end record surfaced",
       ].join("; ")
     : null;
-  const liveDetail = live.pass !== null && live.status !== undefined
+  const liveDetail = live.pass !== null && Number.isInteger(live.status)
     ? `HTTP ${live.status}${live.ms !== null && live.ms !== undefined ? ` in ${Number(live.ms).toFixed(1)} ms` : ""}${(live.adjacentMembers ?? 0) > 0 ? `, ${live.adjacentMembers} verified adjacent-repo member(s)${live.slugs?.length ? ` (${live.slugs.join(", ")})` : ""}` : ", no verified adjacent-repo member"}`
     : null;
   const p99Text = latencyGate.p99Ms === null ? "n/a" : `${latencyGate.p99Ms.toFixed(1)} ms`;
@@ -274,15 +307,23 @@ export function upsertRunbookReceipt(runbookText, receiptMarkdown) {
 
 export async function postReceipt({ reportPath, runbook = DEFAULT_RUNBOOK, runUrl = null, summary = null }) {
   const { report, problem } = await readStagingReport(reportPath);
-  const gate = report
-    ? evaluateWatercoolerStagingGate(report)
-    : {
-        ok: false,
-        smoke: { ok: false, agentQueryMs: null, adjacentMembers: 0, adjacentSlugs: [], verifiedDiscoveries: 0, failures: [], warnings: [] },
-        latency: { ok: false, recorded: 0, p99Ms: null, failures: [], warnings: [] },
-        failures: [],
-        warnings: [],
-      };
+  // A parseable report can still make the evaluator throw (e.g. a status field
+  // that is an object); that must become a FAIL receipt, not a missing one.
+  const failedGate = (failures) => ({
+    ok: false,
+    smoke: { ok: false, agentQueryMs: null, adjacentMembers: 0, adjacentSlugs: [], verifiedDiscoveries: 0, failures: [], warnings: [] },
+    latency: { ok: false, recorded: 0, p99Ms: null, failures: [], warnings: [] },
+    failures,
+    warnings: [],
+  });
+  let gate = failedGate([]);
+  if (report) {
+    try {
+      gate = evaluateWatercoolerStagingGate(report);
+    } catch (error) {
+      gate = failedGate([`the report could not be evaluated (${error.message})`]);
+    }
+  }
   const receipt = buildReceipt(report, gate, {
     generatedAt: new Date().toISOString(),
     commit: process.env.GITHUB_SHA || null,
@@ -320,6 +361,7 @@ function main() {
     console.error(
       `usage: node scripts/post-watercooler-staging-receipt.mjs <report.json> [--runbook <path>] [--run-url <url>] [--summary <path>]\nerror: ${parsed.error}`
     );
+    process.exitCode = 1;
     return 1;
   }
   postReceipt(parsed)

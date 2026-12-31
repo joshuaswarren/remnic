@@ -1246,22 +1246,28 @@ export async function runWatercoolerStagingVerification(
             : "; every surfaced record carries its source repo slug and record id",
         ].join("")
       );
-      log.record(
-        "agent-recall-breakthrough-dead-end",
-        knowledge.breakthroughMembers > 0 && knowledge.deadEndMembers > 0,
-        [
-          `plain agent query surfaced ${knowledge.breakthroughMembers} breakthrough record(s) tagged ${BREAKTHROUGH_KNOWLEDGE_TAG}`,
-          knowledge.breakthroughSlugs.length > 0 ? ` from ${knowledge.breakthroughSlugs.join(", ")}` : "",
-          ` and ${knowledge.deadEndMembers} dead-end record(s) tagged ${DEAD_END_KNOWLEDGE_TAG}`,
-          knowledge.deadEndSlugs.length > 0 ? ` from ${knowledge.deadEndSlugs.join(", ")}` : "",
-          knowledge.unreadableMembers > 0
-            ? `; ${knowledge.unreadableMembers} adjacent record(s) could not be read back`
-            : "",
-          knowledge.conflictingMembers > 0
-            ? `; ${knowledge.conflictingMembers} adjacent record(s) carried both knowledge tags`
-            : "",
-        ].join("")
-      );
+      // The seeded knowledge records are guaranteed to answer only the default
+      // probe; a custom --query can legitimately surface adjacent members that
+      // carry neither knowledge tag, so only the default probe binds both kinds.
+      // Custom queries still report the knowledge counts in agentQuery.
+      if (options.query === STAGE.query) {
+        log.record(
+          "agent-recall-breakthrough-dead-end",
+          knowledge.breakthroughMembers > 0 && knowledge.deadEndMembers > 0,
+          [
+            `plain agent query surfaced ${knowledge.breakthroughMembers} breakthrough record(s) tagged ${BREAKTHROUGH_KNOWLEDGE_TAG}`,
+            knowledge.breakthroughSlugs.length > 0 ? ` from ${knowledge.breakthroughSlugs.join(", ")}` : "",
+            ` and ${knowledge.deadEndMembers} dead-end record(s) tagged ${DEAD_END_KNOWLEDGE_TAG}`,
+            knowledge.deadEndSlugs.length > 0 ? ` from ${knowledge.deadEndSlugs.join(", ")}` : "",
+            knowledge.unreadableMembers > 0
+              ? `; ${knowledge.unreadableMembers} adjacent record(s) could not be read back`
+              : "",
+            knowledge.conflictingMembers > 0
+              ? `; ${knowledge.conflictingMembers} adjacent record(s) carried both knowledge tags`
+              : "",
+          ].join("")
+        );
+      }
     }
     let scopedRecall: ScopedAdjacentRecallResult | undefined;
     if (!external) {

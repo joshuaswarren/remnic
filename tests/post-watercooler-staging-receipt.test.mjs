@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -201,6 +202,22 @@ test("buildReceipt falls back to the agentQuery fields when the checks array is 
   assert.equal(receipt.verdict, "PASS");
 });
 
+test("buildReceipt fails the verdict when the recorded knowledge evidence is missing or failed despite a passing gate", () => {
+  // An older or inconsistent report: gate-clean shape, but the knowledge smoke surfaced neither tag.
+  const stale = cleanReport({
+    agentQuery: { ...cleanReport().agentQuery, breakthroughMembers: 0, breakthroughSlugs: [], deadEndMembers: 0, deadEndSlugs: [] },
+    checks: cleanReport().checks.filter((check) => check.name !== "agent-recall-breakthrough-dead-end"),
+  });
+  const receipt = buildReceipt(stale, evaluateWatercoolerStagingGate(stale), { generatedAt: "x", commit: null, runUrl: null, reportPath: "r.json", problem: null });
+  assert.equal(receipt.verdict, "FAIL", "a PASS receipt must never show a FAIL knowledge row");
+  assert.equal(receipt.combinedGate.pass, false);
+  assert.match(receipt.combinedGate.failures.join("\n"), /breakthrough\/dead-end smoke did not pass/);
+
+  const staleAgentless = cleanReport({ agentQuery: undefined, checks: cleanReport().checks.filter((check) => check.name !== "agent-recall-adjacent-repo" && check.name !== "agent-recall-breakthrough-dead-end") });
+  const agentless = buildReceipt(staleAgentless, evaluateWatercoolerStagingGate(staleAgentless), { generatedAt: "x", commit: null, runUrl: null, reportPath: "r.json", problem: null });
+  assert.equal(agentless.verdict, "FAIL");
+});
+
 test("buildReceipt fails the verdict when the gate fails, the harness failed, or the report is unusable", () => {
   const slow = cleanReport();
   slow.latencyMs.samples = [...latencySamples(49), { index: 50, query: "q", status: 200, ms: 1001, discoveries: 1 }];
@@ -338,6 +355,26 @@ test("postReceipt posts a FAIL receipt when the harness itself failed", async (t
   assert.match(runbook, /agent-recall-breakthrough-dead-end/);
 });
 
+test("postReceipt posts a FAIL receipt when the report parses but the evaluator throws", async (t) => {
+  const hostile = cleanReport({ agentQuery: { ...cleanReport().agentQuery, status: { toString: 0 } } });
+  const { result, runbookPath, dir } = await runCli(t, { report: hostile, runbook: placeholderRunbook() });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /watercooler staging receipt: FAIL/);
+  assert.match(await readFile(runbookPath, "utf8"), /— FAIL\*\*/);
+  const receipt = JSON.parse(await readFile(path.join(dir, "g19-watercooler-staging-receipt.json"), "utf8"));
+  assert.match(receipt.combinedGate.failures.join("\n"), /could not be evaluated/);
+});
+
+test("the CLI exits nonzero on usage errors even though no receipt is posted", async (t) => {
+  const { result, dir } = await runCli(t, { report: cleanReport(), runbook: placeholderRunbook(), extraArgs: ["--wat"] });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /usage:.*unknown flag --wat/s);
+  const missing = spawnSync(process.execPath, [SCRIPT], { encoding: "utf8" });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /expected exactly one report path/);
+  assert.ok(!existsSync(path.join(dir, "g19-watercooler-staging-receipt.json")), "no receipt for a usage error");
+});
+
 test("postReceipt posts a FAIL receipt for a missing or malformed report and still updates the runbook", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "watercooler-receipt-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -360,7 +397,9 @@ test("the committed runbook carries the receipt markers so the CI step can repla
   assert.match(runbook, /## 7\. Staging CI receipt/);
   assert.equal(runbook.match(new RegExp(RECEIPT_MARKER_START, "g")).length, 1);
   assert.equal(runbook.match(new RegExp(RECEIPT_MARKER_END, "g")).length, 1);
-  assert.match(runbook, /_Placeholder — the `ci\/staging` job replaces this block/);
+  // The block content is replaceable (a posted local receipt is valid too); only the markers must hold.
+  const block = runbook.split(RECEIPT_MARKER_START)[1].split(RECEIPT_MARKER_END)[0];
+  assert.match(block.trim(), /\S/, "the marker block is non-empty so the poster has a body to replace");
 });
 
 test("one staging workflow step runs both smokes and posts the combined receipt to the runbook", async () => {

@@ -258,6 +258,12 @@ test("deployed staging verifies browsed discoveries and rejects failed fuzzy sam
   assert.deepEqual(custom.failures, []);
   assert.ok(queries.length > FUZZY_SAMPLE_COUNT, "the cold recall plus every fuzzy sample");
   assert.deepEqual(new Set(queries), new Set(["custom corpus topic"]));
+  // Only the default probe binds the seeded knowledge tags; a custom query cannot fail on them.
+  assert.equal(
+    custom.checks.some((check) => check.name === "agent-recall-breakthrough-dead-end"),
+    false,
+    "custom queries skip the agent-query knowledge binding"
+  );
 });
 
 test("summarizeAgentKnowledgeTags counts stored breakthrough and dead-end tags on verified adjacent records", async () => {
