@@ -6,6 +6,7 @@ import type { EngramAccessService } from "../access-service.js";
 import { parseConfig } from "../config.js";
 import { EnrichmentProviderRegistry } from "../enrichment/provider-registry.js";
 import { runEnrichmentPipeline } from "../enrichment/pipeline.js";
+import { defaultEnrichmentPipelineConfig } from "../enrichment/types.js";
 import { WebSearchProvider } from "../enrichment/web-search-provider.js";
 import { initLogger } from "../logger.js";
 
@@ -220,10 +221,11 @@ test("a failed provider lookup is reported on the enrichment result", async () =
   const registry = new EnrichmentProviderRegistry();
   registry.register(failing);
   const config = {
+    ...defaultEnrichmentPipelineConfig(),
     enabled: true,
     providers: [{ id: "web-search", enabled: true, costTier: "cheap" as const }],
     importanceThresholds: { critical: [], high: [], normal: ["web-search"], low: [] },
-  } as unknown as Parameters<typeof runEnrichmentPipeline>[2];
+  };
   const results = await runEnrichmentPipeline(inputs, registry, config, { info() {}, warn() {}, error() {}, debug() {} });
   assert.equal(results.length, 1);
   assert.match(results[0]?.error ?? "", /exa down/);
