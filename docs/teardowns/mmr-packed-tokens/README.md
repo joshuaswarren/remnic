@@ -9,11 +9,12 @@
 Recall's MMR pass once compared every pair of snippets by probing one token set
 per word; #4223 stores each snippet as 32-bit masks instead. On real book text,
 the packed kernel walks 4.4–4.9× fewer comparison steps than the replaced code
-(1,530,331 merge steps against 7,224,284 set probes) and produces the exact same
+(1,535,924 merge steps against 7,231,865 set probes) and produces the exact same
 order and diversity report on all 1,320 measured queries. The saving is stable
 across the vocabulary sweep — the work ratio never exceeds 0.28 anywhere — and
 the deep dip in the sweep (0.28 at a 1,600-word vocabulary) disappears once
-words carry real text frequencies (0.21–0.23).
+words carry real text frequencies (0.17–0.22 at the dip's vocabularies;
+0.20–0.23 including the 16,000-word rows and real-text windows).
 
 ## Scope
 
@@ -54,14 +55,14 @@ on idle hardware, and memory-store snippets — see
    `pg2701.txt`, SHA-256 `b5e88b71a1cda068e9ab1d94344c9d932338ba6da1a66def97a1aecd9cfcc87`),
    stripped to the book body, lowercased, and cut into letter/number runs exactly
    like the kernel's `normalizeTokens`, one word per line:
-   219,421 words, 17,145 distinct.
+   219,410 words, 17,144 distinct.
 2. Cut snippets three ways, each at the two snippet lengths #4223 measured
    (50 and 140 words):
    - **uniform** — even draws from 100/400/1,600/6,400/25,600 distinct names.
      Vocabulary size is the only variable.
    - **zipf** — draws weighted by the corpus's real word frequencies, restricted
      to its 100/400/1,600/6,400/16,000 most frequent words. Same knob, real skew.
-   - **windows** — actual consecutive windows of the book, 17,145-word
+   - **windows** — actual consecutive windows of the book, 17,144-word
      vocabulary, real collocations and repeats.
 3. For each of the 22 rows, run 3 seeds × 20 queries of 40 candidates (the
    default MMR window) through two implementations: the packed production
@@ -93,15 +94,17 @@ not receipts — they go to stderr and are not pinned.
 
 | Words per snippet | Set probes | Merge steps | Ratio | Mask ANDs | Packed slots | Identical | Head moved |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 50 | 2,146,619 | 490,585 | 0.23 | 299,578 | 48,380 | 60/60 | 483/600 |
-| 140 | 5,077,665 | 1,039,746 | 0.20 | 664,613 | 103,606 | 60/60 | 489/600 |
+| 50 | 2,147,935 | 488,888 | 0.23 | 298,484 | 48,216 | 60/60 | 482/600 |
+| 140 | 5,083,930 | 1,047,036 | 0.21 | 671,681 | 104,426 | 60/60 | 472/600 |
 
 Arithmetic behind the 140-word row: MMR over 40 candidates compares 780 pairs
 per query, the diversity report 90 more, so 52,200 pairs per row — about 97
-probes per pair (5,077,665 ÷ 52,200) against about 20 merge steps
-(1,039,746 ÷ 52,200). Those probed tokens pack into about 21.6 mask words per
-snippet (103,606 slots ÷ 2 ÷ 2,400 snippets), because one mask word covers 32
-tokens.
+probes per pair (5,083,930 ÷ 52,200) against about 20 merge steps
+(1,047,036 ÷ 52,200). The packed side holds about 21.8 mask words per snippet
+(104,426 slots ÷ 2 ÷ 2,400 snippets). That is not 140 tokens packed 32 to a
+word: the kernel numbers tokens across the whole pass, so each snippet stores
+one entry for every 32-token bucket its roughly 97 distinct words touch, and
+first-encounter numbering scatters them over about 22 buckets.
 
 ### Fixed-budget ablation
 
@@ -128,23 +131,24 @@ Windows — real text, whole-book vocabulary: **0.23** (50 words) and **0.20**
 > **Honest negative result:** the sweep's worst case is manufactured by uniform
 > sampling. With even word draws the ratio peaks at 0.28 (50-word snippets,
 > 1,600-word vocabulary) and 0.26 (140-word snippets, 6,400-word vocabulary);
-> with real word frequencies the peak flattens to 0.21–0.23, and real text sits
-> at 0.20–0.23. A benchmark whose snippets share a mid-size vocabulary evenly
+> with real word frequencies the same rows sit at 0.17–0.22, and real text sits
+> at 0.21–0.23. A benchmark whose snippets share a mid-size vocabulary evenly
 > overstates how bad the packed kernel's worst case can get on text.
 
 ### Baseline fidelity and parity
 
 `check-baseline.mts` against the pre-#4223 kernel, same 1,320 queries:
 
-- `mmr baseline-check queries=1320 old-probes=84072905 baseline-probes=84072905 mismatches=0`
+- `mmr baseline-check queries=1320 old-probes=84079769 baseline-probes=84079769 mismatches=0`
 - Per row, probe counts are equal to the digit — e.g. the real-text 140-word
-  row: `old-probes=5077665 baseline-probes=5077665 mismatches=0/60` — and every
+  row: `old-probes=5083930 baseline-probes=5083930 mismatches=0/60` — and every
   query's order and diversity report match the packed kernel's (`identical=60/60`
   on every one of the 22 rows).
 
-The packed kernel also kept the ranking honest: `head-moves` is 483–511 per
-600 head positions on every row, so MMR reorders most head slots, and the
-packed and set implementations still agree exactly about which ones.
+The packed kernel also kept the ranking honest: `head-moves` spans 332–511 per
+600 head positions across the 22 rows, so MMR reorders a third to most head
+slots, and the packed and set implementations still agree exactly about which
+ones.
 
 ## honest_negative_results
 
@@ -152,10 +156,11 @@ packed and set implementations still agree exactly about which ones.
    does more work than a hash probe (index compare, popcount, two reads), and
    both implementations pay tokenization while the packed one also pays mask
    building. On the one shared machine that produced this page, the real-text
-   rows timed between 1.19× and 1.69× faster across runs — every run below the
-   1.87× that #4223 reported, but noisy enough that this teardown pins only the
-   counts. #4223's own ABBA timing on its synthetic inputs is neither reproduced
-   nor contradicted here.
+   rows timed between 1.19× and 1.69× faster across four runs (two corpus
+   revisions; the run behind the current receipts: 1.38× and 1.47×) — every run
+   below the 1.87× that #4223 reported, but noisy enough that this teardown
+   pins only the counts. #4223's own ABBA timing on its synthetic inputs is
+   neither reproduced nor contradicted here.
 2. **Real memory snippets were not run.** The corpus is one public-domain
    novel; real recall snippets mix languages, code, titles, and near-duplicate
    documents from many sources. The windows rows model one source's text

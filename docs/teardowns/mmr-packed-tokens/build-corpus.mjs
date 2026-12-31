@@ -18,8 +18,15 @@ if (start === -1 || end === -1 || end <= start) {
   console.error("no Project Gutenberg START/END markers found; is this a raw ebook file?");
   process.exit(1);
 }
+// Slice from the line AFTER the START marker: the marker itself is boilerplate,
+// not book text.
+const bodyStart = raw.indexOf("\n", start);
+if (bodyStart === -1) {
+  console.error("the START marker line has no following newline");
+  process.exit(1);
+}
 
-const body = raw.slice(start, end);
+const body = raw.slice(bodyStart + 1, end);
 const words = body.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 process.stdout.write(words.join("\n") + "\n");
 console.error(`kept ${words.length} words from ${body.length} characters of book text`);
