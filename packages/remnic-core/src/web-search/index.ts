@@ -14,8 +14,8 @@ export { createExaBackend } from "./exa.js";
 export type { WebSearchBackend, WebSearchOptions, WebSearchResult } from "./types.js";
 
 const BACKENDS = {
-  exa: { apiKeyEnv: "EXA_API_KEY", create: createExaBackend },
-} satisfies Record<WebSearchProviderId, { apiKeyEnv: string; create: (apiKey: string) => WebSearchBackend }>;
+  exa: { envName: "EXA_API_KEY", create: createExaBackend },
+} satisfies Record<WebSearchProviderId, { envName: string; create: (apiKey: string) => WebSearchBackend }>;
 
 export type WebSearchResponse =
   | { status: "ok"; provider: string; results: WebSearchResult[] }
@@ -28,10 +28,10 @@ type ResolvedBackend = { backend: WebSearchBackend } | { disabled: string };
 
 function resolveBackend(config: WebSearchConfig): ResolvedBackend {
   if (!config.enabled) return { disabled: "web search disabled: webSearch.enabled is false" };
-  const { apiKeyEnv, create } = BACKENDS[config.provider];
-  const apiKey = readEnvVar(apiKeyEnv)?.trim();
+  const { envName, create } = BACKENDS[config.provider];
+  const apiKey = readEnvVar(envName)?.trim();
   if (apiKey) return { backend: create(apiKey) };
-  const disabled = `web search disabled: set ${apiKeyEnv}`;
+  const disabled = `web search disabled: set ${envName}`;
   if (!missingKeyLogged) {
     missingKeyLogged = true;
     log.info(disabled);

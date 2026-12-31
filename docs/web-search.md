@@ -29,13 +29,15 @@ Both settings shown are the defaults.
 - **Enrichment.** With `enrichmentEnabled: true`, `remnic enrich` looks each
   entity up with Exa. Accepted snippets are stored as memories and their source
   URLs are written to the enrichment audit log. Without web search, enrichment
-  keeps using the local search index.
+  uses the configured `searchBackend`, which may be remote.
 
 ## Privacy
 
 Queries leave your machine and go to Exa. For enrichment the query is the entity
 name and type, which can include names of people. Set `webSearch.enabled` to
-`false` to keep enrichment local even when `EXA_API_KEY` is set for other tools.
+`false` to stop Exa lookups even when `EXA_API_KEY` is set for other tools.
+Enrichment then queries the configured `searchBackend`, so it stays on your
+machine only if that backend is local.
 
 Web results are untrusted content. Review what enrichment stored with
 `remnic enrich audit`.

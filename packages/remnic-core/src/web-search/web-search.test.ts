@@ -171,7 +171,7 @@ test("the MCP web_search tool returns Exa results, and the disabled message with
   assert.match(JSON.stringify(await callWebSearchTool({ query: "   " })), /"isError":true/);
 });
 
-test("enrichment uses Exa when configured and keeps the local fallback otherwise", async (t) => {
+test("enrichment uses Exa when configured and keeps the search-backend fallback otherwise", async (t) => {
   const local = async () => ["from local index"];
   t.mock.method(globalThis, "fetch", json({ results: [{ url: "https://a.example", title: "A", highlights: ["from exa"] }] }));
 

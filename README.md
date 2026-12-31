@@ -458,7 +458,7 @@ Config gates, lint finding codes, and the full category-to-type mapping: [docs/o
 
 ## Web search with Exa
 
-Remnic's default web search provider is [Exa](https://exa.ai). Set a key in the environment of the Remnic server process:
+Remnic's default web search provider is [Exa](https://exa.ai). Set a key in the environment of each process that runs Remnic: the MCP server or daemon, and the shell where you run `remnic enrich`:
 
 ```bash
 export EXA_API_KEY=your-exa-key

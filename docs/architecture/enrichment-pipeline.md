@@ -55,8 +55,9 @@ Add these to your Remnic config:
 ```
 
 The CLI's `web-search` provider uses [live web search](../web-search.md) (Exa)
-when `EXA_API_KEY` is set and `webSearch.enabled` is true. Otherwise it searches
-the local index.
+when `EXA_API_KEY` is set and `webSearch.enabled` is true. Otherwise it uses the
+configured `searchBackend`, which may be remote. If that backend is unavailable,
+the provider is skipped.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
