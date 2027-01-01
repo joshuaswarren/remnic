@@ -5,6 +5,7 @@ import type { GraphEdge } from "./graph.js";
 interface LinkList {
   rows: GraphEdge[];
   peerAt: number[];
+  index?: { nextRow: number; byLabel: Map<string, Map<string, number>> };
 }
 
 interface AdjacencyState {
@@ -80,6 +81,32 @@ function linksOf(undirected: Map<string, LinkList>, node: string): LinkList {
   return links;
 }
 
+const linkLabel = (edge: GraphEdge): string => `${edge.type}:${edge.label}`;
+
+function linkPosition(links: LinkList, row: GraphEdge): number {
+  const { rows } = links;
+  if (rows.length < 32) {
+    return rows.findIndex(
+      (kept) => kept.to === row.to && kept.type === row.type && kept.label === row.label,
+    );
+  }
+
+  // Only index a hub when the other end is also dense. Replacements never change a link's key.
+  links.index ??= { nextRow: 0, byLabel: new Map() };
+  const { index } = links;
+  for (; index.nextRow < rows.length; index.nextRow += 1) {
+    const kept = rows[index.nextRow]!;
+    const key = linkLabel(kept);
+    let targets = index.byLabel.get(key);
+    if (!targets) {
+      targets = new Map();
+      index.byLabel.set(key, targets);
+    }
+    if (!targets.has(kept.to)) targets.set(kept.to, index.nextRow);
+  }
+  return index.byLabel.get(linkLabel(row))?.get(row.to) ?? -1;
+}
+
 /** Add an undirected link, or let a stronger row of a known link take its place at both ends. */
 function foldUndirected({ undirected, stale }: AdjacencyState, edge: GraphEdge): void {
   const reversed = { ...edge, from: edge.to, to: edge.from };
@@ -88,9 +115,7 @@ function foldUndirected({ undirected, stale }: AdjacencyState, edge: GraphEdge):
   // Both ends hold the link, so search the shorter list: one end is often a hub.
   const [searched, row, other, otherRow] =
     near.rows.length <= far.rows.length ? [near, edge, far, reversed] : [far, reversed, near, edge];
-  const at = searched.rows.findIndex(
-    (kept) => kept.to === row.to && kept.type === row.type && kept.label === row.label,
-  );
+  const at = linkPosition(searched, row);
   if (at === -1) {
     const nearAt = near.rows.push(edge) - 1;
     const farAt = far.rows.push(reversed) - 1;
