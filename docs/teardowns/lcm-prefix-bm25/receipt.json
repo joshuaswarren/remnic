@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 2,
+  "teardown": "lcm-prefix-bm25",
+  "status": "measured",
+  "dependencies": {
+    "node": "22.13.0",
+    "pnpm": "10.32.1",
+    "better-sqlite3": "12.11.1"
+  },
+  "fixedInputs": {
+    "seed": 20261230,
+    "corpusMessages": 32768,
+    "sessions": 256,
+    "sessionScopes": [
+      "archive",
+      "s-0",
+      "s-3",
+      "s-00",
+      "s-a7"
+    ],
+    "queriesPerScope": 20,
+    "topK": 10,
+    "secondPassSeedHits": 4
+  },
+  "rows": [
+    {
+      "sessionScope": "archive",
+      "archiveMatchRows": 93722,
+      "scopedMatchRows": 93722,
+      "candidateRowsBeforeUpperBound": 145830,
+      "candidateRowsAfterUpperBound": 145830,
+      "identicalQueries": 20,
+      "headMoves": 0,
+      "queries": 20
+    },
+    {
+      "sessionScope": "s-0",
+      "archiveMatchRows": 93722,
+      "scopedMatchRows": 5828,
+      "candidateRowsBeforeUpperBound": 145625,
+      "candidateRowsAfterUpperBound": 9040,
+      "identicalQueries": 20,
+      "headMoves": 0,
+      "queries": 20
+    },
+    {
+      "sessionScope": "s-3",
+      "archiveMatchRows": 93722,
+      "scopedMatchRows": 5887,
+      "candidateRowsBeforeUpperBound": 145326,
+      "candidateRowsAfterUpperBound": 9216,
+      "identicalQueries": 20,
+      "headMoves": 0,
+      "queries": 20
+    },
+    {
+      "sessionScope": "s-00",
+      "archiveMatchRows": 93722,
+      "scopedMatchRows": 364,
+      "candidateRowsBeforeUpperBound": 145384,
+      "candidateRowsAfterUpperBound": 615,
+      "identicalQueries": 20,
+      "headMoves": 0,
+      "queries": 20
+    },
+    {
+      "sessionScope": "s-a7",
+      "archiveMatchRows": 93722,
+      "scopedMatchRows": 368,
+      "candidateRowsBeforeUpperBound": 686,
+      "candidateRowsAfterUpperBound": 686,
+      "identicalQueries": 20,
+      "headMoves": 0,
+      "queries": 20
+    }
+  ]
+}

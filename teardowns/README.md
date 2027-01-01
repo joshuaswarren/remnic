@@ -52,6 +52,10 @@ different stdout the second time. Check locally with `node scripts/check-teardow
 From the repository root, run `uvx --from mkdocs==1.6.1 mkdocs serve`.
 Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
+## Next candidates
+
+Teardown #10: [does the scoped LCM search stop ranking archive-wide hits?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/lcm-prefix-bm25/README.md), scaffolded with a pinned measured JSON receipt.
+
 ## Index
 
 | # | Date | Teardown | Repro script |
