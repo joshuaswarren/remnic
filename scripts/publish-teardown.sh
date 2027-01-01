@@ -284,12 +284,12 @@ while IFS= read -r target; do
     continue
   fi
   case "$target" in
-    .|..|../*|*/../*|*.md)
+    .|..|./*|../*|*/../*|*.md)
       # Shared files: already committed ones stay as they are.
       resolved="$(realpath -- "teardowns/$target")"
       if [[ "$resolved" != "$(pwd -P)"/* ]]; then
         errors+=("linked file is outside the repository: teardowns/$target")
-      elif ! git ls-files --error-unmatch -- "$resolved" >/dev/null 2>&1; then
+      elif ! git cat-file -e "HEAD:${resolved#"$(pwd -P)"/}" 2>/dev/null; then
         evidence+=("$resolved")
       fi
       ;;

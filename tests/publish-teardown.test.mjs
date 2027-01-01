@@ -103,14 +103,17 @@ test("adds linked files outside teardowns/ only when they are not committed", op
   git(root, "add", "docs");
   git(root, "commit", "-qm", "shared");
   git(root, "push", "-q", "origin", "main");
-  const links = "[a](../docs/shared.txt) [b](../docs/new.txt) [c](./notes.md)";
+  const links = "[a](../docs/shared.txt) [b](../docs/new.txt) [c](./notes.md) [d](../docs/staged.txt)";
   write(root, { ...teardown(1, "demo", links), "docs/new.txt": "new\n", "teardowns/notes.md": "new\n" });
-  write(root, { "docs/shared.txt": "unrelated edit\n" });
+  write(root, { "docs/shared.txt": "unrelated edit\n", "docs/staged.txt": "staged, not committed\n" });
+  git(root, "add", "docs/staged.txt");
 
   const { status, output } = publish(root, 1, "demo");
   assert.equal(status, 0, output);
   const pushed = pushedFiles(remote, "teardown/1-demo");
-  assert.ok(pushed.includes("docs/new.txt") && pushed.includes("teardowns/notes.md"), pushed.join("\n"));
+  for (const file of ["docs/new.txt", "docs/staged.txt", "teardowns/notes.md"]) {
+    assert.ok(pushed.includes(file), `${file} missing from:\n${pushed.join("\n")}`);
+  }
   assert.equal(git(remote, "show", "teardown/1-demo:docs/shared.txt"), "committed");
 });
 
@@ -123,10 +126,12 @@ test("refuses a link that leaves the repository", options, (t) => {
   assert.match(output, /linked file is outside the repository/);
 });
 
-test("a bare dot link never stages unrelated files", options, (t) => {
-  for (const [link, status] of [["..", 1], [".", 0]]) {
+test("a dot link never stages unrelated files", options, (t) => {
+  for (const [link, status] of [["..", 1], [".", 0], ["././TEMPLATE.md", 0], ["././shared.log", 0]]) {
     const { remote, root } = setup(t);
-    write(root, { ...teardown(1, "demo", `[dir](${link})`), "private.txt": "x\n", "teardowns/draft.txt": "x\n" });
+    const unrelated = { "private.txt": "x\n", "teardowns/draft.txt": "x\n" };
+    const linked = { "teardowns/TEMPLATE.md": "x\n", "teardowns/shared.log": "x\n" };
+    write(root, { ...teardown(1, "demo", `[dir](${link})`), ...unrelated, ...linked });
     const run = publish(root, 1, "demo");
     assert.equal(run.status, status, run.output);
     if (status) continue;
