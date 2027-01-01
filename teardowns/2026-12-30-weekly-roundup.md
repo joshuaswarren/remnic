@@ -48,6 +48,8 @@ The local run evicted half of a 512-token prefix and ran roughly twice as slow a
 used two prompts on one machine, with different hardware from the CI runs, so the distance
 from 2.886x down to 0.484x does not measure what eviction costs. All runs were CPU only.
 
-To reproduce it, run `./docs/teardowns/sparse-kv-dflash2/run.py`.
+To check the saved receipts, run `./docs/teardowns/sparse-kv-dflash2/run.py`. It does not run
+the model. For a fresh local run, follow the `--live` steps in
+[the teardown](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/README.md#reproduce).
 
 Has a drafting model ever paid for itself for you on a CPU? Send me the receipts.
