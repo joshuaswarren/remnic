@@ -56,6 +56,10 @@ Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
 Teardown #10: [does the scoped LCM search stop ranking archive-wide hits?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/lcm-prefix-bm25/README.md), scaffolded with a pinned measured JSON receipt.
 
+Teardown #11: [does the dense-link index cut endpoint reads in the graph-recall adjacency build?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/graph-dense-links/README.md), scaffolded with a pinned empty JSON receipt stub whose `reproduce` mode fails cleanly until a receipt is pinned.
+
+Teardown #12: [does entity resolution do less alias work because aliases are prepared once, or because a token index skips entities?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/entity-prepared-aliases/README.md), scaffolded with a pinned empty JSON receipt stub and a bench that already runs.
+
 ## Weekly roundups
 
 - [2026-12-30](./2026-12-30-weekly-roundup.md): graph-recall PageRank, and sparse KV reuse with DFlash2
@@ -70,3 +74,4 @@ Teardown #10: [does the scoped LCM search stop ranking archive-wide hits?](https
 | 4 | 2026-12-30 | [Sparse KV reuse and DFlash2 on Gemma 4](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/README.md) | [`docs/teardowns/sparse-kv-dflash2/run.py`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/run.py) |
 | 5 | 2026-12-30 | [Remnic's HNSW index lost 4 of 4,800 top-8 results](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/hnsw-recall/README.md) | [`docs/teardowns/hnsw-recall/run.sh`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/hnsw-recall/run.sh) |
 | 6 | 2026-12-30 | [Packed MMR token masks walk 4.4–4.9× fewer compare steps than the token sets they replaced](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-packed-tokens/README.md) | [`docs/teardowns/mmr-packed-tokens/run.sh`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-packed-tokens/run.sh) |
+| 9 | 2026-12-30 | [At default settings, half of packed MMR's speedup came from caching](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-token-cache/README.md) | [`docs/teardowns/mmr-token-cache/run.sh`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-token-cache/run.sh) |

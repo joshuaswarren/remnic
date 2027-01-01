@@ -4,8 +4,10 @@
 # line pins its sha256.
 #
 # Usage: ./docs/teardowns/mmr-packed-tokens/run.sh   (after pnpm install)
-#   Counts go to stdout and repeat exactly. Timings and host details go to stderr.
+#   Counts go to stdout and repeat exactly. Host details go to stderr.
 #   Redirecting stdout to receipts.log recaptures the pin.
+#   --time measures CPU time instead and prints a verdict. It needs git history,
+#   varies between runs, and is not checked against a pin; timings.log has three runs.
 set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
@@ -27,9 +29,19 @@ bench() {
   while IFS= read -r line; do receipt "$line"; done <<<"$out"
 }
 
-commit="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 [ -x node_modules/.bin/tsx ] || fail "tsx is not installed; run pnpm install"
 receipt "node: $(node --version), $(uname -sm)" >&2
+
+case "${1:-}" in
+  "") ;;
+  --time)
+    timed="$(node --import tsx "$HERE/time.mts")" || fail "time.mts failed"
+    while IFS= read -r line; do receipt "$line"; done <<<"$timed"
+    exit 0
+    ;;
+  *) fail "unknown argument: $1" ;;
+esac
 
 run="$(
   receipt "mmr-packed-tokens repro start"

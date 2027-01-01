@@ -1,6 +1,6 @@
 # Weekly teardown roundup: 2026-12-30
 
-Here are two raw-receipt teardowns from December 30. One covered a rewrite that trimmed the
+Here are two teardowns from December 30. One covered a rewrite that trimmed the
 work and left every result unchanged. The other found that a prompt cache made Gemma 4 quicker,
 while stacking the drafting model on top dragged decoding below stock.
 
@@ -22,8 +22,8 @@ labels, so an exact match proves nothing about whether either version surfaced t
 memories. The timings cover graph expansion alone, not a full recall run.
 
 You can reproduce it with `./teardowns/graph-recall-pagerank/run.sh`. That script runs
-`scripts/repro-teardown-3-graph-pagerank.sh` and checks the output against the pinned
-receipts.
+`scripts/repro-teardown-3-graph-pagerank.sh` and checks the output against the saved
+results.
 
 ## The cache, not the drafts, earned the speedup
 
@@ -48,8 +48,8 @@ The local run evicted half of a 512-token prefix and ran roughly twice as slow a
 used two prompts on one machine, with different hardware from the CI runs, so the distance
 from 2.886x down to 0.484x does not measure what eviction costs. All runs were CPU only.
 
-To check the saved receipts, run `./docs/teardowns/sparse-kv-dflash2/run.py`. It does not run
+To check the saved results, run `./docs/teardowns/sparse-kv-dflash2/run.py`. It does not run
 the model. For a fresh local run, follow the `--live` steps in
 [the teardown](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/README.md#reproduce).
 
-Has a drafting model ever paid for itself for you on a CPU? Send me the receipts.
+Has a drafting model ever paid for itself for you on a CPU? Send me your numbers.

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "teardown": "entity-prepared-aliases",
+  "status": "empty-scaffold",
+  "commit": null,
+  "hardware": null,
+  "verdict": null,
+  "dependencies": {
+    "node": "22.13.0",
+    "tsx": "4.23.0"
+  },
+  "fixedInputs": {
+    "entityCounts": [
+      300,
+      1200,
+      4800
+    ],
+    "extraAliasesPerEntity": 4,
+    "turns": 8,
+    "turnTexts": [
+      "ascii",
+      "accented"
+    ]
+  },
+  "rows": []
+}
