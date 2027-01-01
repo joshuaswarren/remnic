@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import {
   BREAKTHROUGH_KNOWLEDGE_TAG,
@@ -180,7 +183,13 @@ test("deployed staging requires HTTPS outside loopback", () => {
 
 test("deployed staging verifies browsed discoveries and rejects failed fuzzy samples", async (t) => {
   const stored = { id: "0", path: "/memories/0.md", content: LESSON };
+  const tags = new Map([
+    ["project-payments", BREAKTHROUGH_KNOWLEDGE_TAG],
+    ["project-checkout", DEAD_END_KNOWLEDGE_TAG],
+    ["project-home", DEAD_END_KNOWLEDGE_TAG],
+  ]);
   let patterns = [pattern("project-payments", "project-checkout")];
+  let plainPatterns = patterns.slice();
   let flagged = 0;
   let failWarm = false;
   const queries = [];
@@ -192,8 +201,10 @@ test("deployed staging verifies browsed discoveries and rejects failed fuzzy sam
       let body = "";
       for await (const chunk of request) body += chunk;
       const parsed = JSON.parse(body);
-      if (!parsed.watercooler) response.end(JSON.stringify({ latencyMs: 1 }));
-      else if (queries.push(parsed.query) && ++flagged > 1 && failWarm) {
+      if (!parsed.watercooler) {
+        assert.equal(parsed.watercooler, undefined, "the live probe must omit the opt-in flag");
+        response.end(JSON.stringify(plainPatterns.length ? { watercooler: { patterns: plainPatterns } } : {}));
+      } else if (queries.push(parsed.query) && ++flagged > 1 && failWarm) {
         response.statusCode = 503;
         response.end(JSON.stringify({ error: "unavailable" }));
       } else response.end(JSON.stringify({ watercooler: { patterns } }));
@@ -201,7 +212,9 @@ test("deployed staging verifies browsed discoveries and rejects failed fuzzy sam
       const memories = route.searchParams.get("offset") === "1" ? [stored] : [{ id: "x", path: "/other/0.md" }];
       response.end(JSON.stringify({ namespace, total: 2, memories }));
     } else {
-      response.end(JSON.stringify({ namespace, found: true, memory: stored }));
+      const tag = tags.get(namespace);
+      const memory = { ...stored, frontmatter: { tags: tag === undefined ? [] : [tag] } };
+      response.end(JSON.stringify({ namespace, found: true, memory }));
     }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -258,12 +271,43 @@ test("deployed staging verifies browsed discoveries and rejects failed fuzzy sam
   assert.deepEqual(custom.failures, []);
   assert.ok(queries.length > FUZZY_SAMPLE_COUNT, "the cold recall plus every fuzzy sample");
   assert.deepEqual(new Set(queries), new Set(["custom corpus topic"]));
-  // Only the default probe binds the seeded knowledge tags; a custom query cannot fail on them.
-  assert.equal(
-    custom.checks.some((check) => check.name === "agent-recall-breakthrough-dead-end"),
-    false,
-    "custom queries skip the agent-query knowledge binding"
-  );
+  assert.equal(custom.checks.find((check) => check.name === "agent-recall-breakthrough-dead-end")?.passed, true);
+
+  // The explicitly opted-in probes still see both tags. Only the records in
+  // the flagless query may satisfy the CLI's knowledge gate.
+  const script = fileURLToPath(new URL("../scripts/verify-watercooler-staging.ts", import.meta.url));
+  const exec = promisify(execFile);
+  for (const [label, repos, expected, counts] of [
+    ["both tags", ["project-payments", "project-checkout"], 0, [1, 1]],
+    ["breakthrough only", ["project-payments"], 1, [1, 0]],
+    ["dead end only", ["project-checkout"], 1, [0, 1]],
+    ["home dead end", ["project-payments", "project-home"], 1, [1, 0]],
+    ["no live discovery", [], 1, [0, 0]],
+  ]) {
+    plainPatterns = repos.length ? [pattern(...repos)] : [];
+    const { code, stdout } = await exec(process.execPath, [
+      "--conditions=remnic-source",
+      "--import",
+      "tsx",
+      script,
+      ...args,
+      "--query",
+      "custom corpus topic",
+    ]).then(
+      ({ stdout }) => ({ code: 0, stdout }),
+      ({ code, stdout }) => ({ code, stdout })
+    );
+    const rawReport = stdout.split("\n").find((line) => line.startsWith("REPORT="));
+    assert.ok(rawReport, `${label}: the smoke must finish and emit a report`);
+    const report = JSON.parse(rawReport.slice("REPORT=".length));
+    assert.equal(code, expected, label);
+    assert.deepEqual([report.agentQuery.breakthroughMembers, report.agentQuery.deadEndMembers], counts, label);
+    assert.equal(
+      report.checks.find((check) => check.name === "agent-recall-breakthrough-dead-end")?.passed,
+      expected === 0
+    );
+    assert.equal(report.checks.find((check) => check.name === "watercooler-recall-ok")?.passed, true);
+  }
 });
 
 test("summarizeAgentKnowledgeTags counts stored breakthrough and dead-end tags on verified adjacent records", async () => {
@@ -385,16 +429,18 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
     ),
     []
   );
-  // G19 done-when: a plain agent query — no watercooler flag — surfaces an
-  // adjacent-repo record inside the 1 s budget, with the source repo slug on
-  // every surfaced record.
+  // The flagless query must surface both knowledge kinds within 1 s and
+  // identify every surfaced record by repo slug and record ID.
   assert.equal(report.checks.find((check) => check.name === "agent-recall-adjacent-repo")?.passed, true);
   assert.ok(report.agentQuery, "the wired-path evidence is in the report");
   assert.equal(report.agentQuery.status, 200);
   assert.ok(report.agentQuery.ms < LATENCY_BUDGET_MS, `${report.agentQuery.ms} ms is inside the budget`);
   assert.ok(report.agentQuery.adjacentMembers > 0, "at least one adjacent-repo record");
   assert.ok(report.agentQuery.slugs.length > 0, "source repo slugs surfaced");
-  assert.ok(report.agentQuery.records.length >= report.agentQuery.adjacentMembers, "every surfaced record is in the output");
+  assert.ok(
+    report.agentQuery.records.length >= report.agentQuery.adjacentMembers,
+    "every surfaced record is in the output"
+  );
   for (const record of report.agentQuery.records) {
     assert.ok(record.repoSlug, "surfaced record output includes its repo slug");
     assert.ok(record.recordId, "surfaced record output includes its record id");

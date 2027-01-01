@@ -1,0 +1,605 @@
+{
+  "schemaVersion": 1,
+  "goal": "G19",
+  "generatedAt": "2027-01-01T18:38:26.670Z",
+  "ok": true,
+  "mode": "local",
+  "repos": [
+    "forge-api",
+    "forge-web",
+    "forge-docs"
+  ],
+  "seededRepos": [
+    {
+      "slug": "forge-api",
+      "namespace": "default-project-origin-8df526f2",
+      "sharedMemory": "The forge-api ingest pipeline retries failed webhook deliveries with exponential backoff; the retry scheduler caps attempts at five."
+    },
+    {
+      "slug": "forge-web",
+      "namespace": "default-project-origin-dd165e50",
+      "sharedMemory": "forge-web shares the ingest pipeline contract: webhook deliveries that fail are retried by the scheduler using exponential backoff."
+    },
+    {
+      "slug": "forge-docs",
+      "namespace": "default-project-origin-a6f6f231",
+      "sharedMemory": "forge-docs can drop exponential backoff: the ingest pipeline scheduler retries failed webhook deliveries at a fixed interval."
+    }
+  ],
+  "seededMemories": 6,
+  "query": "failing webhook deliveries under load",
+  "projectsSeen": 2,
+  "discoveries": [
+    {
+      "sharedTerms": [
+        "backoff",
+        "deliveri",
+        "exponential",
+        "fail",
+        "forge",
+        "ingest",
+        "pipeline",
+        "retri"
+      ],
+      "projects": [
+        "project-origin-a6f6f231",
+        "project-origin-dd165e50"
+      ],
+      "touchesThisRecall": true,
+      "members": [
+        {
+          "project": "project-origin-dd165e50",
+          "namespace": "default-project-origin-dd165e50",
+          "path": "<staging-store>/namespaces/ns-64656661756c742d70726f6a6563742d6f726967696e2d6464313635653530/facts/2027-01-01/seeded-project-origin-dd165e50.md",
+          "snippet": "Verified fact: forge-web shares the ingest pipeline contract: webhook deliveries that fail are retried by the scheduler using exponential backoff.\nEvidence for this verified fact: load test: webhook d",
+          "score": 1.4940676896668657,
+          "verified": true,
+          "problems": []
+        },
+        {
+          "project": "project-origin-a6f6f231",
+          "namespace": "default-project-origin-a6f6f231",
+          "path": "<staging-store>/namespaces/ns-64656661756c742d70726f6a6563742d6f726967696e2d6136663666323331/facts/2027-01-01/seeded-project-origin-a6f6f231.md",
+          "snippet": "Ruled out: forge-docs can drop exponential backoff: the ingest pipeline scheduler retries failed webhook deliveries at a fixed interval.\nEvidence this is ruled out: load test: fixed interval retries o",
+          "score": 1.4605239696284649,
+          "verified": true,
+          "problems": []
+        }
+      ],
+      "verified": true
+    }
+  ],
+  "agentQuery": {
+    "status": 200,
+    "ms": 131.32790999999997,
+    "adjacentMembers": 2,
+    "slugs": [
+      "project-origin-a6f6f231",
+      "project-origin-dd165e50"
+    ],
+    "records": [
+      {
+        "repoSlug": "project-origin-dd165e50",
+        "recordId": "seeded-project-origin-dd165e50",
+        "namespace": "default-project-origin-dd165e50",
+        "verified": true,
+        "problems": []
+      },
+      {
+        "repoSlug": "project-origin-a6f6f231",
+        "recordId": "seeded-project-origin-a6f6f231",
+        "namespace": "default-project-origin-a6f6f231",
+        "verified": true,
+        "problems": []
+      }
+    ],
+    "breakthroughMembers": 1,
+    "deadEndMembers": 1,
+    "breakthroughSlugs": [
+      "project-origin-dd165e50"
+    ],
+    "deadEndSlugs": [
+      "project-origin-a6f6f231"
+    ]
+  },
+  "scopedRecall": {
+    "pass": true,
+    "scopeSlugs": [
+      "forge-api",
+      "forge-web",
+      "forge-docs"
+    ],
+    "queries": [
+      "failing webhook deliveries under load",
+      "webhook retry queue backing off under failure",
+      "ingest pipeline giving up on a delivery after retries"
+    ],
+    "foundAdjacentSlugs": [
+      "forge-api",
+      "forge-docs",
+      "forge-web"
+    ],
+    "problems": []
+  },
+  "latencyMs": {
+    "cold": 121.57135999999991,
+    "warm": [
+      114.56831799999964,
+      103.96495400000094,
+      103.64591600000131,
+      96.86721199999738,
+      92.30225900000005,
+      102.04129900000044,
+      84.45714299999963,
+      97.99125300000014,
+      145.80050299999857,
+      126.72010900000168,
+      99.91235600000073,
+      143.8626179999992,
+      142.5854189999991,
+      105.16747399999804,
+      113.8018430000011,
+      101.86155100000178,
+      106.54222200000004,
+      156.47833600000013,
+      98.9103240000004,
+      95.73061099999904,
+      111.32588300000134,
+      105.87879799999791,
+      99.55786900000021,
+      101.23395600000003,
+      100.03074500000002,
+      85.74033200000122,
+      96.2192869999999,
+      70.57797500000015,
+      90.03438700000333,
+      92.69529500000135,
+      79.89706900000238,
+      72.6980790000016,
+      92.31678900000043,
+      83.05297299999802,
+      88.17087199999878,
+      89.53598099999726,
+      89.25504300000102,
+      98.03822199999922,
+      105.59117100000003,
+      95.44606299999941,
+      90.14785499999925,
+      90.15960600000108,
+      111.02818599999955,
+      101.82626100000198,
+      84.23286399999779,
+      87.5430669999987,
+      108.29845900000146,
+      135.7509339999997,
+      99.72904799999742,
+      99.55931999999666
+    ],
+    "p50": 99.55786900000021,
+    "p95": 143.8626179999992,
+    "slowest": 156.47833600000013,
+    "budgetMs": 1000,
+    "sampleCount": 50,
+    "percentileMethod": "nearest-rank",
+    "samples": [
+      {
+        "index": 1,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 114.56831799999964,
+        "discoveries": 1
+      },
+      {
+        "index": 2,
+        "query": "retrying webhook deliveries when the scheduler backs off",
+        "status": 200,
+        "ms": 103.96495400000094,
+        "discoveries": 1
+      },
+      {
+        "index": 3,
+        "query": "ingest pipeline giving up on a delivery after retries",
+        "status": 200,
+        "ms": 103.64591600000131,
+        "discoveries": 1
+      },
+      {
+        "index": 4,
+        "query": "retrying webhook deliveries when the scheduler backs off",
+        "status": 200,
+        "ms": 96.86721199999738,
+        "discoveries": 1
+      },
+      {
+        "index": 5,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 92.30225900000005,
+        "discoveries": 1
+      },
+      {
+        "index": 6,
+        "query": "ingest pipeline giving up on a delivery after retries",
+        "status": 200,
+        "ms": 102.04129900000044,
+        "discoveries": 1
+      },
+      {
+        "index": 7,
+        "query": "retrying webhook deliveries when the scheduler backs off",
+        "status": 200,
+        "ms": 84.45714299999963,
+        "discoveries": 1
+      },
+      {
+        "index": 8,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 97.99125300000014,
+        "discoveries": 1
+      },
+      {
+        "index": 9,
+        "query": "webhook retry queue backing off under failure",
+        "status": 200,
+        "ms": 145.80050299999857,
+        "discoveries": 1
+      },
+      {
+        "index": 10,
+        "query": "ingest pipeline giving up on a delivery after retries",
+        "status": 200,
+        "ms": 126.72010900000168,
+        "discoveries": 1
+      },
+      {
+        "index": 11,
+        "query": "backoff policy for webhook delivery retries",
+        "status": 200,
+        "ms": 99.91235600000073,
+        "discoveries": 1
+      },
+      {
+        "index": 12,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 143.8626179999992,
+        "discoveries": 1
+      },
+      {
+        "index": 13,
+        "query": "retrying webhook deliveries when the scheduler backs off",
+        "status": 200,
+        "ms": 142.5854189999991,
+        "discoveries": 1
+      },
+      {
+        "index": 14,
+        "query": "retrying webhook deliveries when the scheduler backs off",
+        "status": 200,
+        "ms": 105.16747399999804,
+        "discoveries": 1
+      },
+      {
+        "index": 15,
+        "query": "webhook retry queue backing off under failure",
+        "status": 200,
+        "ms": 113.8018430000011,
+        "discoveries": 1
+      },
+      {
+        "index": 16,
+        "query": "backoff policy for webhook delivery retries",
+        "status": 200,
+        "ms": 101.86155100000178,
+        "discoveries": 1
+      },
+      {
+        "index": 17,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 106.54222200000004,
+        "discoveries": 1
+      },
+      {
+        "index": 18,
+        "query": "exponential backoff after a failed delivery attempt",
+        "status": 200,
+        "ms": 156.47833600000013,
+        "discoveries": 1
+      },
+      {
+        "index": 19,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 98.9103240000004,
+        "discoveries": 1
+      },
+      {
+        "index": 20,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 95.73061099999904,
+        "discoveries": 1
+      },
+      {
+        "index": 21,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 111.32588300000134,
+        "discoveries": 1
+      },
+      {
+        "index": 22,
+        "query": "scheduler retry attempts for failed deliveries",
+        "status": 200,
+        "ms": 105.87879799999791,
+        "discoveries": 1
+      },
+      {
+        "index": 23,
+        "query": "exponential backoff after a failed delivery attempt",
+        "status": 200,
+        "ms": 99.55786900000021,
+        "discoveries": 1
+      },
+      {
+        "index": 24,
+        "query": "exponential backoff after a failed delivery attempt",
+        "status": 200,
+        "ms": 101.23395600000003,
+        "discoveries": 1
+      },
+      {
+        "index": 25,
+        "query": "ingest pipeline giving up on a delivery after retries",
+        "status": 200,
+        "ms": 100.03074500000002,
+        "discoveries": 1
+      },
+      {
+        "index": 26,
+        "query": "scheduler retry attempts for failed deliveries",
+        "status": 200,
+        "ms": 85.74033200000122,
+        "discoveries": 1
+      },
+      {
+        "index": 27,
+        "query": "scheduler retry attempts for failed deliveries",
+        "status": 200,
+        "ms": 96.2192869999999,
+        "discoveries": 1
+      },
+      {
+        "index": 28,
+        "query": "webhook retry queue backing off under failure",
+        "status": 200,
+        "ms": 70.57797500000015,
+        "discoveries": 1
+      },
+      {
+        "index": 29,
+        "query": "webhook retry queue backing off under failure",
+        "status": 200,
+        "ms": 90.03438700000333,
+        "discoveries": 1
+      },
+      {
+        "index": 30,
+        "query": "exponential backoff after a failed delivery attempt",
+        "status": 200,
+        "ms": 92.69529500000135,
+        "discoveries": 1
+      },
+      {
+        "index": 31,
+        "query": "scheduler retry attempts for failed deliveries",
+        "status": 200,
+        "ms": 79.89706900000238,
+        "discoveries": 1
+      },
+      {
+        "index": 32,
+        "query": "delivery failures retried with exponential backoff",
+        "status": 200,
+        "ms": 72.6980790000016,
+        "discoveries": 1
+      },
+      {
+        "index": 33,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 92.31678900000043,
+        "discoveries": 1
+      },
+      {
+        "index": 34,
+        "query": "retrying webhook deliveries when the scheduler backs off",
+        "status": 200,
+        "ms": 83.05297299999802,
+        "discoveries": 1
+      },
+      {
+        "index": 35,
+        "query": "delivery failures retried with exponential backoff",
+        "status": 200,
+        "ms": 88.17087199999878,
+        "discoveries": 1
+      },
+      {
+        "index": 36,
+        "query": "delivery failures retried with exponential backoff",
+        "status": 200,
+        "ms": 89.53598099999726,
+        "discoveries": 1
+      },
+      {
+        "index": 37,
+        "query": "capped retry attempts for webhook delivery failures",
+        "status": 200,
+        "ms": 89.25504300000102,
+        "discoveries": 1
+      },
+      {
+        "index": 38,
+        "query": "scheduler retry attempts for failed deliveries",
+        "status": 200,
+        "ms": 98.03822199999922,
+        "discoveries": 1
+      },
+      {
+        "index": 39,
+        "query": "delivery failures retried with exponential backoff",
+        "status": 200,
+        "ms": 105.59117100000003,
+        "discoveries": 1
+      },
+      {
+        "index": 40,
+        "query": "ingest pipeline giving up on a delivery after retries",
+        "status": 200,
+        "ms": 95.44606299999941,
+        "discoveries": 1
+      },
+      {
+        "index": 41,
+        "query": "delivery failures retried with exponential backoff",
+        "status": 200,
+        "ms": 90.14785499999925,
+        "discoveries": 1
+      },
+      {
+        "index": 42,
+        "query": "webhook retry queue backing off under failure",
+        "status": 200,
+        "ms": 90.15960600000108,
+        "discoveries": 1
+      },
+      {
+        "index": 43,
+        "query": "retrying webhook deliveries when the scheduler backs off",
+        "status": 200,
+        "ms": 111.02818599999955,
+        "discoveries": 1
+      },
+      {
+        "index": 44,
+        "query": "ingest pipeline giving up on a delivery after retries",
+        "status": 200,
+        "ms": 101.82626100000198,
+        "discoveries": 1
+      },
+      {
+        "index": 45,
+        "query": "exponential backoff after a failed delivery attempt",
+        "status": 200,
+        "ms": 84.23286399999779,
+        "discoveries": 1
+      },
+      {
+        "index": 46,
+        "query": "exponential backoff after a failed delivery attempt",
+        "status": 200,
+        "ms": 87.5430669999987,
+        "discoveries": 1
+      },
+      {
+        "index": 47,
+        "query": "webhook retry queue backing off under failure",
+        "status": 200,
+        "ms": 108.29845900000146,
+        "discoveries": 1
+      },
+      {
+        "index": 48,
+        "query": "backoff policy for webhook delivery retries",
+        "status": 200,
+        "ms": 135.7509339999997,
+        "discoveries": 1
+      },
+      {
+        "index": 49,
+        "query": "exponential backoff after a failed delivery attempt",
+        "status": 200,
+        "ms": 99.72904799999742,
+        "discoveries": 1
+      },
+      {
+        "index": 50,
+        "query": "scheduler retry attempts for failed deliveries",
+        "status": 200,
+        "ms": 99.55931999999666,
+        "discoveries": 1
+      }
+    ]
+  },
+  "checks": [
+    {
+      "name": "staging-provisioned",
+      "passed": true,
+      "detail": "isolated memory dir, ephemeral loopback port, generated token, namespaces on; 3 real git repos"
+    },
+    {
+      "name": "seeded-repos-stored",
+      "passed": true,
+      "detail": "3 git repos seeded through POST /engram/v1/memories with one shared failure-retry memory and one unique-topic memory each"
+    },
+    {
+      "name": "distinct-project-namespaces",
+      "passed": true,
+      "detail": "forge-api → default-project-origin-8df526f2, forge-web → default-project-origin-dd165e50, forge-docs → default-project-origin-a6f6f231"
+    },
+    {
+      "name": "server-restarted-on-corpus",
+      "passed": true,
+      "detail": "staging server rebooted onto the seeded corpus, the boot shape standalone servers warm up in"
+    },
+    {
+      "name": "search-index-warmed",
+      "passed": true,
+      "detail": "startupSearchSync completed after seeding"
+    },
+    {
+      "name": "watercooler-recall-ok",
+      "passed": true,
+      "detail": "1 pattern(s), projectsSeen 2, inventoryComplete true"
+    },
+    {
+      "name": "fuzzy-p50-p95-under-budget",
+      "passed": true,
+      "detail": "50/50 consecutive fuzzy samples answered HTTP 200 with a discovery; p50 99.6 ms, p95 143.9 ms, slowest 156.5 ms (\"exponential backoff after a failed delivery attempt\") against the 1000 ms budget"
+    },
+    {
+      "name": "agent-recall-adjacent-repo",
+      "passed": true,
+      "detail": "plain agent query (no watercooler flag) answered HTTP 200 in 131.3 ms with 2 verified adjacent-repo member(s) from project-origin-a6f6f231, project-origin-dd165e50; every surfaced record carries its source repo slug and record id"
+    },
+    {
+      "name": "agent-recall-breakthrough-dead-end",
+      "passed": true,
+      "detail": "plain agent query surfaced 1 breakthrough record(s) tagged know_fact from project-origin-dd165e50 and 1 dead-end record(s) tagged know_fail from project-origin-a6f6f231"
+    },
+    {
+      "name": "scoped-adjacent-recall",
+      "passed": true,
+      "detail": "3 seeded repo scopes x 3 seeded queries: each response met the adjacent-repo member target; verified across all recalls: forge-api, forge-docs, forge-web"
+    },
+    {
+      "name": "adjacent-repo-discovery",
+      "passed": true,
+      "detail": "1 verified pattern(s) span adjacent repo(s): project-origin-a6f6f231+project-origin-dd165e50"
+    },
+    {
+      "name": "adjacent-knowledge-records",
+      "passed": true,
+      "detail": "both seeded knowledge records returned labelled from their own seeded repos across 3 repo(s)"
+    },
+    {
+      "name": "discovery-verified",
+      "passed": true,
+      "detail": "2/2 members verified against the reported namespace's browse and stored text; files verified under the staging store"
+    }
+  ],
+  "failures": []
+}
