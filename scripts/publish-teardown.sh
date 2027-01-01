@@ -13,10 +13,12 @@
 #        real date in the filename; the H1 number matches the README index;
 #        at least one referenced repro script under scripts/repro-teardown-*
 #        exists and is executable; Receipts carries a link or measured table;
+#        every relative link points at a file that exists;
 #   2. adds the teardown's row to the teardowns/README.md index (idempotent);
-#   3. commits only the teardown, its repro script(s), its receipts log (if
-#      present) and the index on a non-main branch, pushes that branch, and
-#      opens the PR with gh.
+#   3. commits only the teardown, its repro script(s), its evidence files and
+#      the index on a non-main branch, pushes that branch, and opens the PR
+#      with gh. Evidence is every teardowns/<name>.* file, every file the
+#      teardown links to, and all of a linked file's subdirectory.
 #
 # Flags:
 #   --check      validate and print the plan; do not touch files or git
@@ -36,7 +38,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
 }
 
 say() { printf '[publish] %s\n' "$*"; }
@@ -258,6 +260,30 @@ else
   done
 fi
 
+# Evidence: files named after the teardown, files it links to, and helpers named
+# after its repro scripts. A linked file in a subdirectory brings the directory.
+evidence=()
+for f in "${rel%.md}".* "${repro_refs[@]/%.*/.*}"; do
+  for match in $f; do
+    [[ -f "$match" ]] && evidence+=("$match")
+  done
+done
+while IFS= read -r target; do
+  target="${target#./}"
+  case "$target" in
+    ""|/*|*://*|mailto:*) continue ;;
+  esac
+  if [[ ! -e "teardowns/$target" ]]; then
+    errors+=("linked file does not exist: teardowns/$target")
+    continue
+  fi
+  case "$target" in
+    ../*|*/../*|*.md) ;;
+    */*) evidence+=("teardowns/${target%%/*}") ;;
+    *) evidence+=("teardowns/$target") ;;
+  esac
+done < <(grep -oE '\]\([^)# ]+' "$rel" | sed 's/^](//' | sort -u)
+
 # ---------------------------------------------------------------------------
 # Index row: existing or next
 # ---------------------------------------------------------------------------
@@ -311,6 +337,13 @@ if [[ "$MODE" == "check" ]]; then
   exit 0
 fi
 
+# One teardown per branch: never stack this week's on another week's PR.
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+own_branch="teardown/${teardown_n}-${tslug}"
+if [[ "$branch" == teardown/* && "$branch" != "$own_branch" ]]; then
+  die "on ${branch}, which belongs to another teardown; switch to ${BASE_BRANCH} first"
+fi
+
 # ---------------------------------------------------------------------------
 # Update the README index (append after the last row of the Index table)
 # ---------------------------------------------------------------------------
@@ -342,9 +375,8 @@ fi
 # ---------------------------------------------------------------------------
 # Git: branch, commit, push, PR
 # ---------------------------------------------------------------------------
-branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
 if [[ -z "$branch" || "$branch" == "$BASE_BRANCH" || "$branch" == "main" || "$branch" == "master" ]]; then
-  branch="teardown/${teardown_n}-${tslug}"
+  branch="$own_branch"
   if git show-ref --verify --quiet "refs/heads/${branch}"; then
     git switch "$branch"
   else
@@ -353,14 +385,7 @@ if [[ -z "$branch" || "$branch" == "$BASE_BRANCH" || "$branch" == "main" || "$br
   say "on branch ${branch}"
 fi
 
-stage_paths=("$rel" "$README")
-for s in "${repro_refs[@]}"; do
-  stage_paths+=("$s")
-done
-log_rel="teardowns/${basename_file%.md}.receipts.log"
-if [[ -f "$log_rel" ]]; then
-  stage_paths+=("$log_rel")
-fi
+stage_paths=("$rel" "$README" "${repro_refs[@]}" "${evidence[@]}")
 
 git add -- "${stage_paths[@]}"
 
@@ -377,8 +402,11 @@ if [[ "$MODE" == "no-push" ]]; then
   exit 0
 fi
 
-if [[ "$(git rev-list --count "${BASE_BRANCH}..HEAD" 2>/dev/null || echo 0)" == "0" ]]; then
-  say "no commits ahead of ${BASE_BRANCH} — nothing to push"
+# Compare with the remote base: a local one can be stale or absent.
+git fetch --quiet origin "$BASE_BRANCH" || die "cannot fetch ${BASE_BRANCH} from origin; nothing was pushed"
+ahead="$(git rev-list --count FETCH_HEAD..HEAD)" || die "cannot compare HEAD with origin/${BASE_BRANCH}"
+if [[ "$ahead" == "0" ]]; then
+  say "no commits ahead of origin/${BASE_BRANCH} — nothing to push"
   exit 0
 fi
 

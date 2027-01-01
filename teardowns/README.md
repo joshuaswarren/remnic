@@ -74,12 +74,17 @@ The weekly cadence is: audit → fill the form → one publish command.
 2. Publish — one command validates every required section (Claim, Scope, Audit log,
    Method, Receipts, `honest_negative_results`, Reproduce), refuses leftover template
    markers, checks the repro script exists and is executable, adds the index row,
-   commits the teardown + repro script + receipts log + index on a non-main branch,
+   commits the teardown, repro script, evidence files and index on a non-main branch,
    pushes the branch, and opens the PR with `gh`:
 
    ```bash
    ./scripts/publish-teardown.sh teardowns/<YYYY-MM-DD>-<slug>.md
    ```
+
+   Evidence files are every `teardowns/<YYYY-MM-DD>-<slug>.*` file and every file the
+   teardown links to. A linked file in a subdirectory brings that whole subdirectory.
+   A link to a missing file fails validation. Start each week from `main`: the command
+   refuses to add a teardown to another teardown's branch.
 
    `--check` runs the validation and prints the index row without touching files or
    git; `--no-push` stops after the local commit. A missing or unauthenticated `gh`
