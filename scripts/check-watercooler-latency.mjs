@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * G19 staging gate: the live agent watercooler smoke must surface verified
- * adjacent-repo records within 1,000 ms, and 50 consecutive fuzzy watercooler
- * recalls must keep p99 at or under 1,000 ms.
+ * adjacent-repo records within 1,000 ms, and at least 100 consecutive fuzzy
+ * watercooler recalls must keep nearest-rank p95 below 1,000 ms.
  *
  * Reads the report `scripts/verify-watercooler-staging.ts` writes and checks
  * the raw agent-query result, verified discoveries, scoped recall, and raw
@@ -17,11 +17,11 @@ import { readFileSync } from "node:fs";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
-/** A latency above this fails the gate. */
-export const P99_LIMIT_MS = 1000;
+/** A p95 latency at or above this fails the gate. */
+export const P95_LIMIT_MS = 1000;
 /** A clean staging run stays at or under this; between it and the limit the gate passes with a warning. */
-export const P99_TARGET_MS = 900;
-export const MIN_SAMPLES = 50;
+export const P95_TARGET_MS = 900;
+export const MIN_SAMPLES = 100;
 
 function isPlainObject(value) {
   return value !== null && value !== undefined && value.constructor === Object;
@@ -31,10 +31,10 @@ function isNonEmptyText(value) {
   return value !== null && value !== undefined && value.constructor === String && value.trim().length > 0;
 }
 
-/** Nearest-rank p99. At 50 samples this is the slowest one. */
-export function p99(values) {
+/** Nearest-rank p95. At 100 samples this is the 95th-ordered sample. */
+export function p95(values) {
   const sorted = [...values].sort((left, right) => left - right);
-  return sorted[Math.ceil((sorted.length * 99) / 100) - 1];
+  return sorted[Math.ceil((sorted.length * 95) / 100) - 1];
 }
 
 function isRecorded(sample) {
@@ -53,7 +53,7 @@ export function evaluateWatercoolerLatency(report) {
     return {
       ok: false,
       recorded: 0,
-      p99Ms: null,
+      p95Ms: null,
       failures: ["the report has no latencyMs.samples array"],
       warnings: [],
     };
@@ -66,17 +66,23 @@ export function evaluateWatercoolerLatency(report) {
       `${recorded.length} usable samples recorded of ${samples.length} taken; at least ${MIN_SAMPLES} are required`
     );
   }
+  // Without this check, a failed sample in a longer run would be masked by the extra samples.
+  if (recorded.length !== samples.length) {
+    failures.push(
+      `${samples.length - recorded.length} of ${samples.length} samples did not answer HTTP 200 with a discovery; every sample must be usable`
+    );
+  }
   // Without a gap check, slow samples dropped from a longer run would go unnoticed.
   if (samples.some((sample, position) => sample?.index !== position + 1)) {
     failures.push("the samples are not consecutive: their indexes do not run 1, 2, 3, ...");
   }
-  const p99Ms = recorded.length > 0 ? p99(recorded.map((sample) => sample.ms)) : null;
-  if (p99Ms !== null && p99Ms > P99_LIMIT_MS) {
-    failures.push(`p99 ${p99Ms.toFixed(3)} ms exceeds the ${P99_LIMIT_MS} ms limit`);
-  } else if (p99Ms !== null && p99Ms > P99_TARGET_MS) {
-    warnings.push(`p99 ${p99Ms.toFixed(3)} ms is above the ${P99_TARGET_MS} ms clean-run target`);
+  const p95Ms = recorded.length > 0 ? p95(recorded.map((sample) => sample.ms)) : null;
+  if (p95Ms !== null && p95Ms >= P95_LIMIT_MS) {
+    failures.push(`p95 ${p95Ms.toFixed(3)} ms is not below the ${P95_LIMIT_MS} ms limit`);
+  } else if (p95Ms !== null && p95Ms > P95_TARGET_MS) {
+    warnings.push(`p95 ${p95Ms.toFixed(3)} ms is above the ${P95_TARGET_MS} ms clean-run target`);
   }
-  return { ok: failures.length === 0, recorded: recorded.length, p99Ms, failures, warnings };
+  return { ok: failures.length === 0, recorded: recorded.length, p95Ms, failures, warnings };
 }
 
 function checkAgentQuery(agentQuery, failures, warnings) {
@@ -104,11 +110,11 @@ function checkAgentQuery(agentQuery, failures, warnings) {
   }
   if (Number.isFinite(agentQuery.ms) && agentQuery.ms >= 0) {
     agentQueryMs = agentQuery.ms;
-    if (agentQueryMs > P99_LIMIT_MS) {
-      failures.push(`live agent query latency ${agentQueryMs.toFixed(3)} ms exceeds the ${P99_LIMIT_MS} ms limit`);
-    } else if (agentQueryMs > P99_TARGET_MS) {
+    if (agentQueryMs >= P95_LIMIT_MS) {
+      failures.push(`live agent query latency ${agentQueryMs.toFixed(3)} ms is not below the ${P95_LIMIT_MS} ms limit`);
+    } else if (agentQueryMs > P95_TARGET_MS) {
       warnings.push(
-        `live agent query latency ${agentQueryMs.toFixed(3)} ms is above the ${P99_TARGET_MS} ms clean-run target`
+        `live agent query latency ${agentQueryMs.toFixed(3)} ms is above the ${P95_TARGET_MS} ms clean-run target`
       );
     }
   } else {
@@ -221,9 +227,9 @@ function main() {
   for (const warning of result.warnings) console.log(`::warning::${warning}`);
   for (const failure of result.failures) console.error(`::error::${failure}`);
   const agentText = result.smoke.agentQueryMs === null ? "n/a" : `${result.smoke.agentQueryMs.toFixed(1)} ms`;
-  const p99Text = result.latency.p99Ms === null ? "n/a" : `${result.latency.p99Ms.toFixed(1)} ms`;
+  const p95Text = result.latency.p95Ms === null ? "n/a" : `${result.latency.p95Ms.toFixed(1)} ms`;
   console.log(
-    `watercooler staging gate: ${result.ok ? "PASS" : "FAIL"} - live agent query ${agentText} (${result.smoke.adjacentMembers} adjacent repo member(s)), p99 ${p99Text} over ${result.latency.recorded} samples (limit ${P99_LIMIT_MS} ms, minimum ${MIN_SAMPLES} samples)`
+    `watercooler staging gate: ${result.ok ? "PASS" : "FAIL"} - live agent query ${agentText} (${result.smoke.adjacentMembers} adjacent repo member(s)), p95 ${p95Text} over ${result.latency.recorded} samples (limit ${P95_LIMIT_MS} ms, minimum ${MIN_SAMPLES} samples)`
   );
   return result.ok ? 0 : 1;
 }

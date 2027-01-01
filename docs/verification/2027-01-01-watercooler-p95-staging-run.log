@@ -1,0 +1,31 @@
+
+> remnic-workspace@10.0.318 verify:watercooler-staging ~/src/remnic/.ai/squawk/worktrees/0d674da4-add5-47f2-9ef1-36a39b486a7f
+> NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--conditions=remnic-source" tsx scripts/verify-watercooler-staging.ts --report docs/verification/2027-01-01-watercooler-agent-smoke-receipt.json
+
+PASS  staging-provisioned — isolated memory dir, ephemeral loopback port, generated token, namespaces on; 3 real git repos
+PASS  seeded-repos-stored — 3 git repos seeded through POST /engram/v1/memories with one shared failure-retry memory and one unique-topic memory each
+PASS  distinct-project-namespaces — forge-api → default-project-origin-8df526f2, forge-web → default-project-origin-dd165e50, forge-docs → default-project-origin-a6f6f231
+PASS  server-restarted-on-corpus — staging server rebooted onto the seeded corpus, the boot shape standalone servers warm up in
+PASS  search-index-warmed — startupSearchSync completed after seeding
+PASS  watercooler-recall-ok — 1 pattern(s), projectsSeen 2, inventoryComplete true
+PASS  fuzzy-p50-p95-under-budget — 100/100 consecutive fuzzy samples answered HTTP 200 with a discovery; p50 111.7 ms, p95 181.2 ms, slowest 309.2 ms ("retrying webhook deliveries when the scheduler backs off") against the 1000 ms budget
+PASS  agent-recall-adjacent-repo — plain agent query (no watercooler flag) answered HTTP 200 in 203.0 ms with 2 verified adjacent-repo member(s) from project-origin-a6f6f231, project-origin-dd165e50; every surfaced record carries its source repo slug and record id
+PASS  agent-recall-breakthrough-dead-end — plain agent query surfaced 1 breakthrough record(s) tagged know_fact from project-origin-dd165e50 and 1 dead-end record(s) tagged know_fail from project-origin-a6f6f231
+PASS  scoped-adjacent-recall — 3 seeded repo scopes x 3 seeded queries: each response met the adjacent-repo member target; verified across all recalls: forge-api, forge-docs, forge-web
+PASS  adjacent-repo-discovery — 1 verified pattern(s) span adjacent repo(s): project-origin-a6f6f231+project-origin-dd165e50
+PASS  adjacent-knowledge-records — both seeded knowledge records returned labelled from their own seeded repos across 3 repo(s)
+PASS  discovery-verified — 2/2 members verified against the reported namespace's browse and stored text; files verified under the staging store
+watercooler staging: mode local; seeded 3 real git repos with 6 memories
+watercooler staging: fuzzy query: "failing webhook deliveries under load"
+watercooler staging: agent query answered HTTP 200 in 203.0 ms with 2 adjacent-repo member(s) from project-origin-a6f6f231, project-origin-dd165e50; breakthroughs (know_fact) 1, dead ends (know_fail) 1
+watercooler staging: agent query surfaced repo slug project-origin-dd165e50 record id seeded-project-origin-dd165e50
+watercooler staging: agent query surfaced repo slug project-origin-a6f6f231 record id seeded-project-origin-a6f6f231
+watercooler staging: scoped recall 3 scopes x 3 queries; adjacent repos recalled: forge-api, forge-docs, forge-web
+watercooler staging: discovery 1: project-origin-a6f6f231, project-origin-dd165e50 — terms backoff, deliveri, exponential, fail, forge, ingest, pipeline, retri — verified
+watercooler staging:   default-project-origin-dd165e50 1.49 "Verified fact: forge-web shares the ingest pipeline contract: webhook deliveries that fail are retried by the scheduler using exponential backoff.
+Evidence for this verified fact: load test: webhook d"
+watercooler staging:   default-project-origin-a6f6f231 1.46 "Ruled out: forge-docs can drop exponential backoff: the ingest pipeline scheduler retries failed webhook deliveries at a fixed interval.
+Evidence this is ruled out: load test: fixed interval retries o"
+watercooler staging: latency cold 148.9 ms, 100 fuzzy samples p50 111.7 ms, p95 181.2 ms, slowest 309.2 ms against the 1000 ms budget
+watercooler staging: PASS
+report written to docs/verification/2027-01-01-watercooler-agent-smoke-receipt.json

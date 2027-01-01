@@ -4,8 +4,9 @@
 # Runs the staging harness (scripts/verify-watercooler-staging.ts), asserts that
 # the live query returns at least one verified record from a different repo scope
 # and at least one verified dead-end record (`know_fail`) within the 1,000 ms
-# latency budget, and prints a clean JSON receipt to stdout (progress logs go to
-# stderr so stdout is strictly JSON).
+# latency budget. It also carries the nearest-rank p95 latency over at least 100
+# consecutive fuzzy watercooler recalls, and prints a clean JSON receipt to
+# stdout (progress logs go to stderr so stdout is strictly JSON).
 #
 # Usage:
 #   ./scripts/live-cross-repo-watercooler.sh [--report <path>] [verify-watercooler-staging flags...]
@@ -162,7 +163,7 @@ import { pathToFileURL } from "node:url";
 
 const [reportPath, rawHarnessStatus] = process.argv.slice(2);
 const harnessStatus = Number.parseInt(rawHarnessStatus ?? "1", 10);
-const { evaluateWatercoolerStagingGate, P99_LIMIT_MS } = await import(
+const { evaluateWatercoolerStagingGate, P95_LIMIT_MS } = await import(
   pathToFileURL(path.resolve("scripts/check-watercooler-latency.mjs")).href
 );
 
@@ -211,11 +212,11 @@ const queryLatencyMs =
     : null;
 const budgetMs =
   typeof report.latencyMs?.budgetMs === "number" && Number.isFinite(report.latencyMs.budgetMs)
-    ? Math.min(report.latencyMs.budgetMs, P99_LIMIT_MS)
-    : P99_LIMIT_MS;
-const p99LatencyMs =
-  typeof gate.latency.p99Ms === "number" && Number.isFinite(gate.latency.p99Ms)
-    ? Number(gate.latency.p99Ms.toFixed(3))
+    ? Math.min(report.latencyMs.budgetMs, P95_LIMIT_MS)
+    : P95_LIMIT_MS;
+const p95LatencyMs =
+  typeof gate.latency.p95Ms === "number" && Number.isFinite(gate.latency.p95Ms)
+    ? Number(gate.latency.p95Ms.toFixed(3))
     : null;
 
 const assertions = {
@@ -223,7 +224,7 @@ const assertions = {
   deadEndRecordDiscovered: deadEndRecords.length >= 1 && (report.agentQuery?.deadEndMembers ?? 0) >= 1,
   breakthroughRecordDiscovered: breakthroughRecords.length >= 1 && (report.agentQuery?.breakthroughMembers ?? 0) >= 1,
   queryLatencyUnderBudget: queryLatencyMs !== null && queryLatencyMs >= 0 && queryLatencyMs < budgetMs,
-  p99LatencyUnderBudget: p99LatencyMs !== null && p99LatencyMs <= budgetMs && gate.latency.ok,
+  p95LatencyUnderBudget: p95LatencyMs !== null && p95LatencyMs < budgetMs && gate.latency.ok,
   stagingGatePassed: gate.ok && report.ok === true && harnessStatus === 0,
 };
 
@@ -255,7 +256,7 @@ const receipt = {
   homeRepoScope,
   queryLatencyMs,
   latencyBudgetMs: budgetMs,
-  p99LatencyMs,
+  p95LatencyMs,
   sampleCount: gate.latency.recorded,
   discoveredRecords,
   deadEndRecords,

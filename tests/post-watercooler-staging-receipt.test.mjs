@@ -37,6 +37,20 @@ function latencySamples(count, ms = 40) {
   }));
 }
 
+function latencySamplesWithP95(ms) {
+  // Six tail samples put the value at the nearest-rank 95th position for 100 samples.
+  return [
+    ...latencySamples(94),
+    ...Array.from({ length: 6 }, (_, index) => ({
+      index: 95 + index,
+      query: `slow fuzzy watercooler phrasing ${index + 1}`,
+      status: 200,
+      ms,
+      discoveries: 1,
+    })),
+  ];
+}
+
 function cleanReport(overrides = {}) {
   return {
     schemaVersion: 1,
@@ -77,14 +91,14 @@ function cleanReport(overrides = {}) {
     },
     latencyMs: {
       cold: 182.4,
-      warm: latencySamples(50),
+      warm: latencySamples(100),
       p50: 40,
       p95: 40,
       slowest: 40,
       budgetMs: 1000,
-      sampleCount: 50,
+      sampleCount: 100,
       percentileMethod: "nearest-rank",
-      samples: latencySamples(50),
+      samples: latencySamples(100),
     },
     checks: [
       { name: "staging-provisioned", passed: true, detail: "provisioned" },
@@ -206,8 +220,8 @@ test("buildReceipt passes on a clean local report and derives both smokes from t
   assert.equal(receipt.smokes.liveAgentWatercooler.pass, true);
   assert.equal(receipt.smokes.liveAgentWatercooler.status, 200);
   assert.equal(receipt.latencyGate.pass, true);
-  assert.equal(receipt.latencyGate.recorded, 50);
-  assert.equal(receipt.latencyGate.p99Ms, 40);
+  assert.equal(receipt.latencyGate.recorded, 100);
+  assert.equal(receipt.latencyGate.p95Ms, 40);
   assert.equal(receipt.combinedGate.harnessOk, true);
   assert.deepEqual(receipt.combinedGate.failures, []);
 });
@@ -257,7 +271,7 @@ test("buildReceipt fails the verdict when the recorded knowledge evidence is mis
 
 test("buildReceipt fails the verdict when the gate fails, the harness failed, or the report is unusable", () => {
   const slow = cleanReport();
-  slow.latencyMs.samples = [...latencySamples(49), { index: 50, query: "q", status: 200, ms: 1001, discoveries: 1 }];
+  slow.latencyMs.samples = latencySamplesWithP95(1001);
   slow.latencyMs.slowest = 1001;
   const slowGate = evaluateWatercoolerStagingGate(slow);
   const slowReceipt = buildReceipt(slow, slowGate, { generatedAt: "x", commit: null, runUrl: null, reportPath: "r.json", problem: null });
@@ -313,7 +327,7 @@ test("renderReceiptMarkdown renders the combined table, both smoke details, and 
   assert.match(markdown, /\[run 123\]\(https:\/\/example\.invalid\/actions\/runs\/123\)/);
   assert.match(markdown, /\| Adjacent breakthrough \/ dead-end smoke \(`agent-recall-breakthrough-dead-end`\) \| PASS — 1 `know_fact` breakthrough record\(s\) from forge-web; 1 `know_fail` dead-end record\(s\) from forge-docs \|/);
   assert.match(markdown, /\| Live agent watercooler smoke \(`agent-recall-adjacent-repo`\) \| PASS — HTTP 200 in 65\.0 ms, 2 verified adjacent-repo member\(s\) \(forge-web, forge-docs\) \|/);
-  assert.match(markdown, /\| 1 s latency gate \(recomputed from raw samples\) \| PASS — p99 40\.0 ms over 50 usable sample\(s\) \(limit 1000 ms, clean target 900 ms\) \|/);
+  assert.match(markdown, /\| 1 s latency gate \(recomputed from raw samples\) \| PASS — p95 40\.0 ms over 100 usable sample\(s\) \(limit 1000 ms, clean target 900 ms\) \|/);
   assert.match(markdown, /\| Harness verdict \| PASS — ok=true, 9\/9 checks, 0 gate failure\(s\) \|/);
   assert.match(markdown, /Reproduce: `pnpm run verify:watercooler-staging/);
   assert.doesNotMatch(markdown, /Bearer|token=/);
@@ -379,7 +393,7 @@ test("postReceipt posts a PASS receipt to the runbook, the JSON/MD artifacts, an
   assert.equal(receipt.verdict, "PASS");
   assert.equal(receipt.goal, "G19");
   assert.equal(receipt.runUrl, "https://example.invalid/actions/runs/123");
-  assert.equal(receipt.latencyGate.recorded, 50);
+  assert.equal(receipt.latencyGate.recorded, 100);
   assert.equal(receipt.smokes.adjacentBreakthroughDeadEnd.deadEndSlugs[0], "forge-docs");
   const receiptMd = await readFile(path.join(dir, "g19-watercooler-staging-receipt.md"), "utf8");
   assert.match(receiptMd, /# G19 staging CI receipt/);
@@ -387,14 +401,14 @@ test("postReceipt posts a PASS receipt to the runbook, the JSON/MD artifacts, an
   assert.match(summary, /G19 staging receipt/);
 });
 
-test("postReceipt posts a FAIL receipt with a nonzero exit when the p99 gate fails", async (t) => {
+test("postReceipt posts a FAIL receipt with a nonzero exit when the p95 gate fails", async (t) => {
   const slow = cleanReport();
-  slow.latencyMs.samples = [...latencySamples(49), { index: 50, query: "q", status: 200, ms: 1001, discoveries: 1 }];
+  slow.latencyMs.samples = latencySamplesWithP95(1001);
   slow.latencyMs.slowest = 1001;
   const { result, runbookPath } = await runCli(t, { report: slow, runbook: placeholderRunbook() });
   assert.equal(result.status, 1);
   assert.match(result.stdout, /watercooler staging receipt: FAIL/);
-  assert.match(result.stderr, /p99 1001\.000 ms exceeds the 1000 ms limit/);
+  assert.match(result.stderr, /p95 1001\.000 ms is not below the 1000 ms limit/);
   const runbook = await readFile(runbookPath, "utf8");
   assert.match(runbook, /— FAIL\*\*/);
   assert.match(runbook, /\*\*Failures\*\*/);

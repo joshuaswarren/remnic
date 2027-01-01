@@ -7,6 +7,7 @@ Related references:
 - [Watercooler HTTP API contract](../api.md#watercooler)
 - [Staging CI workflow](../../.github/workflows/ci-staging.yml)
 - [Current smoke receipt (2027-01-01, JSON)](./2027-01-01-watercooler-agent-smoke-receipt.json)
+- [Current p95 staging run log (2027-01-01)](./2027-01-01-watercooler-p95-staging-run.log)
 - [Original smoke receipt (2026-12-30)](./2026-12-30-watercooler-agent-smoke-receipt.md)
 
 ## Prerequisites
@@ -42,7 +43,7 @@ What local mode runs:
 2. Creates three real local git repositories with distinct origins (`forge-api` as the home repo, `forge-web` seeded with a `know_fact` breakthrough, and `forge-docs` seeded with a `know_fail` dead end) and writes one shared failure-retry memory plus one unique-topic memory per repo through `POST /engram/v1/memories`.
 3. Reboots the staging server onto the seeded corpus with explicit `namespacePolicies` for the resolved project namespaces and completes `startupSearchSync`.
 4. Issues a plain live agent recall (`POST /engram/v1/recall` with query `"failing webhook deliveries under load"` and **no** `watercooler` flag) to verify the wired `watercoolerRecallEnabled` path.
-5. Runs one cold `watercooler: true` recall, 50 consecutive randomized fuzzy recalls for the latency profile, and a scoped-recall matrix across all seeded repo scopes and 3 seeded fuzzy queries.
+5. Runs one cold `watercooler: true` recall, 100 consecutive randomized fuzzy recalls for the nearest-rank p95 latency profile, and a scoped-recall matrix across all seeded repo scopes and 3 seeded fuzzy queries.
 6. Verifies every surfaced member against its namespace's browse endpoint (`GET /engram/v1/memories`), full memory fetch (`GET /engram/v1/memories/:id`), at least 3 shared terms in the stored text, and on-disk file existence under the staged store.
 
 Useful optional flags:
@@ -52,12 +53,12 @@ Useful optional flags:
 | `--report <path>` | unset | Write pretty-printed `WatercoolerStagingReport` JSON to `<path>` (parent directories created automatically). |
 | `--repos <n>` | `3` | Number of local seed git repos (integer `>= 3`). |
 | `--budget-ms <ms>` / `--latency-budget-ms <ms>` | `1000` | Per-query and percentile latency budget in milliseconds. |
-| `--query <text>` | `"failing webhook deliveries under load"` | Override the probe query and repeat it across the 50 latency samples. The plain agent query still must return both knowledge kinds. Only the local `adjacent-knowledge-records` check, which binds labels to the default fixture, is skipped. |
+| `--query <text>` | `"failing webhook deliveries under load"` | Override the probe query and repeat it across the 100 latency samples. The plain agent query still must return both knowledge kinds. Only the local `adjacent-knowledge-records` check, which binds labels to the default fixture, is skipped. |
 | `--keep` | `false` | Retain the temporary staging directory on disk for post-run inspection. |
 
-## 2. Run the p99 latency gate
+## 2. Run the p95 latency gate
 
-Recompute nearest-rank p99 directly from the raw samples recorded in the JSON report (matching the `staging-watercooler-latency-gate` job in `.github/workflows/ci-staging.yml`):
+Recompute nearest-rank p95 directly from the raw samples recorded in the JSON report (matching the `staging-watercooler-latency-gate` job in `.github/workflows/ci-staging.yml`):
 
 ```bash
 node scripts/check-watercooler-latency.mjs docs/verification/g19-fuzzy-recall-latency.json
@@ -66,14 +67,14 @@ node scripts/check-watercooler-latency.mjs docs/verification/g19-fuzzy-recall-la
 Expected passing output shape:
 
 ```text
-watercooler staging gate: PASS - live agent query <ms> ms (<n> adjacent repo member(s)), p99 <ms> ms over 50 samples (limit 1000 ms, minimum 50 samples)
+watercooler staging gate: PASS - live agent query <ms> ms (<n> adjacent repo member(s)), p95 <ms> ms over 100 samples (limit 1000 ms, minimum 100 samples)
 ```
 
 Gate thresholds (the gate also validates the live agent smoke — it fails when the plain agent query missed HTTP 200 with verified adjacent-repo records inside 1,000 ms, when no verified discovery or scoped recall passed, or when the report is marked failed):
 
-- **Clean target:** `p99 <= 900 ms` and agent query `<= 900 ms` (exits `0`, no warnings).
-- **Warning band:** `900 ms < latency <= 1000 ms` (exits `0` with a `::warning::` line).
-- **Failure:** any latency above 1,000 ms, fewer than 50 usable samples, non-consecutive sample indexes, a failed live agent smoke, or a missing/malformed report (exits `1`).
+- **Clean target:** `p95 <= 900 ms` and agent query `<= 900 ms` (exits `0`, no warnings).
+- **Warning band:** `900 ms < latency < 1000 ms` (exits `0` with a `::warning::` line).
+- **Failure:** p95 at or above 1,000 ms, fewer than 100 usable samples, any sample that failed or found nothing (the gate counts every sample), non-consecutive sample indexes, a failed live agent smoke, or a missing/malformed report (exits `1`).
 
 ## 3. Verification checklist
 
@@ -97,8 +98,8 @@ Confirm every item before treating a run as passed:
 ### Sub-1s latency
 
 - [ ] Plain live agent recall latency is under 1,000 ms (`agentQuery.ms < 1000` in the report JSON and `agent-recall-adjacent-repo` stdout line).
-- [ ] `fuzzy-p50-p95-under-budget` reports `PASS`: `50/50` consecutive fuzzy samples returned HTTP 200 with `discoveries > 0` and no `unavailable` field, and `latencyMs.p50`, `latencyMs.p95`, and `latencyMs.slowest` are all `< 1000` ms.
-- [ ] `node scripts/check-watercooler-latency.mjs <report.json>` exited `0` with `PASS`, `>= 50` consecutive usable samples, and `p99 <= 1000 ms`.
+- [ ] `fuzzy-p50-p95-under-budget` reports `PASS`: `100/100` consecutive fuzzy samples returned HTTP 200 with `discoveries > 0` and no `unavailable` field, and `latencyMs.p95` is `< 1000` ms (`latencyMs.p50` and `latencyMs.slowest` are diagnostic fields in the report).
+- [ ] `node scripts/check-watercooler-latency.mjs <report.json>` exited `0` with `PASS`, `>= 100` consecutive usable samples, and `p95 < 1000 ms`.
 
 ### Evidence and privacy hygiene
 
@@ -129,13 +130,13 @@ Requirements and differences in external mode:
 
 ## 5. Optional: in-process operation-dispatch and isolation canary check
 
-To additionally verify the shared `recall` operation dispatch and confirm an unreadable project namespace never leaks into recall or watercooler discovery across 50 consecutive calls:
+To additionally verify the shared `recall` operation dispatch and confirm an unreadable project namespace never leaks into recall or watercooler discovery across 100 consecutive calls:
 
 ```bash
 node --conditions=remnic-source --import tsx scripts/bench/cross-repo-watercooler-recall.ts
 ```
 
-Confirm the output ends with `PASS  live cross-repo watercooler recall`, `50/50` adjacent-repo discoveries with source repo keys, `0/50` unreadable-namespace canary leaks, and `p99 < 1000ms`.
+Confirm the output ends with `PASS  live cross-repo watercooler recall`, `100/100` adjacent-repo discoveries with source repo keys, `0/100` unreadable-namespace canary leaks, and `p95 < 1000ms`.
 
 ## 6. Troubleshooting
 
@@ -145,7 +146,7 @@ Confirm the output ends with `PASS  live cross-repo watercooler recall`, `50/50`
 | `search-index-warmed` fails or discoveries are empty right after seeding | Boot-time namespace discovery cached the pre-seed namespace list. | Confirm the server restarted onto the seeded corpus before `startupSearchSync` ran (handled automatically in local mode). |
 | `agent-recall-adjacent-repo` fails with no `watercooler` field | `watercoolerRecallEnabled` is not enabled on the server. | Confirm `watercoolerRecallEnabled: true` in config when testing the wired live agent path. |
 | `adjacent-knowledge-records` fails | Seeded `know_fact` / `know_fail` labels missing, swapped, or emitted on a plain fact. | Re-run with `--keep` and inspect the seeded markdown files under the staged `memory/namespaces/` directory. |
-| `fuzzy-p50-p95-under-budget` or `check-watercooler-latency.mjs` fails on latency | One or more of the 50 samples exceeded 1,000 ms (at 50 samples, nearest-rank p99 equals the slowest sample) or returned `discoveries: 0`. | Inspect `latencyMs.samples` in the `--report` JSON to see which phrasing spiked or missed, and check host CPU contention. |
+| `fuzzy-p50-p95-under-budget` or `check-watercooler-latency.mjs` fails on latency | The nearest-rank p95 of the 100 samples reached 1,000 ms, or a sample returned `discoveries: 0`. | Inspect `latencyMs.samples` in the `--report` JSON to see which phrasing spiked or missed, and check host CPU contention. |
 | `agent-recall-breakthrough-dead-end` fails | The flagless query did not surface a verified adjacent record of each kind. | Check that the probe matches both records and their stored frontmatter has the expected `know_fact` or `know_fail` tag. |
 
 ## 7. Staging CI receipt
@@ -161,5 +162,5 @@ node scripts/post-watercooler-staging-receipt.mjs docs/verification/g19-fuzzy-re
 The poster recomputes the combined gate from the raw report (same evaluator as `staging-watercooler-latency-gate`) and exits nonzero when it fails, so local wrappers can treat it as a gate.
 
 <!-- g19-watercooler-staging-receipt:start -->
-_Placeholder — the `ci/staging` job replaces this block with the combined pass/fail receipt on every run. The latest committed evidence is the [2027-01-01 receipt](./2027-01-01-watercooler-agent-smoke-receipt.json)._
+_Placeholder — the `ci/staging` job replaces this block with the combined pass/fail receipt on every run. The latest committed evidence is the [2027-01-01 receipt](./2027-01-01-watercooler-agent-smoke-receipt.json) and [p95 staging run log](./2027-01-01-watercooler-p95-staging-run.log)._
 <!-- g19-watercooler-staging-receipt:end -->

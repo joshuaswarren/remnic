@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import {
   BREAKTHROUGH_KNOWLEDGE_TAG,
   DEAD_END_KNOWLEDGE_TAG,
+  FUZZY_SAMPLE_COUNT,
   LATENCY_BUDGET_MS,
 } from "../scripts/verify-watercooler-staging.ts";
 
@@ -62,6 +63,12 @@ test("live-cross-repo-watercooler.sh exits 0 in local staging mode and prints a 
     `queryLatencyMs ${receipt.queryLatencyMs} is < ${LATENCY_BUDGET_MS}ms`
   );
   assert.ok(
+    Number.isFinite(receipt.p95LatencyMs) && receipt.p95LatencyMs >= 0 && receipt.p95LatencyMs < LATENCY_BUDGET_MS,
+    `p95LatencyMs ${receipt.p95LatencyMs} is < ${LATENCY_BUDGET_MS}ms`
+  );
+  assert.equal(receipt.sampleCount, FUZZY_SAMPLE_COUNT);
+  assert.equal(receipt.assertions.p95LatencyUnderBudget, true);
+  assert.ok(
     receipt.discoveredRecords.some(
       (record) => record.verified && record.differentRepoScope && record.repoScope !== receipt.homeRepoScope
     ),
@@ -84,6 +91,9 @@ test("live-cross-repo-watercooler.sh exits 0 in local staging mode and prints a 
   const rawReport = JSON.parse(await readFile(reportPath, "utf8"));
   assert.equal(rawReport.ok, true);
   assert.equal(rawReport.homeNamespace, receipt.homeRepoScope);
+  assert.equal(rawReport.latencyMs.samples.length, FUZZY_SAMPLE_COUNT);
+  assert.equal(rawReport.latencyMs.sampleCount, FUZZY_SAMPLE_COUNT);
+  assert.ok(rawReport.latencyMs.p95 < LATENCY_BUDGET_MS);
 });
 
 test("live-cross-repo-watercooler.sh gates external staging via env vars on adjacent-repo and dead-end records", async (t) => {
