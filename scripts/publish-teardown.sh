@@ -189,7 +189,7 @@ fi
 # H1: "# Teardown #<N> — <title>"
 h1="$(awk 'NF { print; exit }' "$rel")"
 # Alternation, not a bracket: bash 5.3 never matches a multibyte dash inside [...].
-h1_re='^# Teardown #([0-9]+) (—|-) (.*)$'
+h1_re='^# Teardown #([1-9][0-9]*) (—|-) (.*)$'
 teardown_n=""
 title=""
 if [[ "$h1" =~ $h1_re ]]; then

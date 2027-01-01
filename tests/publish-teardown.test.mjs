@@ -175,4 +175,8 @@ test("never hands out or accepts a number the README already uses", options, (t)
     assert.equal(run.status, status, run.output);
     if (status) assert.match(run.output, new RegExp(`#${n} is already used`));
   }
+
+  const [name, body] = Object.entries(teardown(4, "demo"))[0];
+  write(root, { [name]: body.replace("#4", "#04") });
+  assert.equal(publish(root, 4, "demo", "--check").status, 1, "a leading zero must not hide a used number");
 });

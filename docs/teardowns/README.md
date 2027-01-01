@@ -19,7 +19,8 @@ Write the audit into `teardowns/<YYYY-MM-DD>-<slug>.md`, add its repro script
 
 The number comes from the index and the "Next candidates" list in
 [`teardowns/README.md`](../../teardowns/README.md). Numbers used only in open PRs are not seen.
-To publish a listed candidate under its own number, remove its line from that list first.
+To publish a listed candidate under its own number, remove its line from that list, then use that
+number in the teardown's title, its repro script name and its links to the script.
 
 ## 2. Publish
 
@@ -36,8 +37,9 @@ This one command:
 - pushes the branch and opens the PR with `gh`.
 
 Evidence files are every `teardowns/<YYYY-MM-DD>-<slug>.*` file and every file the teardown links
-to. A linked file in a subdirectory brings that whole subdirectory. Linked markdown and files
-outside `teardowns/` are added only if not yet committed.
+to, plus `scripts/` files that share the repro script's name. A linked file in a subdirectory
+brings that whole subdirectory, unless it is markdown. Linked markdown and files outside
+`teardowns/` are added on their own, and only if not yet committed.
 
 The command refuses to add a teardown to another teardown's branch. If `gh` is missing or not
 logged in, it still pushes the branch and says that it skipped the PR.
