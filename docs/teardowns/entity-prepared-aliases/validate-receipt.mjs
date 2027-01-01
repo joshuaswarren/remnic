@@ -79,7 +79,9 @@ function rowProblems(row, expected, label) {
 
 function measuredProblems(receipt) {
   const problems = [];
-  if (!/^[0-9a-f]{40}$/.test(receipt.commit)) problems.push("commit must be a full 40-hex sha");
+  if (!isText(receipt.commit) || !/^[0-9a-f]{40}$/.test(receipt.commit)) {
+    problems.push("commit must be a full 40-hex sha");
+  }
   if (!hasKeys(receipt.hardware, HARDWARE_KEYS) || !Object.values(receipt.hardware).every(isText)) {
     problems.push(`hardware must be non-empty strings for exactly ${HARDWARE_KEYS.join(", ")}`);
   }

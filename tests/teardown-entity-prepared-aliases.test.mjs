@@ -101,6 +101,7 @@ test("the validator ties results to the status and the verdict to the rows", () 
 
   assert.equal(problemsWith(measured(), () => {}), "");
   const broken = (change) => problemsWith(measured(), change);
+  assert.match(broken((r) => { r.commit = [r.commit]; }), /commit must be a full 40-hex sha/);
   assert.match(broken((r) => { r.rows[1].identicalCandidates = false; }), /verdict must be not-reproduced/);
   assert.match(broken((r) => { r.rows[0].indexedPairs = r.rows[0].baselinePairs; }), /verdict must be not-reproduced/);
   assert.match(broken((r) => { r.rows[2].baselinePairs += 1; }), /rows\[2\]\.baselinePairs must be aliases \* turns/);
