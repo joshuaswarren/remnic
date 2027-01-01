@@ -56,6 +56,8 @@ Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
 Teardown #10: [does the scoped LCM search stop ranking archive-wide hits?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/lcm-prefix-bm25/README.md), scaffolded with a pinned measured JSON receipt.
 
+Teardown #11: [does the dense-link index cut endpoint reads in the graph-recall adjacency build?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/graph-dense-links/README.md), scaffolded with a pinned empty JSON receipt stub whose `reproduce` mode fails cleanly until a receipt is pinned.
+
 ## Index
 
 | # | Date | Teardown | Repro script |
