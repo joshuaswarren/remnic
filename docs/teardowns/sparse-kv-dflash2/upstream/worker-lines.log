@@ -1,0 +1,12 @@
+52656198707 ls-worker-llamacpp: verify_limit=3
+52656198707 ls-worker-llamacpp: in-worker drafter admitted, 5 target logit rows bitwise unchanged
+52656198707 ls-worker-llamacpp: managed economics off - drafting loses over 765 rounds
+52664518945 ls-worker-llamacpp: verify_limit=3
+52664518945 ls-worker-llamacpp: in-worker drafter admitted, 5 target logit rows bitwise unchanged
+52664518945 ls-worker-llamacpp: managed economics off - drafting loses over 758 rounds
+52672308452 ls-worker-llamacpp: verify_limit=1
+52672308452 ls-worker-llamacpp: in-worker drafter admitted, 3 target logit rows bitwise unchanged
+52677186447 ls-worker-llamacpp: verify_limit=1
+52677186447 ls-worker-llamacpp: in-worker drafter admitted, 3 target logit rows bitwise unchanged
+52682493668 ls-worker-llamacpp: verify_limit=1
+52682493668 ls-worker-llamacpp: in-worker drafter admitted, 3 target logit rows bitwise unchanged

@@ -95,6 +95,14 @@ export class SecureStoreDecryptError extends Error {
   }
 }
 
+/** An encrypted file has a valid file header but an incomplete envelope header. */
+export class SecureStoreTruncatedEnvelopeError extends Error {
+  constructor(length: number) {
+    super(`envelope too short: need ≥ ${ENVELOPE_HEADER_SIZE} bytes, got ${length}`);
+    this.name = "SecureStoreTruncatedEnvelopeError";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Magic header
 // ---------------------------------------------------------------------------
@@ -217,9 +225,9 @@ export function encryptFileBody(plain: string | Buffer, key: Buffer, aad?: Buffe
  * Decrypt a buffer produced by `encryptFileBody` and return the
  * original UTF-8 content.
  *
- * Throws `SecureStoreDecryptError` on auth failure (wrong key or
- * tampered ciphertext). Throws a plain `Error` for structural problems
- * (truncated buffer, wrong magic, unsupported version).
+ * Throws `SecureStoreDecryptError` on auth failure (wrong key or tampered
+ * ciphertext), and `SecureStoreTruncatedEnvelopeError` on a short envelope.
+ * Other format errors (e.g. unsupported versions) still throw plain `Error`.
  */
 export function decryptFileBody(buf: Buffer, key: Buffer, aad?: Buffer): Buffer {
   if (!isEncryptedFile(buf)) {
@@ -236,6 +244,9 @@ export function decryptFileBody(buf: Buffer, key: Buffer, aad?: Buffer): Buffer 
     throw new Error(`decryptFileBody: unknown flags byte 0x${flags.toString(16).padStart(2, "0")}`);
   }
   const envelope = buf.subarray(MAGIC_HEADER_SIZE);
+  if (envelope.length < ENVELOPE_HEADER_SIZE) {
+    throw new SecureStoreTruncatedEnvelopeError(envelope.length);
+  }
   parseEnvelope(envelope);
   try {
     return openEnvelope(key, envelope, aad ? { aad } : {});

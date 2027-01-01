@@ -177,13 +177,10 @@ export class EntitySynthesisCoordinator {
       || config.entitySynthesisMaxTokens <= 0
     ) return 0;
     const storage = await this.deps.getStorage(namespace);
-    const queued = await storage.refreshEntitySynthesisQueue();
+    const queued = await storage.refreshEntitySynthesisQueue(maxEntities);
     let processed = 0;
-    let attempted = 0;
 
-    for (const entityName of queued) {
-      if (attempted >= maxEntities) break;
-      attempted += 1;
+    for (const entityName of queued.slice(0, maxEntities)) {
       try {
         const raw = await storage.readEntity(entityName);
         if (!raw) continue;

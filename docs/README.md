@@ -112,6 +112,7 @@ packaged adapter is.
 - [Import / export](import-export.md) — Portable backups and migration between stores.
 - [Model lab](model-lab.md) — Reproducible recipes to fine-tune the small local classification models the extraction pipeline can use.
 - [Codex credit reconciliation](benchmarks/codex-credit-reconciliation.md) — Conservative recovery for blocked bounded-benchmark ledgers.
+- [Watercooler verification runbook](verification/watercooler-discovery-runbook.md) — Checklist for running the live cross-repo watercooler smoke script and verifying adjacent-repo records and sub-1s latency.
 
 ### Benchmarking and evaluation
 

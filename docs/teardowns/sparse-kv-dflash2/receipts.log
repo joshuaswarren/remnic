@@ -1,0 +1,17 @@
+[receipt] input=768 root=256 seed=0 prompts=b2940ee9013193f05224b2a90537d2a29e2cc726c1c8ed05123b942ab3ae4d24
+[receipt] stock evaluated=3072 generated=128 identical=4/4 effective=20.466 tok/s
+[receipt] DFlash2 evaluated=2048 generated=128 identical=4/4 effective=9.881 tok/s
+[receipt] lease-only evaluated=2048 generated=128 identical=4/4 effective=11.655 tok/s
+[receipt] paired=0.484x ci95=[0.445,0.527] decode=3.636->3.491 ratio=0.960x accepted=0/8 verdict=FAIL
+[receipt] no draft accepted: 8 offered, 0 accepted
+[receipt] speedup 0.484x below 2.0x
+[receipt] bootstrap 95% lower bound 0.445x not above 1.8x
+[receipt] upstream combined run=52656198707 root=4096/4096 gen=128 prompts=cfb438b6 paired=2.207x ci95=[2.189,2.225] identical=14/16 verify_width=3 accepted=2/84 decode=0.946x verdict=FAIL
+[receipt] upstream combined run=52664518945 root=4096/4096 gen=64 prompts=cfb438b6 paired=2.891x ci95=[2.874,2.908] identical=12/16 verify_width=3 accepted=3/54 decode=0.938x verdict=FAIL
+[receipt] upstream combined run=52672308452 root=2048/2048 gen=64 prompts=51e0cc88 paired=1.689x ci95=[1.677,1.702] identical=16/16 verify_width=1 accepted=0/64 decode=0.956x verdict=FAIL
+[receipt] upstream combined run=52677186447 root=4096/4096 gen=64 prompts=7b6c48ce paired=2.896x ci95=[2.849,2.930] identical=16/16 verify_width=1 accepted=54/122 decode=0.925x verdict=PASS
+[receipt] upstream combined run=52682493668 root=4096/4096 gen=64 prompts=7b6c48ce paired=2.886x ci95=[2.850,2.915] identical=16/16 verify_width=1 accepted=71/138 decode=0.934x verdict=PASS
+[receipt] upstream lease-only run=52672308452 root=2048/2048 gen=64 prompts=51e0cc88 paired=1.769x ci95=[1.763,1.774] identical=16/16 verdict=FAIL
+[receipt] upstream lease-only run=52677186447 root=4096/4096 gen=64 prompts=cfb438b6 paired=2.958x ci95=[2.946,2.970] identical=16/16 verdict=PASS
+[receipt] upstream lease-only run=52682493668 root=4096/4096 gen=64 prompts=cfb438b6 paired=2.981x ci95=[2.971,2.989] identical=16/16 verdict=PASS
+[receipt] SKIP live inference (use --live DIR)

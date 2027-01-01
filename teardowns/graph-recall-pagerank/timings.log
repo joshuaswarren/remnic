@@ -1,0 +1,115 @@
+[receipt] host: Linux x86_64, AMD FX-8370 Eight-Core Processor
+Graph Activation ABBA Benchmark (nodes=5000, hubEdges=28899, sparseEdges=9871, reps=3 x ABBA)
+budget nodes=5000 iterations=8 hops=3 seeds=8
+map-ops corpus=hub nodes=5000 queries=6 legacy=662330 fast=0
+accuracy corpus=hub nodes=5000 queries=6 results=3084 identical=3084
+results-sha256 corpus=hub nodes=5000 queries=6 legacy=8e83e9c87d822e5819347c0109ee42e17e711ddd8d1685131ee1bd793ec915aa fast=8e83e9c87d822e5819347c0109ee42e17e711ddd8d1685131ee1bd793ec915aa
+timing-ms-per-query corpus=hub nodes=5000 queries=6 legacy=14.900 fast=0.818
+memory-bytes-per-query corpus=hub nodes=5000 queries=6 legacy=14781855 fast=232207
+map-ops corpus=sparse nodes=5000 queries=24 legacy=323210 fast=0
+accuracy corpus=sparse nodes=5000 queries=24 results=4461 identical=4461
+results-sha256 corpus=sparse nodes=5000 queries=24 legacy=051fb1c9c6573f6c7c986d2982b1cd5da0fe046e9558b06353f21db19c8c3cd4 fast=051fb1c9c6573f6c7c986d2982b1cd5da0fe046e9558b06353f21db19c8c3cd4
+timing-ms-per-query corpus=sparse nodes=5000 queries=24 legacy=2.114 fast=0.167
+memory-bytes-per-query corpus=sparse nodes=5000 queries=24 legacy=2325592 fast=94731
+
+=== Warm spreadingActivation (hub graph, 6 queries/batch, default config) ===
+  legacy : 13.99 ms/query median (14.26 mean)
+  fast   : 0.71 ms/query median (0.75 mean)
+  speedup: 19.58x median (19.04x mean)
+
+=== Warm spreadingActivation (sparse graph, 24 queries/batch, default config) ===
+  legacy : 2.07 ms/query median (2.06 mean)
+  fast   : 0.15 ms/query median (0.15 mean)
+  speedup: 13.95x median (13.73x mean)
+
+=== applyPageRankRefinement (514 candidates, 8 iterations) ===
+  legacy : 10.74 ms/call median (11.04 mean)
+  fast   : 1.82 ms/call median (2.46 mean)
+  speedup: 5.91x median (4.49x mean)
+
+=== First-visit spreadingActivation (hub graph, cold lazy materialization, 1 query) ===
+  legacy : 14.20 ms/query median (17.63 mean)
+  fast   : 3.20 ms/query median (3.56 mean)
+  speedup: 4.44x median (4.95x mean)
+
+ALL PARITY GATES PASSED (bit-identical output across every ABBA rep).
+[receipt] timing-ms-per-query corpus=hub nodes=5000 queries=6 legacy=14.900 fast=0.818
+[receipt] memory-bytes-per-query corpus=hub nodes=5000 queries=6 legacy=14781855 fast=232207
+[receipt] timing-ms-per-query corpus=sparse nodes=5000 queries=24 legacy=2.114 fast=0.167
+[receipt] memory-bytes-per-query corpus=sparse nodes=5000 queries=24 legacy=2325592 fast=94731
+Graph Activation ABBA Benchmark (nodes=10000, hubEdges=58899, sparseEdges=19871, reps=3 x ABBA)
+budget nodes=10000 iterations=8 hops=3 seeds=8
+map-ops corpus=hub nodes=10000 queries=6 legacy=1343330 fast=0
+accuracy corpus=hub nodes=10000 queries=6 results=6084 identical=6084
+results-sha256 corpus=hub nodes=10000 queries=6 legacy=62cddc19af352d896c04f605a7a059ee531de1fbd6f77085d5311cc23022db1d fast=62cddc19af352d896c04f605a7a059ee531de1fbd6f77085d5311cc23022db1d
+timing-ms-per-query corpus=hub nodes=10000 queries=6 legacy=33.846 fast=1.443
+memory-bytes-per-query corpus=hub nodes=10000 queries=6 legacy=28947633 fast=481497
+map-ops corpus=sparse nodes=10000 queries=24 legacy=329061 fast=0
+accuracy corpus=sparse nodes=10000 queries=24 results=4535 identical=4535
+results-sha256 corpus=sparse nodes=10000 queries=24 legacy=ad32175282b174f41f4a9e975a72915600cb3c9d69ac6bd832d03d8e038c24ba fast=ad32175282b174f41f4a9e975a72915600cb3c9d69ac6bd832d03d8e038c24ba
+timing-ms-per-query corpus=sparse nodes=10000 queries=24 legacy=2.070 fast=0.168
+memory-bytes-per-query corpus=sparse nodes=10000 queries=24 legacy=2361323 fast=86449
+
+=== Warm spreadingActivation (hub graph, 6 queries/batch, default config) ===
+  legacy : 32.13 ms/query median (32.44 mean)
+  fast   : 1.42 ms/query median (1.42 mean)
+  speedup: 22.67x median (22.90x mean)
+
+=== Warm spreadingActivation (sparse graph, 24 queries/batch, default config) ===
+  legacy : 1.99 ms/query median (2.00 mean)
+  fast   : 0.17 ms/query median (0.17 mean)
+  speedup: 12.05x median (11.68x mean)
+
+=== applyPageRankRefinement (1014 candidates, 8 iterations) ===
+  legacy : 27.04 ms/call median (27.16 mean)
+  fast   : 4.08 ms/call median (5.76 mean)
+  speedup: 6.62x median (4.72x mean)
+
+=== First-visit spreadingActivation (hub graph, cold lazy materialization, 1 query) ===
+  legacy : 32.80 ms/query median (32.93 mean)
+  fast   : 5.05 ms/query median (5.12 mean)
+  speedup: 6.49x median (6.44x mean)
+
+ALL PARITY GATES PASSED (bit-identical output across every ABBA rep).
+[receipt] timing-ms-per-query corpus=hub nodes=10000 queries=6 legacy=33.846 fast=1.443
+[receipt] memory-bytes-per-query corpus=hub nodes=10000 queries=6 legacy=28947633 fast=481497
+[receipt] timing-ms-per-query corpus=sparse nodes=10000 queries=24 legacy=2.070 fast=0.168
+[receipt] memory-bytes-per-query corpus=sparse nodes=10000 queries=24 legacy=2361323 fast=86449
+Graph Activation ABBA Benchmark (nodes=20000, hubEdges=118899, sparseEdges=39871, reps=3 x ABBA)
+budget nodes=20000 iterations=8 hops=3 seeds=8
+map-ops corpus=hub nodes=20000 queries=6 legacy=2705330 fast=0
+accuracy corpus=hub nodes=20000 queries=6 results=12084 identical=12084
+results-sha256 corpus=hub nodes=20000 queries=6 legacy=6f540108ea2f69ad7cacf53c1584f76dc9e534e70fb99a510196b591200fcd8d fast=6f540108ea2f69ad7cacf53c1584f76dc9e534e70fb99a510196b591200fcd8d
+timing-ms-per-query corpus=hub nodes=20000 queries=6 legacy=74.747 fast=2.771
+memory-bytes-per-query corpus=hub nodes=20000 queries=6 legacy=57900032 fast=962755
+map-ops corpus=sparse nodes=20000 queries=24 legacy=331999 fast=0
+accuracy corpus=sparse nodes=20000 queries=24 results=4572 identical=4572
+results-sha256 corpus=sparse nodes=20000 queries=24 legacy=8e081bc076e930de07c7e90344011c741322d3c033bd3cd56759e6d7ccb604be fast=8e081bc076e930de07c7e90344011c741322d3c033bd3cd56759e6d7ccb604be
+timing-ms-per-query corpus=sparse nodes=20000 queries=24 legacy=2.128 fast=0.160
+memory-bytes-per-query corpus=sparse nodes=20000 queries=24 legacy=2380184 fast=85550
+
+=== Warm spreadingActivation (hub graph, 6 queries/batch, default config) ===
+  legacy : 73.56 ms/query median (74.43 mean)
+  fast   : 2.64 ms/query median (2.71 mean)
+  speedup: 27.83x median (27.49x mean)
+
+=== Warm spreadingActivation (sparse graph, 24 queries/batch, default config) ===
+  legacy : 2.16 ms/query median (2.15 mean)
+  fast   : 0.15 ms/query median (0.16 mean)
+  speedup: 13.97x median (13.63x mean)
+
+=== applyPageRankRefinement (2014 candidates, 8 iterations) ===
+  legacy : 60.87 ms/call median (60.52 mean)
+  fast   : 8.21 ms/call median (9.87 mean)
+  speedup: 7.41x median (6.13x mean)
+
+=== First-visit spreadingActivation (hub graph, cold lazy materialization, 1 query) ===
+  legacy : 72.87 ms/query median (72.64 mean)
+  fast   : 9.27 ms/query median (9.74 mean)
+  speedup: 7.86x median (7.46x mean)
+
+ALL PARITY GATES PASSED (bit-identical output across every ABBA rep).
+[receipt] timing-ms-per-query corpus=hub nodes=20000 queries=6 legacy=74.747 fast=2.771
+[receipt] memory-bytes-per-query corpus=hub nodes=20000 queries=6 legacy=57900032 fast=962755
+[receipt] timing-ms-per-query corpus=sparse nodes=20000 queries=24 legacy=2.128 fast=0.160
+[receipt] memory-bytes-per-query corpus=sparse nodes=20000 queries=24 legacy=2380184 fast=85550

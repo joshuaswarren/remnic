@@ -1,5 +1,7 @@
 import path from "node:path";
 import { log } from "./logger.js";
+import { clearQmdResultCaches } from "./memory-cache.js";
+import { getHotQuery, queryEmbeddingKey, setHotQuery } from "./qmd-recall-cache.js";
 import {
   resolveMemoryLifecycleCapabilities,
   resolveLocalLlmCapabilities,
@@ -594,6 +596,7 @@ export class EmbeddingFallback {
           if (!index.entries[memoryId]) continue;
           delete index.entries[memoryId];
           await this.saveIndex(index, { touchedIds: [memoryId], memoryId });
+          clearQmdResultCaches();
           saved = true;
         } catch (err) {
           await this.store.recordIndexWriteOutcome(err, memoryId);
@@ -752,9 +755,13 @@ export class EmbeddingFallback {
     options: { throwOnTimeout?: boolean } = {},
   ): Promise<EmbeddingResult | null> {
     try {
-      return await this.embedWithEffectiveProvider(query, provider, {
-        mode: "lookup",
-      });
+      const key = queryEmbeddingKey(this, provider, query);
+      const vector = getHotQuery<number[]>(key);
+      if (vector) return { provider, vector };
+      const result = await this.embedWithEffectiveProvider(query, provider, { mode: "lookup" });
+      // Never label a fallback vector with the failed provider's identity.
+      if (result?.provider === provider) setHotQuery(key, result.vector);
+      return result;
     } catch (err) {
       if (isLookupBackendUnavailableError(err)) {
         if (options.throwOnTimeout) {
