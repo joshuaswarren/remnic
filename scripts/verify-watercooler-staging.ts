@@ -541,6 +541,12 @@ export interface VerifiedDiscovery extends Omit<WatercoolerPattern, "members"> {
 
 type MemoryReader = (namespace: string, memoryPath: string) => Promise<string | null>;
 
+/** Canonical memories are stored as `<id>.md`; expose that id rather than the staging file's local path. */
+function memoryRecordId(memberPath: string): string {
+  const base = path.basename(memberPath);
+  return base.endsWith(".md") ? base.slice(0, -".md".length) : base;
+}
+
 function sharedTermsIn(terms: readonly string[], text: string): number {
   const haystack = text.toLowerCase();
   return terms.filter((term) => haystack.includes(term.toLowerCase())).length;
@@ -824,6 +830,14 @@ export interface WatercoolerStagingReport {
     ms: number;
     adjacentMembers: number;
     slugs: string[];
+    /** Every record the plain agent query surfaced, with the identity operators need to inspect it. */
+    records: {
+      repoSlug: string;
+      recordId: string;
+      namespace: string;
+      verified: boolean;
+      problems: string[];
+    }[];
   };
   scopedRecall?: ScopedAdjacentRecallResult;
   latencyMs: {
@@ -850,6 +864,11 @@ export function renderReport(report: WatercoolerStagingReport): string[] {
     lines.push(
       `watercooler staging: agent query answered HTTP ${report.agentQuery.status} in ${report.agentQuery.ms.toFixed(1)} ms with ${report.agentQuery.adjacentMembers} adjacent-repo member(s) from ${report.agentQuery.slugs.join(", ") || "none"}`
     );
+    for (const record of report.agentQuery.records) {
+      lines.push(
+        `watercooler staging: agent query surfaced repo slug ${record.repoSlug} record id ${record.recordId}${record.verified ? "" : ` — ${record.problems.join("; ")}`}`
+      );
+    }
   }
   if (report.scopedRecall) {
     lines.push(
@@ -1082,9 +1101,9 @@ export async function runWatercoolerStagingVerification(
     // G19 done-when: a plain agent query — no watercooler flag — against the
     // seeded multi-repo index surfaces at least one adjacent-repo record
     // inside the latency budget, and every surfaced record carries its source
-    // repo slug. A verified member is by construction adjacent and its slug
-    // matches its namespace, so the checks below only count verified members
-    // and reject any surfaced record whose payload slug is missing.
+    // repo slug and record id. A verified member is by construction adjacent
+    // and its slug matches its namespace, so the checks below only count
+    // verified members and reject any surfaced record whose identity is missing.
     let agentQuery: WatercoolerStagingReport["agentQuery"] = undefined;
     if (!external) {
       const agentDiscovery = plainParsed?.watercooler;
@@ -1094,13 +1113,21 @@ export async function runWatercoolerStagingVerification(
           : [];
       const members = agentVerified.flatMap((item) => item.members);
       const adjacent = members.filter((member) => member.verified);
-      const slugless = members.filter((member) => member.project.length === 0);
+      const records = members.map((member) => ({
+        repoSlug: member.project,
+        recordId: memoryRecordId(member.path),
+        namespace: member.namespace,
+        verified: member.verified,
+        problems: member.problems,
+      }));
+      const unidentified = records.filter((record) => record.repoSlug.length === 0 || record.recordId.length === 0);
       const slugs = [...new Set(adjacent.map((member) => member.project))].sort();
       agentQuery = {
         status: plain.status,
         ms: plain.elapsedMs,
         adjacentMembers: adjacent.length,
         slugs,
+        records,
       };
       log.record(
         "agent-recall-adjacent-repo",
@@ -1108,16 +1135,16 @@ export async function runWatercoolerStagingVerification(
           agentDiscovery !== undefined &&
           agentDiscovery.unavailable === undefined &&
           adjacent.length > 0 &&
-          slugless.length === 0 &&
+          unidentified.length === 0 &&
           plain.elapsedMs < options.latencyBudgetMs,
         [
           `plain agent query (no watercooler flag) answered HTTP ${plain.status} in ${plain.elapsedMs.toFixed(1)} ms`,
           adjacent.length > 0
-            ? `with ${adjacent.length} verified adjacent-repo member(s) from ${slugs.join(", ")}`
-            : "with no verified adjacent-repo member",
-          slugless.length > 0
-            ? `; ${slugless.length} surfaced record(s) carried no source repo slug`
-            : "; every surfaced record carries its source repo slug",
+            ? ` with ${adjacent.length} verified adjacent-repo member(s) from ${slugs.join(", ")}`
+            : " with no verified adjacent-repo member",
+          unidentified.length > 0
+            ? `; ${unidentified.length} surfaced record(s) carried no source repo slug or record id`
+            : "; every surfaced record carries its source repo slug and record id",
         ].join("")
       );
     }

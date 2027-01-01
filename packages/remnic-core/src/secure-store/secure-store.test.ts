@@ -68,7 +68,7 @@ import {
   FILE_FORMAT_FLAGS,
   FILE_FORMAT_VERSION,
   MAGIC_BYTES,
-  SecureStoreDecryptError,
+  SecureStoreTruncatedEnvelopeError,
   decryptFileBody,
   decryptMemoryDirToPlaintext,
   encryptFileBody,
@@ -287,12 +287,7 @@ test("decryptFileBody reports truncated envelopes as structural errors", () => {
   ]);
   assert.throws(
     () => decryptFileBody(truncated, Buffer.alloc(KDF_KEY_LENGTH, 0x11)),
-    (error) => {
-      assert.ok(error instanceof Error);
-      assert.equal(error instanceof SecureStoreDecryptError, false);
-      assert.match(error.message, /envelope too short/);
-      return true;
-    }
+    SecureStoreTruncatedEnvelopeError,
   );
 });
 
