@@ -4,6 +4,7 @@ import path from "node:path";
 import { abortError, isAbortError, isDeadlineAbort, raceAbort, raceTimeout, stopWaitingOnAbort, throwIfAborted } from "./abort-error.js";
 import { log } from "./logger.js";
 import { clearQmdResultCaches, getCachedQmdSearch, setCachedQmdSearch } from "./memory-cache.js";
+import { recallCacheEpoch, recallCacheScopeKey } from "./qmd-recall-cache.js";
 import { QmdDaemonSession } from "./qmd-daemon-session.js";
 import { createInflightJoiner } from "./qmd-mcp-cancel.js";
 import { qmdCurrentInstallStatus, runQmdSupportedInstall } from "./qmd-patched-build.js";
@@ -1844,9 +1845,10 @@ export class QmdClient
     // Key must capture daemon/subprocess strategies to avoid cross-instance collisions (#1335).
     const strategyFingerprint = `${this.qmdSearchStrategy}:${this.qmdSubprocessStrategy}`;
     // Cache and join only calls with the same plan (#3476, #3499).
+    const epoch = recallCacheEpoch();
     const makeCacheKey = (planFingerprint: string) =>
       createHash("sha256")
-        .update(`${strategyFingerprint}:${planFingerprint}:${col}:${n}:${optionsFingerprint}:${trimmed}`)
+        .update(JSON.stringify([epoch, recallCacheScopeKey(), strategyFingerprint, planFingerprint, col, n, optionsFingerprint, trimmed]))
         .digest("hex");
     const degrade = this.daemonAvailable && this.shouldDegradeDaemonSearch();
     const cacheKey = makeCacheKey(degrade ? "deg" : "std");
@@ -1882,7 +1884,7 @@ export class QmdClient
         if (results.length === 0) {
           log.debug("QMD daemon search returned 0 results; skipping subprocess");
         }
-        setCachedQmdSearch(makeCacheKey(degraded ? "deg" : "std"), results);
+        if (epoch === recallCacheEpoch()) setCachedQmdSearch(makeCacheKey(degraded ? "deg" : "std"), results);
         return results;
       }
       // Daemon timed out or had a transient error — skip subprocess for large
@@ -1917,7 +1919,7 @@ export class QmdClient
     // Never cache a degraded empty result: a 60s TTL hit would serve the
     // failure as a genuine no-matches WITHOUT re-reporting the degradation
     // (codex review on #1544). Only trustworthy results are cacheable.
-    if (!subprocessDegraded) {
+    if (!subprocessDegraded && epoch === recallCacheEpoch()) {
       setCachedQmdSearch(cacheKey, subprocessResults);
     }
     return subprocessResults;

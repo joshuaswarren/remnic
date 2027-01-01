@@ -140,6 +140,40 @@ test("a hub's build cost follows its links, not their square", () => {
   assert.ok(endpointReads < mirrored.length * 10, `${endpointReads} endpoint reads for ${mirrored.length} rows`);
 });
 
+test("dense entity links keep exact row order without rescanning a hub on every insert", (t) => {
+  const nodes = Array.from({ length: 129 }, (_, i) => `n${i}.md`);
+  // Grow all degrees together, so even the shorter list is long.
+  const rows = Array.from({ length: 64 }, (_, offset) =>
+    nodes.map((from, i) => edge(from, nodes[(i + offset + 1) % nodes.length]!)),
+  ).flat();
+  let reads = 0;
+  const growing = rows.map((row) => ({
+    ...row,
+    get to() {
+      reads += 1;
+      return row.to;
+    },
+  }));
+  const adj = buildActivationAdjacency(growing, 0, () => false);
+  t.diagnostic(`${reads} endpoint reads for ${rows.length} dense links`);
+  assert.ok(reads < rows.length * 24);
+  assert.deepEqual(byNode(adj), byNode(referenceAdjacency(rows, 0)));
+
+  const extra: GraphEdge[] = [
+    { ...edge("n1.md", "n0.md"), weight: 2 },
+    { ...edge("n0.md", "n1.md"), weight: 0.5 },
+    { ...edge("n0.md", "n1.md"), type: "time" },
+    { ...edge("n0.md", "n1.md"), label: "another" },
+    edge("n0.md", "n0.md"),
+    { ...edge("n0.md", "n0.md"), weight: 3 },
+  ];
+  growing.push(...extra);
+  assert.deepEqual(
+    byNode(buildActivationAdjacency(growing, 0, () => false)),
+    byNode(referenceAdjacency([...rows, ...extra], 0)),
+  );
+});
+
 test("an unchanged edge list is not walked again", () => {
   let reads = 0;
   const edges = [edge("A.md", "B.md"), edge("B.md", "C.md")].map((row) =>

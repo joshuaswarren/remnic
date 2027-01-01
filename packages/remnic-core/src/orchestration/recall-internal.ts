@@ -26,7 +26,7 @@ import {
 } from "./compounding-recall-sections.js";
 import { buildProcedureRecallSection, mergeProcedureInjections } from "../procedural/procedure-recall.js";
 import { canRecallToolScopedMemory } from "../tool-scoped-memory.js";
-import { buildQmdRecallCacheKey, getCachedQmdRecall, setCachedQmdRecall } from "../qmd-recall-cache.js";
+import { buildQmdRecallCacheKey, createRecallCacheScope, getCachedQmdRecall, setCachedQmdRecall } from "../qmd-recall-cache.js";
 import { MEMORY_ID_PATTERN } from "../recall-handles.js";
 import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.js";
 import {
@@ -650,15 +650,19 @@ export class RecallInternalCoordinator {
       return "";
     }
 
+    const withQueryCache = createRecallCacheScope(this.deps.config, {
+      namespaces: recallNamespaces, principal, connector: options.sourceConnector, query: retrievalQuery,
+    });
+
     if (interactive) {
       // ensureMinimumRetrieval is set on recallOptions in access-recall-surface before invoke;
       // minimumFallback above already upgrades no_recall → minimal for interactive plans.
       this.deps._recallWorkspaceOverrides.delete(sessionKey ?? "default");
-      return await runInteractiveRecall(this.deps, {
+      return await withQueryCache(() => runInteractiveRecall(this.deps, {
         prompt, sessionKey, options, caps, retrievalQuery, recallMode, recallNamespaces, selfNamespace,
         recallResultLimit, qmdFetchLimit, qmdHybridFetchLimit, qmdSearchOptions, namespacesEnabled,
         asOfMs, stateViewActive, recallStart, traceId, timings, policyVersion, minimumFallback,
-      });
+      }));
     }
 
     const profileStorageNamespaces = scopeProfilePlan ? recallNamespaces : [selfNamespace];
@@ -1896,7 +1900,7 @@ export class RecallInternalCoordinator {
     const qmdPhaseStartMs = Date.now();
     const qmdPhaseWaits = createQmdPhaseWaits();
     const qmdPromise = observeEnrichmentPromise(
-      (async (): Promise<QmdPhaseResult> => {
+      withQueryCache(async (): Promise<QmdPhaseResult> => {
         const t0 = Date.now();
         // Degradation accounting for this phase (#1536): everything pushed
         // after this mark belongs to this phase and is cached with its
@@ -2218,7 +2222,7 @@ export class RecallInternalCoordinator {
           }
           throw err;
         }
-      })()
+      })
         .catch((err): QmdPhaseResult => {
           if (options.abortSignal?.aborted) {
             log.debug(
@@ -4027,10 +4031,8 @@ export class RecallInternalCoordinator {
         let scoped = await awaitAssemblyStep(
           "embedding-fallback",
           async () => {
-            const embeddingResults = await this.deps.searchEmbeddingFallback(
-              retrievalQuery,
-              embeddingFetchLimit,
-            );
+            const embeddingResults = await withQueryCache(() =>
+              this.deps.searchEmbeddingFallback(retrievalQuery, embeddingFetchLimit));
             const prefilteredEmbeddingResults = applyQueryAwareCandidateFilter(
               embeddingResults,
               queryAwarePrefilter.candidatePaths,
@@ -4245,10 +4247,8 @@ export class RecallInternalCoordinator {
         let scoped = await awaitAssemblyStep(
           "embedding-fallback",
           async () => {
-            const embeddingResults = await this.deps.searchEmbeddingFallback(
-              retrievalQuery,
-              embeddingFetchLimit,
-            );
+            const embeddingResults = await withQueryCache(() =>
+              this.deps.searchEmbeddingFallback(retrievalQuery, embeddingFetchLimit));
             const prefilteredEmbeddingResults = applyQueryAwareCandidateFilter(
               embeddingResults,
               queryAwarePrefilter.candidatePaths,

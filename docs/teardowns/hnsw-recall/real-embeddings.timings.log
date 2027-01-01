@@ -1,0 +1,30 @@
+timing corpus=0 n=20000 exact-scan cpu-ms-per-query=132.76
+timing corpus=0 n=20000 m=16 ef-construction=200 build-cpu-s=306.8
+timing corpus=0 n=20000 hnsw ef=160 cpu-ms-per-query=11.12
+timing corpus=0 n=5000 exact-scan cpu-ms-per-query=10.64
+timing corpus=0 n=5000 m=16 ef-construction=200 build-cpu-s=43.7
+timing corpus=0 n=5000 hnsw ef=160 cpu-ms-per-query=7.24
+timing corpus=0 n=5000 m=8 ef-construction=200 build-cpu-s=45.1
+timing corpus=0 n=5000 m=32 ef-construction=200 build-cpu-s=41.1
+timing corpus=0 n=5000 m=16 ef-construction=100 build-cpu-s=27.2
+timing corpus=0 n=5000 m=16 ef-construction=400 build-cpu-s=65.5
+timing corpus=1 n=20000 exact-scan cpu-ms-per-query=51.76
+timing corpus=1 n=20000 m=16 ef-construction=200 build-cpu-s=301.5
+timing corpus=1 n=20000 hnsw ef=160 cpu-ms-per-query=10.02
+timing corpus=1 n=5000 exact-scan cpu-ms-per-query=11.74
+timing corpus=1 n=5000 m=16 ef-construction=200 build-cpu-s=44.8
+timing corpus=1 n=5000 hnsw ef=160 cpu-ms-per-query=8.58
+timing corpus=1 n=5000 m=8 ef-construction=200 build-cpu-s=46.5
+timing corpus=1 n=5000 m=32 ef-construction=200 build-cpu-s=42.4
+timing corpus=1 n=5000 m=16 ef-construction=100 build-cpu-s=27.4
+timing corpus=1 n=5000 m=16 ef-construction=400 build-cpu-s=64.6
+timing corpus=2 n=20000 exact-scan cpu-ms-per-query=56.47
+timing corpus=2 n=20000 m=16 ef-construction=200 build-cpu-s=312.0
+timing corpus=2 n=20000 hnsw ef=160 cpu-ms-per-query=8.68
+timing corpus=2 n=5000 exact-scan cpu-ms-per-query=10.91
+timing corpus=2 n=5000 m=16 ef-construction=200 build-cpu-s=46.1
+timing corpus=2 n=5000 hnsw ef=160 cpu-ms-per-query=6.93
+timing corpus=2 n=5000 m=8 ef-construction=200 build-cpu-s=44.4
+timing corpus=2 n=5000 m=32 ef-construction=200 build-cpu-s=42.2
+timing corpus=2 n=5000 m=16 ef-construction=100 build-cpu-s=23.9
+timing corpus=2 n=5000 m=16 ef-construction=400 build-cpu-s=64.5

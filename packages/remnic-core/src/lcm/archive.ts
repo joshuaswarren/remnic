@@ -61,18 +61,37 @@ export const estimateTokens = estimateTokenCount;
 
 const PUBLIC_LCM_SEARCH_LIMIT = 100;
 
-// ORDER BY the FTS5 rank column sorts every archive-wide match before the
-// session filter. Score only in-session hits instead, using the same global
-// BM25 statistics and rowid order for ties. Keep one MATCH cursor so SQLite
-// doesn't restart the FTS query for each message in the session.
-const SESSION_FTS_TOP_HITS = `
-  FROM lcm_messages_fts f
-  CROSS JOIN lcm_messages m ON m.id = f.rowid
-  WHERE lcm_messages_fts MATCH ?
-    AND m.session_id = ?
-  ORDER BY rank, f.rowid
-  LIMIT ?
-`;
+const FTS_SNIPPET = "snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) AS snippet";
+
+function ftsTopHits(payload: "m.content" | typeof FTS_SNIPPET, sessionId?: string, sessionPrefix?: string) {
+  const select = `SELECT m.id, m.turn_index, m.role, ${payload}, m.session_id`;
+  const scope = sessionId
+    ? { filter: "= ?", value: sessionId }
+    : sessionPrefix
+      ? { filter: "LIKE ? ESCAPE '\\'", value: `${escapeSqlLike(sessionPrefix)}%` }
+      : undefined;
+  if (!scope) {
+    return {
+      sql: `${select}, rank
+        FROM lcm_messages_fts f
+        JOIN lcm_messages m ON m.id = f.rowid
+        WHERE lcm_messages_fts MATCH ?
+        ORDER BY rank LIMIT ?`,
+      params: [],
+    };
+  }
+
+  // Native rank sorts the entire archive before filtering. Keep one MATCH cursor
+  // and score only scoped hits, retaining global BM25 statistics and rowid ties.
+  return {
+    sql: `${select}, bm25(lcm_messages_fts) AS rank
+      FROM lcm_messages_fts f
+      CROSS JOIN lcm_messages m ON m.id = f.rowid
+      WHERE lcm_messages_fts MATCH ? AND m.session_id ${scope.filter}
+      ORDER BY rank, f.rowid LIMIT ?`,
+    params: [scope.value],
+  };
+}
 
 /**
  * The restart-resume walk visits every archived chat, one id at a time. It runs on the main thread at LCM init,
@@ -399,45 +418,14 @@ export class LcmArchive {
       const cappedLimit = normalizeSearchLimit(limit);
       if (cappedLimit === 0) return [];
 
-      let sql: string;
-      const params: unknown[] = [ftsQuery];
-
-      if (sessionId) {
-        sql = `
-          SELECT m.id, m.turn_index, m.role, m.content, m.session_id, bm25(lcm_messages_fts) AS rank
-          ${SESSION_FTS_TOP_HITS}
-        `;
-        params.push(sessionId, cappedLimit);
-      } else if (sessionPrefix) {
-        sql = `
-          SELECT m.id, m.turn_index, m.role, m.content, m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-            AND m.session_id LIKE ? ESCAPE '\\'
-          ORDER BY rank
-          LIMIT ?
-        `;
-        params.push(`${escapeSqlLike(sessionPrefix)}%`, cappedLimit);
-      } else {
-        sql = `
-          SELECT m.id, m.turn_index, m.role, m.content, m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-          ORDER BY rank
-          LIMIT ?
-        `;
-        params.push(cappedLimit);
-      }
-
+      const { sql, params } = ftsTopHits("m.content", sessionId, sessionPrefix);
       const firstPassLimit = Math.min(
         PUBLIC_LCM_SEARCH_LIMIT,
         Math.max(cappedLimit, FTS_BM25_TWO_PASS_SEED_HITS),
       );
-      params[params.length - 1] = firstPassLimit;
-      // SAFETY: each SELECT branch above projects `id, turn_index, role, content, session_id, rank`.
-      const rows = this.prepared(sql).all(...params) as Array<{
+      const stmt = this.prepared(sql);
+      // SAFETY: ftsTopHits projects the message fields with the requested content column.
+      const rows = stmt.all(ftsQuery, ...params, firstPassLimit) as Array<{
         id: number;
         turn_index: number;
         role: string;
@@ -454,9 +442,8 @@ export class LcmArchive {
         sessionId,
         sessionPrefix,
         (expansionQuery, passLimit) => {
-          const expansionParams = [expansionQuery, ...params.slice(1, -1), passLimit];
           // SAFETY: expansion reuses the first-pass SELECT shape on lcm_messages rows.
-          return this.prepared(sql).all(...expansionParams) as typeof rows;
+          return stmt.all(expansionQuery, ...params, passLimit) as typeof rows;
         },
       );
 
@@ -489,43 +476,9 @@ export class LcmArchive {
     sessionId?: string,
     sessionPrefix?: string,
   ): FtsSnippetRow[] {
-    let sql: string;
-    const params: unknown[] = [ftsQuery];
-
-    if (sessionId) {
-      sql = `
-          SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, bm25(lcm_messages_fts) AS rank
-          ${SESSION_FTS_TOP_HITS}
-        `;
-      params.push(sessionId, limit);
-    } else if (sessionPrefix) {
-      sql = `
-          SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-            AND m.session_id LIKE ? ESCAPE '\\'
-          ORDER BY rank
-          LIMIT ?
-        `;
-      params.push(`${escapeSqlLike(sessionPrefix)}%`, limit);
-    } else {
-      sql = `
-          SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-          ORDER BY rank
-          LIMIT ?
-        `;
-      params.push(limit);
-    }
-
+    const { sql, params } = ftsTopHits(FTS_SNIPPET, sessionId, sessionPrefix);
     // SAFETY: the statement selects the FTS snippet row shape declared in FtsSnippetRow.
-    return this.prepared(sql).all(...params) as FtsSnippetRow[];
+    return this.prepared(sql).all(ftsQuery, ...params, limit) as FtsSnippetRow[];
   }
 
   private fetchMessageBodiesByIds(ids: readonly number[]): string[] {

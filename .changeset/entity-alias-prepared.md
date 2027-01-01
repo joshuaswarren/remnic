@@ -1,0 +1,7 @@
+---
+"@remnic/core": patch
+---
+
+Per-index prepared-alias table and token inverted index for entity-candidate resolution: `resolveExplicitCandidates`, `resolveLanguageIndependentExplicitCandidates`, and `resolveRecentTurnCandidates` previously re-ran `normalizeEntityText` + `tokenize` + `containsPhrase` across every alias for every query and recent turn (O(entities × aliases × turns)). Aliases are now normalized, tokenized, and pre-classified once per immutable index object via a WeakMap-keyed `PreparedEntityAliases` table (`entity-prepared-aliases.ts`), with a lazy `canonicalIdsByAlias` map, a pure-ASCII fast path for normalization and phrase matching (falling back verbatim to `normalizeEntityText` / `containsPhrase` for non-ASCII/CJK inputs), zero-allocation token overlap scoring, and a token inverted index (`candidateEntriesForQuery`) that narrows ASCII queries to matching entries in exact ascending index order. Parity is pinned against the independent pre-change `legacyScoreAliasMatch` oracle across ASCII, Unicode, Japanese/Korean particle, 1-char, and affix cases in `entity-alias-score.test.ts`. Measured on the corrected independent-oracle ABBA benchmark (`scripts/bench-entity-alias-prepared.ts`, 300 entities × 4 aliases × 8 turns, exact candidate-map parity gate): cold prepare+scan 4.4x–4.8x faster (`25.7–40.9ms → 5.4–9.2ms`), warm WeakMap scan 11.5x–27.5x faster (`20.3–41.9ms → 0.92–2.10ms`).
+
+Stability: stable

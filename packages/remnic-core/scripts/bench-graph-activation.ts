@@ -15,14 +15,23 @@
  * so JIT warmth, GC, and host load hit both sides equally. Every rep runs an
  * exact `deepEqual` parity gate — any divergence fails immediately with exit 1.
  *
+ * Before the ABBA arms it prints one receipt line per metric and corpus for the
+ * warm default config. budget, map-ops, accuracy and results-sha256 repeat
+ * exactly; timing and memory do not. `--variant=legacy|fast` turns the ablation
+ * off: that kernel's receipts are printed alone and the ABBA arms are skipped.
+ *
  * Usage:
  *   node --conditions=remnic-source --import tsx \
- *     packages/remnic-core/scripts/bench-graph-activation.ts [--nodes=N] [--reps=N]
+ *     packages/remnic-core/scripts/bench-graph-activation.ts [--nodes=N] [--reps=N] \
+ *     [--queriesPerRep=N] [--variant=both|legacy|fast]
  */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
+import { isDeepStrictEqual } from "node:util";
+import { GCProfiler } from "node:v8";
 
 import type { GraphEdge, GraphType } from "../src/graph.js";
 import { buildIndexedActivationAdjacency } from "../src/graph-activation-adjacency.js";
@@ -39,18 +48,31 @@ import {
   type ActivationPathCandidate,
 } from "../src/graph-path-reconstruction.js";
 
+interface PerVariant<T> {
+  legacy: T;
+  fast: T;
+}
+
+type Variant = keyof PerVariant<unknown>;
+
 interface Options {
   nodes: number;
   reps: number;
   queriesPerRep: number;
+  variants: Variant[];
 }
 
 function parseOptions(argv: string[]): Options {
-  const opts: Options = { nodes: 20_000, reps: 7, queriesPerRep: 6 };
+  const opts: Options = { nodes: 20_000, reps: 7, queriesPerRep: 6, variants: ["legacy", "fast"] };
   for (const arg of argv) {
     const match = /^--(\w+)=(.+)$/.exec(arg);
-    if (!match) continue;
+    if (!match) throw new Error(`unrecognized argument "${arg}"`);
     const key = match[1];
+    if (key === "variant") {
+      if (match[2] === "legacy" || match[2] === "fast") opts.variants = [match[2]];
+      else if (match[2] !== "both") throw new Error(`--variant must be both, legacy or fast, got "${match[2]}"`);
+      continue;
+    }
     const value = Number(match[2]);
     if (!Number.isInteger(value) || value < 1) {
       throw new Error(`--${key} must be a positive integer, got "${match[2]}"`);
@@ -58,6 +80,7 @@ function parseOptions(argv: string[]): Options {
     if (key === "nodes") opts.nodes = value;
     else if (key === "reps") opts.reps = value;
     else if (key === "queriesPerRep") opts.queriesPerRep = value;
+    else throw new Error(`unrecognized argument "${arg}"`);
   }
   return opts;
 }
@@ -526,6 +549,21 @@ function countMapOps(run: () => void): number {
   return ops;
 }
 
+/** Heap bytes allocated by `run`, adding back what each GC freed while it ran. */
+function allocatedBytes(run: () => void): number {
+  const profiler = new GCProfiler();
+  profiler.start();
+  const before = process.memoryUsage().heapUsed;
+  run();
+  const grown = process.memoryUsage().heapUsed - before;
+  return profiler
+    .stop()
+    .statistics.reduce(
+      (sum, gc) => sum + gc.beforeGC.heapStatistics.usedHeapSize - gc.afterGC.heapStatistics.usedHeapSize,
+      grown,
+    );
+}
+
 const opts = parseOptions(process.argv.slice(2));
 const hub = makeHubCorpus(opts.nodes);
 const sparse = makeSparseCorpus(opts.nodes);
@@ -557,6 +595,59 @@ const sparseIndexedFast = buildIndexedActivationAdjacency(sparse.edges, DEFAULT_
 console.log(
   `Graph Activation ABBA Benchmark (nodes=${opts.nodes}, hubEdges=${hub.edges.length}, sparseEdges=${sparse.edges.length}, reps=${opts.reps} x ABBA)`,
 );
+
+console.log(
+  `budget nodes=${opts.nodes} iterations=${DEFAULT_TRAVERSAL.iterations} hops=${DEFAULT_TRAVERSAL.steps} seeds=${hubQueries[0]!.length}`,
+);
+for (const [corpus, queries, legacyAdj, indexed] of [
+  ["hub", hubQueries, hubAdjLegacy, hubIndexedFast],
+  ["sparse", sparseQueries, sparseAdjLegacy, sparseIndexedFast],
+] as const) {
+  const runBatch = (variant: Variant, iterations = DEFAULT_TRAVERSAL.iterations): SpreadingActivationResult[] =>
+    queries.flatMap((seeds) => {
+      const traversal = { ...DEFAULT_TRAVERSAL, iterations, seeds };
+      return variant === "legacy"
+        ? legacySpreadingActivation(legacyAdj, traversal)
+        : runSpreadingActivationSync(indexed, traversal);
+    });
+  const label = `corpus=${corpus} nodes=${opts.nodes} queries=${queries.length}`;
+  const printReceipt = (metric: string, measure: (variant: Variant) => string | number): void =>
+    console.log(`${metric} ${label} ${opts.variants.map((variant) => `${variant}=${measure(variant)}`).join(" ")}`);
+
+  // This first batch also materializes the fast kernel's buffers, so everything below runs warm.
+  const results: PerVariant<SpreadingActivationResult[]> = { legacy: [], fast: [] };
+  for (const variant of opts.variants) results[variant] = runBatch(variant);
+
+  // Map operations the PageRank pass adds: the same queries at 8 iterations minus at 0.
+  printReceipt("map-ops", (variant) => {
+    const withPageRank = countMapOps(() => runBatch(variant));
+    return withPageRank - countMapOps(() => runBatch(variant, 0));
+  });
+  if (opts.variants.length === 2) {
+    const identical = results.fast.filter((result, i) => isDeepStrictEqual(result, results.legacy[i])).length;
+    const total = Math.max(results.legacy.length, results.fast.length);
+    console.log(`accuracy ${label} results=${total} identical=${identical}`);
+  }
+  printReceipt("results-sha256", (variant) =>
+    createHash("sha256")
+      .update(JSON.stringify(results[variant].map(({ path, score }) => [path, score])))
+      .digest("hex"),
+  );
+
+  const samples: PerVariant<number[]> = { legacy: [], fast: [] };
+  for (let rep = 0; rep < opts.reps; rep += 1) {
+    for (const variant of opts.variants) {
+      const startedAt = performance.now();
+      runBatch(variant);
+      samples[variant].push((performance.now() - startedAt) / queries.length);
+    }
+  }
+  printReceipt("timing-ms-per-query", (variant) => median(samples[variant]).toFixed(3));
+  printReceipt("memory-bytes-per-query", (variant) =>
+    Math.round(allocatedBytes(() => runBatch(variant)) / queries.length),
+  );
+}
+if (opts.variants.length === 1) process.exit(0);
 
 const reports: AbbaReport[] = [];
 
@@ -661,20 +752,4 @@ reports.push(
 
 for (const report of reports) printReport(report);
 
-// Map operations the PageRank pass adds: the same warm queries at 8 iterations minus at 0.
-for (const [corpus, queries, legacyAdj, indexed] of [
-  ["hub", hubQueries, hubAdjLegacy, hubIndexedFast],
-  ["sparse", sparseQueries, sparseAdjLegacy, sparseIndexedFast],
-] as const) {
-  const pageRankOps = (
-    run: (traversal: typeof DEFAULT_TRAVERSAL & { seeds: string[] }) => SpreadingActivationResult[],
-  ): number => {
-    const at = (iterations: number): number =>
-      countMapOps(() => queries.forEach((seeds) => run({ ...DEFAULT_TRAVERSAL, iterations, seeds })));
-    return at(DEFAULT_TRAVERSAL.iterations) - at(0);
-  };
-  const legacy = pageRankOps((traversal) => legacySpreadingActivation(legacyAdj, traversal));
-  const fast = pageRankOps((traversal) => runSpreadingActivationSync(indexed, traversal));
-  console.log(`map-ops corpus=${corpus} nodes=${opts.nodes} queries=${queries.length} legacy=${legacy} fast=${fast}`);
-}
 console.log("\nALL PARITY GATES PASSED (bit-identical output across every ABBA rep).");

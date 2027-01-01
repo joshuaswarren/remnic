@@ -5,6 +5,7 @@
  *
  *   node scripts/airgap-smoke.mjs             the smoke
  *   node scripts/airgap-smoke.mjs -- CMD ...  count the outbound attempts of CMD
+ *   --receipt FILE, before any --, also writes the result as JSON
  *
  * The run gets its own network namespace whose only interface is loopback, so
  * nothing can get out. strace follows every process and thread in it, native
@@ -12,8 +13,8 @@
  * still counts. Name lookups count too, whatever address the resolver has.
  *
  * Before the smoke, the counter must catch planted attempts. Exit codes: 0 no
- * attempt; 1 the smoke failed or something tried to leave; 2 attempts cannot be
- * counted on this host, so nothing is proven.
+ * attempt; 1 the smoke failed or something tried to leave; 2 attempts could not
+ * be counted, so nothing is proven.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -186,19 +187,72 @@ async function workload() {
   if (status !== 0) throw new Error(`the server did not shut down cleanly: ${status}`);
 }
 
+/** The checked-out commit, marked -dirty if tracked files differ from it. Null outside a git checkout. */
+function sourceCommit() {
+  const git = spawnSync("git", ["describe", "--always", "--dirty", "--abbrev=40", "--exclude=*"], {
+    cwd: path.dirname(SELF),
+    encoding: "utf8",
+  });
+  return git.status === 0 ? git.stdout.trim() : null;
+}
+
+/** The result of a run. Without a count, outboundCalls is null: an uncounted run must not read as zero. */
+export function egressReceipt({ workload, status = null, outbound = null, error = null }) {
+  const clean = status === 0 && outbound?.length === 0;
+  return {
+    schema: "remnic.airgap-egress-receipt",
+    schemaVersion: 1,
+    result: outbound === null ? "unproven" : clean ? "pass" : "fail",
+    outboundCalls: outbound?.length ?? null,
+    attempts: outbound ?? [],
+    workload,
+    exitStatus: status,
+    error,
+    commit: sourceCommit(),
+    node: process.version,
+    platform: `${process.platform}-${process.arch}`,
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+export const EXIT_CODES = { pass: 0, fail: 1, unproven: 2 };
+
 function main(argv) {
-  try {
-    checkCounter();
-  } catch (error) {
-    console.error(`airgap-smoke: ERROR: outbound attempts cannot be counted: ${error.message}`);
+  const wantsReceipt = argv[0] === "--receipt";
+  const receiptFile = wantsReceipt ? argv[1] : undefined;
+  if (wantsReceipt && (!receiptFile || receiptFile.startsWith("--"))) {
+    console.error("airgap-smoke: --receipt needs a file");
     return 2;
   }
-  const command = argv[0] === "--" ? argv.slice(1) : [process.execPath, SELF, "--workload"];
-  const { status, outbound } = runAirgapped(command);
-  for (const line of outbound) console.error(`  blocked: ${line}`);
-  const failed = status !== 0 || outbound.length > 0;
-  console.log(`airgap-smoke: ${failed ? "FAIL" : "PASS"}: ${outbound.length} outbound calls, exit status ${status}`);
-  return failed ? 1 : 0;
+  const args = wantsReceipt ? argv.slice(2) : argv;
+  const custom = args[0] === "--";
+  if (args.length > 0 && !custom) {
+    console.error(`airgap-smoke: unknown argument: ${args[0]}`);
+    return 2;
+  }
+  // A killed run must not leave an earlier run's receipt behind.
+  if (receiptFile) rmSync(receiptFile, { force: true });
+
+  // The command itself stays out of the receipt: its arguments may hold secrets.
+  const workload = custom ? "custom command" : "remnic-server: start, store a memory, recall it, stop";
+  const command = custom ? args.slice(1) : [process.execPath, SELF, "--workload"];
+  let receipt;
+  try {
+    checkCounter();
+    receipt = egressReceipt({ workload, ...runAirgapped(command) });
+  } catch (error) {
+    receipt = egressReceipt({ workload, error: error.message });
+  }
+  if (receiptFile) writeFileSync(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`);
+
+  const { result, outboundCalls, attempts, exitStatus, error } = receipt;
+  if (result === "unproven") {
+    console.error(`airgap-smoke: ERROR: outbound attempts cannot be counted: ${error}`);
+  } else {
+    for (const line of attempts) console.error(`  blocked: ${line}`);
+    console.log(`airgap-smoke: ${result.toUpperCase()}: ${outboundCalls} outbound calls, exit status ${exitStatus}`);
+  }
+  return EXIT_CODES[result];
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -1,4 +1,10 @@
-import type { RecallPlanMode } from "./types.js";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import { tokenCapabilityStore } from "./access-token-capabilities.js";
+import type { EmbeddingFallback } from "./embedding-fallback.js";
+import type { HostEmbeddingProvider } from "./host-embedding-provider.js";
+import type { EmbedHelper } from "./search/embed-helper.js";
+import type { PluginConfig, RecallPlanMode } from "./types.js";
 import type { SearchQueryOptions } from "./search/port.js";
 
 type QmdRecallCacheEntry = {
@@ -35,6 +41,63 @@ export interface QmdRecallCacheKeyOptions {
 }
 
 const qmdRecallCache = new Map<string, QmdRecallCacheEntry>();
+let epoch = 0;
+const scope = new AsyncLocalStorage<{ key: string; epoch: number; ttlMs: number; maxEntries: number }>();
+
+export function recallCacheEpoch(): number {
+  return epoch;
+}
+
+export function recallCacheScopeKey(): string {
+  return scope.getStore()?.key ?? "";
+}
+
+// Bind only authorized retrieval work, never document indexing or semantic dedup.
+export function createRecallCacheScope(
+  config: PluginConfig,
+  context: { namespaces: string[]; principal?: string; connector?: string; query: string },
+) {
+  const key = createHash("sha256").update(JSON.stringify([
+    config.memoryDir, config.searchBackend, config.qmdCollection, context, tokenCapabilityStore.getStore(),
+  ])).digest("hex");
+  const request = { key, epoch, ttlMs: config.qmdRecallCacheTtlMs, maxEntries: config.qmdRecallCacheMaxEntries };
+  return <T>(run: () => T): T => scope.run(request, run);
+}
+
+// Provider/config objects can carry credentials. Neither they nor query text belong in the map.
+type EmbeddingAdapter = EmbedHelper | EmbeddingFallback | HostEmbeddingProvider;
+const adapterIds = new WeakMap<EmbeddingAdapter, number>();
+let nextAdapterId = 0;
+
+function adapterId(adapter: EmbeddingAdapter): number {
+  const id = adapterIds.get(adapter) ?? ++nextAdapterId;
+  adapterIds.set(adapter, id);
+  return id;
+}
+
+export function queryEmbeddingKey(
+  adapter: EmbedHelper | EmbeddingFallback,
+  provider: { type: string; model: string; endpoint?: string; hostProvider?: HostEmbeddingProvider },
+  text: string,
+): string {
+  return "embedding:" + createHash("sha256").update(JSON.stringify([
+    adapterId(adapter), provider.type, provider.model, provider.endpoint,
+    provider.hostProvider && adapterId(provider.hostProvider), text,
+  ])).digest("hex");
+}
+
+export function getHotQuery<T>(key: string): T | undefined {
+  const request = scope.getStore();
+  if (!request || request.ttlMs <= 0) return;
+  return getCachedQmdRecall<T>(key, { freshTtlMs: request.ttlMs, staleTtlMs: 0 })?.value;
+}
+
+export function setHotQuery<T>(key: string, value: T): void {
+  const request = scope.getStore();
+  if (!request || request.ttlMs <= 0) return;
+  setCachedQmdRecall(key, value, { maxEntries: request.maxEntries });
+}
+
 
 function cloneCacheValue<T>(value: T): T {
   return structuredClone(value);
@@ -86,19 +149,19 @@ export function getCachedQmdRecall<T>(
     staleTtlMs: number;
   },
 ): QmdRecallCacheHit<T> | null {
-  const entry = qmdRecallCache.get(cacheKey);
+  const request = scope.getStore();
+  if (request && (request.epoch !== epoch || request.maxEntries <= 0)) return null;
+  const key = recallCacheScopeKey() + cacheKey;
+  const entry = qmdRecallCache.get(key);
   if (!entry) return null;
 
   const ageMs = Date.now() - entry.cachedAtMs;
-  if (ageMs <= options.freshTtlMs) {
-    return { value: cloneCacheValue(entry.value as T), source: "fresh", ageMs };
-  }
-  if (ageMs <= options.staleTtlMs) {
-    return { value: cloneCacheValue(entry.value as T), source: "stale", ageMs };
-  }
-
-  qmdRecallCache.delete(cacheKey);
-  return null;
+  qmdRecallCache.delete(key);
+  if (ageMs < 0 || ageMs >= Math.max(options.freshTtlMs, options.staleTtlMs)) return null;
+  qmdRecallCache.set(key, entry);
+  const source = ageMs < options.freshTtlMs ? "fresh" : "stale";
+  // SAFETY: each retrieval stage owns a distinct key prefix and reads the same shape it wrote.
+  return { value: cloneCacheValue(entry.value as T), source, ageMs };
 }
 
 export function setCachedQmdRecall<T>(
@@ -106,10 +169,13 @@ export function setCachedQmdRecall<T>(
   value: T,
   options: { maxEntries: number },
 ): void {
-  qmdRecallCache.delete(cacheKey);
+  const request = scope.getStore();
+  if (request && request.epoch !== epoch) return;
+  const key = recallCacheScopeKey() + cacheKey;
+  qmdRecallCache.delete(key);
   if (options.maxEntries <= 0) return;
 
-  qmdRecallCache.set(cacheKey, {
+  qmdRecallCache.set(key, {
     value: cloneCacheValue(value),
     cachedAtMs: Date.now(),
   });
@@ -122,6 +188,7 @@ export function setCachedQmdRecall<T>(
 }
 
 export function clearQmdRecallCache(): void {
+  epoch++;
   qmdRecallCache.clear();
 }
 

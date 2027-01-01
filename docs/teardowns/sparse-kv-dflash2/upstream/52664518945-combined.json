@@ -1,0 +1,153 @@
+{
+ "harness": "benchmarks.aba_sparse_spec",
+ "workload": {
+  "prefix_len": 4096,
+  "sparsity": 0.0,
+  "root_prefix": 4096,
+  "suffix_len": 256,
+  "gen": 64,
+  "requests": 4,
+  "superblocks": 2,
+  "seed": 0,
+  "prompt_ids_sha256": "cfb438b6f1511019965666f0236d8c1fcd205fe1153098634cf11716602c125d"
+ },
+ "target": "gemma-4-E2B-it-Q4_0.gguf",
+ "arms": {
+  "baseline": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=false, no drafter"
+  },
+  "splice": {
+   "url": "http://127.0.0.1:18092",
+   "request": "door /v1/completions, session root lease, managed rounds",
+   "mode": "managed-decode",
+   "engine": "",
+   "spec_decode_active": true
+  },
+  "stock_cache_control": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=true, one slot, no drafter; not timed"
+  }
+ },
+ "drafter": {
+  "file": "gemma-4-e2b-it-dflash2-Q8_0.gguf",
+  "sha256": "6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b",
+  "bytes": 359252928,
+  "general.name": "Hf V1_S1_Nosc",
+  "architecture": "dflash",
+  "variant": "dflash2",
+  "block_size": 8,
+  "target_layers": [
+   3,
+   13,
+   23,
+   33
+  ],
+  "base_model": {},
+  "tensors": 81
+ },
+ "baseline": {
+  "requests": 16,
+  "tok_s": 97.3572097118435,
+  "prompt_n": 69632,
+  "restored": 0,
+  "mean_wall_s": 45.359034290937466
+ },
+ "splice": {
+  "requests": 16,
+  "tok_s": 281.4865681548331,
+  "prompt_n": 4096,
+  "restored": 16,
+  "mean_wall_s": 15.690046916687521
+ },
+ "parity": {
+  "identical": 12,
+  "total": 16,
+  "differences": [
+   {
+    "request": 1,
+    "block": 0,
+    "half": 0,
+    "index": 10,
+    "baseline_id": 2621,
+    "splice_id": 1295,
+    "stock_cache_id": 2621,
+    "splice_offered": 4,
+    "splice_accepted": 1
+   },
+   {
+    "request": 1,
+    "block": 0,
+    "half": 1,
+    "index": 10,
+    "baseline_id": 2621,
+    "splice_id": 1295,
+    "stock_cache_id": 2621,
+    "splice_offered": 4,
+    "splice_accepted": 1
+   },
+   {
+    "request": 1,
+    "block": 1,
+    "half": 0,
+    "index": 10,
+    "baseline_id": 2621,
+    "splice_id": 1295,
+    "stock_cache_id": 2621,
+    "splice_offered": 4,
+    "splice_accepted": 1
+   },
+   {
+    "request": 1,
+    "block": 1,
+    "half": 1,
+    "index": 10,
+    "baseline_id": 2621,
+    "splice_id": 1295,
+    "stock_cache_id": 2621,
+    "splice_offered": 2,
+    "splice_accepted": 0
+   }
+  ],
+  "baseline_repeatable_requests": 4,
+  "baseline_requests": 4
+ },
+ "stock_cache_control": {
+  "requests": 4,
+  "errors": 0,
+  "identical_to_baseline": 16,
+  "splice_identical_to_it": 12,
+  "total": 16,
+  "mean_cache_n": 4096.0
+ },
+ "spec": {
+  "offered": 54,
+  "accepted": 3,
+  "accept_rate": 0.05555555555555555,
+  "rounds": 1005,
+  "tokens_per_round": 1.0189054726368159
+ },
+ "decode": {
+  "baseline": {
+   "tokens": 1024,
+   "seconds": 90.460174,
+   "tok_s": 11.319898632960843
+  },
+  "splice": {
+   "tokens": 1024,
+   "seconds": 96.471121,
+   "tok_s": 10.614575526700888
+  },
+  "ratio": 0.9376917471499062
+ },
+ "speedup": 2.891109525183121,
+ "ci95": [
+  2.8739059745490665,
+  2.9079395371223535
+ ],
+ "parity_verdict": "FAIL",
+ "verdict": "FAIL",
+ "reasons": [
+  "outputs differ on 4/16 paired requests; first at request 1 index 10"
+ ]
+}

@@ -359,6 +359,7 @@ export class NamespaceStorageRouter {
       root,
       this.config.entitySchemas,
       this.config.hotMemoriesCacheEnabled,
+      this.config.memoryDir, // Secure-store header and key belong to the owning memory root.
     );
     // Register this child root's gate AND TTL in the per-dir maps (issue #1902,
     // Codex P2). The constructor override above fixes the child's own gate, but

@@ -1,0 +1,57 @@
+[receipt] width corpus=0 n=20000 ef=20 found=3464/4000 complete-queries=37/200 distances=120824
+[receipt] width corpus=0 n=20000 ef=40 found=3812/4000 complete-queries=92/200 distances=197265
+[receipt] width corpus=0 n=20000 ef=80 found=3946/4000 complete-queries=163/200 distances=336982
+[receipt] width corpus=0 n=20000 ef=160 found=3988/4000 complete-queries=189/200 distances=580160
+[receipt] width corpus=0 n=20000 ef=320 found=4000/4000 complete-queries=200/200 distances=981339
+[receipt] exact corpus=0 n=20000 distances=4000000
+[receipt] rescore-off corpus=0 n=20000 ef=160 found=3988/4000 complete-queries=189/200 distances=548160 same-order=200/200
+[receipt] width corpus=0 n=5000 ef=20 found=3563/4000 complete-queries=39/200 distances=104427
+[receipt] width corpus=0 n=5000 ef=40 found=3869/4000 complete-queries=116/200 distances=170791
+[receipt] width corpus=0 n=5000 ef=80 found=3981/4000 complete-queries=184/200 distances=283801
+[receipt] width corpus=0 n=5000 ef=160 found=3999/4000 complete-queries=199/200 distances=457012
+[receipt] width corpus=0 n=5000 ef=320 found=3999/4000 complete-queries=199/200 distances=691231
+[receipt] exact corpus=0 n=5000 distances=1000000
+[receipt] rescore-off corpus=0 n=5000 ef=160 found=3999/4000 complete-queries=199/200 distances=425012 same-order=200/200
+[receipt] fixed-budget corpus=0 n=5000 m=16 ef-construction=200 budget=457012 fitted-ef=160 found=3999/4000 complete-queries=199/200 distances=457012
+[receipt] fixed-budget corpus=0 n=5000 m=8 ef-construction=200 budget=457012 fitted-ef=273 found=3996/4000 complete-queries=196/200 distances=456971
+[receipt] fixed-budget corpus=0 n=5000 m=32 ef-construction=200 budget=457012 fitted-ef=117 found=4000/4000 complete-queries=200/200 distances=456018
+[receipt] fixed-budget corpus=0 n=5000 m=16 ef-construction=100 budget=457012 fitted-ef=180 found=3998/4000 complete-queries=198/200 distances=455498
+[receipt] fixed-budget corpus=0 n=5000 m=16 ef-construction=400 budget=457012 fitted-ef=150 found=3997/4000 complete-queries=197/200 distances=456469
+[receipt] width corpus=1 n=20000 ef=20 found=3495/4000 complete-queries=29/200 distances=118774
+[receipt] width corpus=1 n=20000 ef=40 found=3830/4000 complete-queries=98/200 distances=196044
+[receipt] width corpus=1 n=20000 ef=80 found=3961/4000 complete-queries=170/200 distances=335308
+[receipt] width corpus=1 n=20000 ef=160 found=3989/4000 complete-queries=192/200 distances=578165
+[receipt] width corpus=1 n=20000 ef=320 found=3999/4000 complete-queries=199/200 distances=979068
+[receipt] exact corpus=1 n=20000 distances=4000000
+[receipt] rescore-off corpus=1 n=20000 ef=160 found=3989/4000 complete-queries=192/200 distances=546165 same-order=200/200
+[receipt] width corpus=1 n=5000 ef=20 found=3564/4000 complete-queries=48/200 distances=103387
+[receipt] width corpus=1 n=5000 ef=40 found=3877/4000 complete-queries=121/200 distances=170486
+[receipt] width corpus=1 n=5000 ef=80 found=3978/4000 complete-queries=184/200 distances=283015
+[receipt] width corpus=1 n=5000 ef=160 found=3995/4000 complete-queries=195/200 distances=455876
+[receipt] width corpus=1 n=5000 ef=320 found=4000/4000 complete-queries=200/200 distances=692217
+[receipt] exact corpus=1 n=5000 distances=1000000
+[receipt] rescore-off corpus=1 n=5000 ef=160 found=3995/4000 complete-queries=195/200 distances=423876 same-order=200/200
+[receipt] fixed-budget corpus=1 n=5000 m=16 ef-construction=200 budget=455876 fitted-ef=160 found=3995/4000 complete-queries=195/200 distances=455876
+[receipt] fixed-budget corpus=1 n=5000 m=8 ef-construction=200 budget=455876 fitted-ef=271 found=3994/4000 complete-queries=194/200 distances=455577
+[receipt] fixed-budget corpus=1 n=5000 m=32 ef-construction=200 budget=455876 fitted-ef=117 found=3999/4000 complete-queries=199/200 distances=454773
+[receipt] fixed-budget corpus=1 n=5000 m=16 ef-construction=100 budget=455876 fitted-ef=179 found=3998/4000 complete-queries=198/200 distances=454939
+[receipt] fixed-budget corpus=1 n=5000 m=16 ef-construction=400 budget=455876 fitted-ef=150 found=3995/4000 complete-queries=195/200 distances=453984
+[receipt] width corpus=2 n=20000 ef=20 found=3475/4000 complete-queries=32/200 distances=120547
+[receipt] width corpus=2 n=20000 ef=40 found=3778/4000 complete-queries=90/200 distances=198125
+[receipt] width corpus=2 n=20000 ef=80 found=3931/4000 complete-queries=151/200 distances=339916
+[receipt] width corpus=2 n=20000 ef=160 found=3992/4000 complete-queries=192/200 distances=585896
+[receipt] width corpus=2 n=20000 ef=320 found=3999/4000 complete-queries=199/200 distances=993328
+[receipt] exact corpus=2 n=20000 distances=4000000
+[receipt] rescore-off corpus=2 n=20000 ef=160 found=3992/4000 complete-queries=192/200 distances=553896 same-order=200/200
+[receipt] width corpus=2 n=5000 ef=20 found=3543/4000 complete-queries=40/200 distances=103166
+[receipt] width corpus=2 n=5000 ef=40 found=3848/4000 complete-queries=114/200 distances=170543
+[receipt] width corpus=2 n=5000 ef=80 found=3967/4000 complete-queries=171/200 distances=284513
+[receipt] width corpus=2 n=5000 ef=160 found=3998/4000 complete-queries=198/200 distances=458532
+[receipt] width corpus=2 n=5000 ef=320 found=4000/4000 complete-queries=200/200 distances=693388
+[receipt] exact corpus=2 n=5000 distances=1000000
+[receipt] rescore-off corpus=2 n=5000 ef=160 found=3998/4000 complete-queries=198/200 distances=426532 same-order=200/200
+[receipt] fixed-budget corpus=2 n=5000 m=16 ef-construction=200 budget=458532 fitted-ef=160 found=3998/4000 complete-queries=198/200 distances=458532
+[receipt] fixed-budget corpus=2 n=5000 m=8 ef-construction=200 budget=458532 fitted-ef=271 found=3994/4000 complete-queries=194/200 distances=458330
+[receipt] fixed-budget corpus=2 n=5000 m=32 ef-construction=200 budget=458532 fitted-ef=117 found=3996/4000 complete-queries=196/200 distances=457260
+[receipt] fixed-budget corpus=2 n=5000 m=16 ef-construction=100 budget=458532 fitted-ef=179 found=3995/4000 complete-queries=195/200 distances=457056
+[receipt] fixed-budget corpus=2 n=5000 m=16 ef-construction=400 budget=458532 fitted-ef=150 found=3995/4000 complete-queries=195/200 distances=457405

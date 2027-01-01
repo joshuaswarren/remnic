@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   ci-staging:
-    name: G19 fuzzy watercooler recall latency
+    name: G19 live agent watercooler smokes, 1s latency gate and runbook receipt
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -39,10 +39,21 @@ jobs:
       - name: Rebuild native modules
         run: pnpm rebuild better-sqlite3
 
-      - name: Record 50 consecutive fuzzy watercooler recalls
+      # One step runs both G19 smokes (the harness asserts the plain live agent
+      # query surfaces adjacent breakthrough know_fact and dead-end know_fail
+      # records) and posts the combined pass/fail receipt into the runbook.
+      - name: Run the live agent watercooler smoke, the adjacent breakthrough/dead-end smoke, and post the combined receipt to the runbook
+        env:
+          G19_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           mkdir -p docs/verification
-          pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json
+          status=0
+          pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json || status=$?
+          # The receipt is posted even after a failed smoke, so the runbook records the FAIL too.
+          receipt=0
+          node scripts/post-watercooler-staging-receipt.mjs docs/verification/g19-fuzzy-recall-latency.json --runbook docs/verification/watercooler-discovery-runbook.md --run-url "$G19_RUN_URL" || receipt=$?
+          if [ "$status" -eq 0 ] && [ "$receipt" -ne 0 ]; then status="$receipt"; fi
+          exit "$status"
 
       - name: Upload G19 verification artifact
         if: always()
@@ -51,6 +62,18 @@ jobs:
           name: g19-fuzzy-recall-latency-staging
           path: docs/verification/g19-fuzzy-recall-latency.json
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload the combined G19 receipt and the updated runbook
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g19-watercooler-staging-receipt
+          path: |
+            docs/verification/g19-watercooler-staging-receipt.json
+            docs/verification/g19-watercooler-staging-receipt.md
+            docs/verification/watercooler-discovery-runbook.md
+          if-no-files-found: warn
           retention-days: 30
 
   staging-watercooler-latency-gate:
@@ -68,11 +91,11 @@ jobs:
         with:
           node-version: '22.13.0'
 
-      - name: Download the staging latency report
+      - name: Download the staging smoke report
         uses: actions/download-artifact@v4
         with:
           name: g19-fuzzy-recall-latency-staging
           path: staging-latency
 
-      - name: Assert p99 and sample count over 50 consecutive fuzzy recalls
+      - name: Assert live agent watercooler smoke and p99 latency under 1s
         run: node scripts/check-watercooler-latency.mjs staging-latency/g19-fuzzy-recall-latency.json
