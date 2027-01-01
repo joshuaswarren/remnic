@@ -69,6 +69,11 @@ function parseSwapReplayArgs(argv: readonly string[]): ParsedSwapReplayArgsResul
         parsed.models = parsed.models ?? [];
         parsed.models.push(rawValue);
       } else {
+        // Number(" ") is 0, so a whitespace-only value would silently lower
+        // the gate to zero; reject it as a usage error instead.
+        if (rawValue.trim().length === 0) {
+          return invalid("--min-score must be a number in [0, 1], got whitespace");
+        }
         const value = Number(rawValue);
         if (!Number.isFinite(value) || value < 0 || value > 1) {
           return invalid(`--min-score must be a number in [0, 1], got "${rawValue}"`);

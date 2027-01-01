@@ -5,19 +5,23 @@
  * One assertion per swap model: replay the frozen Remnic memory fixture,
  * compare each query's replayed top-k ranking against the frozen expected
  * ranking, and emit `{ pass, score }` plus per-query detail. The aggregate
- * score is the mean per-query Dice overlap of the two top-k id lists
- * (rank-set overlap; 1 means the replay reproduced the frozen ranking
- * exactly, 0 means no shared ids). The default threshold is 1 — the done
- * condition is that both swaps match the frozen fixture.
+ * score is the mean per-query Dice overlap of the two top-k id lists. Dice
+ * compares id SETS, not rank order: a score of 1 means both rankings hold
+ * the same ids, possibly in a different order — rank order is not checked.
+ * The default threshold is 1 — the done condition is that both swaps match
+ * the frozen fixture.
  *
- * What this proves and what it does not: the assertion gates the
- * deterministic recall path over the frozen fixture. The recall ranker never
- * consults the base model id, so the two swap assertions must agree; a
- * future change that makes recall swap-dependent or drifts from the fixture
- * fails this gate. It makes no claim about live LLM answer quality.
+ * What this proves and what it does not: the assertion gates drift in the
+ * standalone fixture replay. The recall ranker never consults the base
+ * model id — the swap id on the assertion is provenance only — so the two
+ * swap assertions must agree, and any drift of the replayed rankings from
+ * the frozen fixture fails the gate. Because the harness does not exercise
+ * production recall, it cannot detect swap-dependence in model-specific or
+ * production recall behavior, and it makes no claim about live LLM answer
+ * quality.
  */
 
-import { FROZEN_MEMORY_FIXTURE_ID, hashFrozenMemoryFixture } from "./frozen-fixture.js";
+import { hashFrozenMemoryFixture } from "./frozen-fixture.js";
 import type { FrozenMemoryFixture } from "./frozen-fixture.js";
 import { replayFixtureQueries } from "./ranker.js";
 
@@ -132,7 +136,7 @@ export function buildSwapReplayAssertion(
     schemaVersion: 1,
     assertion: SWAP_REPLAY_FIDELITY_ASSERTION_ID,
     swapModel,
-    fixtureId: FROZEN_MEMORY_FIXTURE_ID,
+    fixtureId: fixture.fixtureId,
     fixtureSha256: hashFrozenMemoryFixture(fixture),
     memoryCount: fixture.memories.length,
     queryCount: fixture.queries.length,

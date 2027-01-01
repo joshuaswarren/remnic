@@ -71,11 +71,17 @@ test("both default swaps pass with a perfect score against the frozen fixture", 
     assert.equal(assertion.perQuery.length, 8);
     assert.equal(assertion.schemaVersion, 1);
     assert.equal(assertion.assertion, "remnic-recall-fidelity");
-    for (const entry of assertion.perQuery) {
+    for (const [index, entry] of assertion.perQuery.entries()) {
+      const fixtureQuery = FROZEN_MEMORY_FIXTURE.queries[index];
+      assert.equal(entry.queryId, fixtureQuery.id);
+      assert.equal(entry.k, fixtureQuery.k);
+      assert.deepEqual(entry.expectedIds, fixtureQuery.expectedIds);
       assert.deepEqual(
-        [entry.queryId, entry.k, entry.score, entry.pass, entry.replayedIds, entry.expectedIds].length,
-        6
+        entry.replayedIds,
+        rankFrozenMemories(FROZEN_MEMORY_FIXTURE, fixtureQuery.text, fixtureQuery.k).map((ranked) => ranked.id)
       );
+      assert.equal(entry.score, roundFidelityScore(diceOverlap(entry.replayedIds, entry.expectedIds)));
+      assert.equal(entry.pass, entry.score >= assertion.threshold);
     }
   }
 });
@@ -177,7 +183,14 @@ test("cli --model selects one swap and --all-swaps cannot combine with it", () =
 });
 
 test("cli rejects unknown flags, unknown models, and bad thresholds with usage", () => {
-  for (const argv of [["--wat"], ["--model", "gpt-4"], ["--min-score", "1.5"], ["--min-score", "abc"], ["--model"]]) {
+  for (const argv of [
+    ["--wat"],
+    ["--model", "gpt-4"],
+    ["--min-score", "1.5"],
+    ["--min-score", "abc"],
+    ["--min-score", " "],
+    ["--model"],
+  ]) {
     const result = runSwapReplayFidelityCli(argv);
     assert.equal(result.exitCode, 2, `expected usage rejection for ${JSON.stringify(argv)}`);
     assert.equal(result.ok, false);

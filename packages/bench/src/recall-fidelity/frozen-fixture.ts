@@ -240,5 +240,5 @@ export function loadFrozenMemoryFixture(fixture: FrozenMemoryFixture = FROZEN_ME
       `frozen Remnic memory fixture hash mismatch: pinned ${FROZEN_MEMORY_FIXTURE_SHA256}, computed ${actual}. The fixture changed without a re-freeze; update expectedIds and FROZEN_MEMORY_FIXTURE_SHA256 together.`
     );
   }
-  return FROZEN_MEMORY_FIXTURE;
+  return fixture;
 }
