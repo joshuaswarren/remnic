@@ -988,6 +988,38 @@ export {
   shuffled,
 } from "./seeded-random.js";
 export type { SeededRandom } from "./seeded-random.js";
+export {
+  FROZEN_MEMORY_FIXTURE_ID,
+  FROZEN_MEMORY_FIXTURE_SHA256,
+  loadFrozenMemoryFixture,
+} from "./recall-fidelity/frozen-fixture.js";
+export type {
+  FrozenMemoryFixture,
+  FrozenMemoryRecord,
+  FrozenQueryRecord,
+} from "./recall-fidelity/frozen-fixture.js";
+export {
+  SWAP_REPLAY_FIDELITY_ASSERTION_ID,
+  SWAP_REPLAY_FIDELITY_DEFAULT_MIN_SCORE,
+  SWAP_REPLAY_FIDELITY_MODELS,
+  buildSwapReplayAssertion,
+  buildSwapReplayAssertions,
+  diceOverlap,
+  normalizeSwapModels,
+  roundFidelityScore,
+} from "./recall-fidelity/fidelity.js";
+export type {
+  SwapReplayFidelityAssertion,
+  SwapReplayModel,
+  SwapReplayQueryAssertion,
+} from "./recall-fidelity/fidelity.js";
+export {
+  SWAP_REPLAY_FIDELITY_CLI_USAGE,
+  runSwapReplayFidelityCli,
+} from "./recall-fidelity/cli.js";
+export type { SwapReplayFidelityCliResult } from "./recall-fidelity/cli.js";
+export { rankFrozenMemories, replayFixtureQueries } from "./recall-fidelity/ranker.js";
+export type { RankedFrozenMemory } from "./recall-fidelity/ranker.js";
 export * from "./coding-graph/repo-gen/index.js";
 export * from "./coding-graph/repeated-failure-types.js";
 export * from "./coding-graph/repeated-failure-store.js";
