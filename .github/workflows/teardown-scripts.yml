@@ -218,6 +218,41 @@ jobs:
           fi
           grep 'FAIL: receipt.json is an empty stub' "$RUNNER_TEMP/reproduce.err"
 
+  # Teardown #13 counts tokenization and map-lookup work in TTC deep-recall
+  # scoring (#4205). This job reruns the bench twice on the pinned Node
+  # toolchain and fails unless both runs match receipt.json byte for byte.
+  ttc-scoring-termfreq-receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      REMNIC_TEARDOWN_REQUIRE_EXACT_NODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Reproduce the pinned measured receipt twice
+        shell: bash
+        run: |
+          ./docs/teardowns/ttc-scoring-termfreq/run.sh | tee "$RUNNER_TEMP/receipt-first.json"
+          ./docs/teardowns/ttc-scoring-termfreq/run.sh | tee "$RUNNER_TEMP/receipt-second.json"
+          cmp "$RUNNER_TEMP/receipt-first.json" "$RUNNER_TEMP/receipt-second.json"
+          cmp "$RUNNER_TEMP/receipt-first.json" docs/teardowns/ttc-scoring-termfreq/receipt.json
+      - name: The validator rejects a receipt with an inconsistent verdict
+        run: |
+          receipt="docs/teardowns/ttc-scoring-termfreq/receipt.json"
+          node -e 'const fs=require("node:fs");const p=process.argv[1];const j=JSON.parse(fs.readFileSync(p,"utf8"));j.verdict="not-reproduced";fs.writeFileSync(p,JSON.stringify(j,null,2)+"\n");' "$receipt"
+          if node docs/teardowns/ttc-scoring-termfreq/validate-receipt.mjs "$receipt"; then
+            echo "::error::the validator accepted a receipt whose verdict disagrees with its rows"
+            exit 1
+          fi
+          git checkout -- "$receipt"
+
   sparse-kv-dflash2-receipts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
