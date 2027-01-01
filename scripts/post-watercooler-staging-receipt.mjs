@@ -132,7 +132,13 @@ function smokeFromAgentQuery(agentQuery) {
 export function buildReceipt(report, gate, meta) {
   const usable = report !== null;
   const agentQuery = usable ? smokeFromAgentQuery(report.agentQuery) : null;
-  const harnessOk = usable && report.ok === true;
+  // A recorded check row that says it failed outweighs a reported ok=true: the
+  // receipt must never render PASS while a recorded harness check failed.
+  const checks = usable && Array.isArray(report.checks) ? report.checks : [];
+  const failedChecks = checks.filter(
+    (entry) => isPlainObject(entry) && entry.name && entry.name.constructor === String && entry.passed === false
+  );
+  const harnessOk = usable && report.ok === true && failedChecks.length === 0;
 
   const knowledgeCheck =
     checkEntry(report, BREAKTHROUGH_DEAD_END_CHECK) ?? checkEntry(report, BREAKTHROUGH_DEAD_END_CHECK_FALLBACK);
@@ -203,11 +209,11 @@ export function buildReceipt(report, gate, meta) {
         : "the live agent watercooler smoke did not pass in the report"
     );
   }
-  const failures = usable ? [...gate.failures, ...smokeFailures] : [meta.problem];
+  const harnessFailures = failedChecks.map((entry) => `harness check ${entry.name} recorded passed=false`);
+  const failures = usable ? [...gate.failures, ...smokeFailures, ...harnessFailures] : [meta.problem];
   const warnings = usable ? [...gate.warnings] : [];
   const pass = usable && harnessOk && gate.ok && smokeFailures.length === 0;
 
-  const checks = usable && Array.isArray(report.checks) ? report.checks : [];
   return {
     schemaVersion: 1,
     goal: "G19",

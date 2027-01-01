@@ -276,6 +276,23 @@ test("buildReceipt fails the verdict when the gate fails, the harness failed, or
   assert.equal(failedReceipt.verdict, "FAIL");
   assert.match(failedReceipt.combinedGate.failures.join("\n"), /adjacent-knowledge-records/);
 
+  // A recorded failed check row outweighs a reported ok=true.
+  const failedRow = cleanReport({
+    checks: cleanReport().checks.map((check) =>
+      check.name === "discovery-verified" ? { ...check, passed: false } : check
+    ),
+  });
+  const failedRowReceipt = buildReceipt(failedRow, evaluateWatercoolerStagingGate(failedRow), {
+    generatedAt: "x",
+    commit: null,
+    runUrl: null,
+    reportPath: "r.json",
+    problem: null,
+  });
+  assert.equal(failedRowReceipt.verdict, "FAIL", "a recorded failed check outweighs ok=true");
+  assert.equal(failedRowReceipt.combinedGate.harnessOk, false);
+  assert.match(failedRowReceipt.combinedGate.failures.join("\n"), /harness check discovery-verified recorded passed=false/);
+
   const unusable = buildReceipt(null, null, { generatedAt: "x", commit: null, runUrl: null, reportPath: "r.json", problem: "the staging report is missing or unreadable (ENOENT)" });
   assert.equal(unusable.verdict, "FAIL");
   assert.deepEqual(unusable.combinedGate.failures, ["the staging report is missing or unreadable (ENOENT)"]);
