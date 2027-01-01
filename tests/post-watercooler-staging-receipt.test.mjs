@@ -24,7 +24,7 @@ const SCRIPT = fileURLToPath(new URL("../scripts/post-watercooler-staging-receip
 const RUNBOOK = fileURLToPath(new URL("../docs/verification/watercooler-discovery-runbook.md", import.meta.url));
 const WORKFLOW = fileURLToPath(new URL("../.github/workflows/ci-staging.yml", import.meta.url));
 const REPORT_PATH = "docs/verification/g19-fuzzy-recall-latency.json";
-const HARNESS_INVOCATION = `pnpm run verify:watercooler-staging --report ${REPORT_PATH}`;
+const HARNESS_INVOCATION = `./scripts/live-cross-repo-watercooler.sh --report ${REPORT_PATH}`;
 const RECEIPT_INVOCATION = `node scripts/post-watercooler-staging-receipt.mjs ${REPORT_PATH}`;
 
 function latencySamples(count, ms = 40) {

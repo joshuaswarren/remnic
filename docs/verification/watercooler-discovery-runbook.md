@@ -17,10 +17,16 @@ Related references:
 
 ## 1. Execute the smoke script (local staging mode)
 
-Run the staging smoke harness from the repository root and write a machine-readable JSON report:
+Run the live cross-repo watercooler smoke script from the repository root to print a JSON receipt to stdout (progress logs go to stderr) and optionally write the full staging report:
 
 ```bash
 mkdir -p docs/verification
+./scripts/live-cross-repo-watercooler.sh --report docs/verification/g19-fuzzy-recall-latency.json
+```
+
+You can also invoke the underlying TypeScript harness directly:
+
+```bash
 pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json
 ```
 
@@ -144,7 +150,7 @@ Confirm the output ends with `PASS  live cross-repo watercooler recall`, `50/50`
 
 ## 7. Staging CI receipt
 
-The `ci/staging` workflow job runs both G19 smokes — the adjacent breakthrough/dead-end tag smoke and the live-agent watercooler smoke — plus the 1 s latency gate in a single step, then posts the combined pass/fail receipt into this runbook: the block between the markers below is replaced on every run. The same receipt goes to the run summary and to the `g19-watercooler-staging-receipt` artifact (receipt JSON, receipt markdown, and the updated runbook). A run that fails either smoke, the latency gate, or the report check still posts a FAIL receipt.
+The `ci/staging` workflow job runs `./scripts/live-cross-repo-watercooler.sh --report docs/verification/g19-fuzzy-recall-latency.json` — covering both G19 smokes (the adjacent breakthrough/dead-end tag smoke and the live-agent watercooler smoke), printing the JSON receipt to stdout, and enforcing the 1 s latency gate in a single step — then posts the combined pass/fail receipt into this runbook: the block between the markers below is replaced on every run. The same receipt goes to the run summary and to the `g19-watercooler-staging-receipt` artifact (receipt JSON, receipt markdown, and the updated runbook). A run that fails either smoke, the latency gate, or the report check still posts a FAIL receipt.
 
 To post a receipt after a local run:
 

@@ -39,16 +39,17 @@ jobs:
       - name: Rebuild native modules
         run: pnpm rebuild better-sqlite3
 
-      # One step runs both G19 smokes (the harness asserts the plain live agent
-      # query surfaces adjacent breakthrough know_fact and dead-end know_fail
-      # records) and posts the combined pass/fail receipt into the runbook.
+      # One step runs scripts/live-cross-repo-watercooler.sh (which executes the
+      # live staging harness, asserts adjacent-repo breakthrough/dead-end records
+      # and sub-1s query latency, and prints a JSON receipt to stdout) and posts
+      # the combined pass/fail receipt into the runbook.
       - name: Run the live agent watercooler smoke, the adjacent breakthrough/dead-end smoke, and post the combined receipt to the runbook
         env:
           G19_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           mkdir -p docs/verification
           status=0
-          pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json || status=$?
+          ./scripts/live-cross-repo-watercooler.sh --report docs/verification/g19-fuzzy-recall-latency.json || status=$?
           # The receipt is posted even after a failed smoke, so the runbook records the FAIL too.
           receipt=0
           node scripts/post-watercooler-staging-receipt.mjs docs/verification/g19-fuzzy-recall-latency.json --runbook docs/verification/watercooler-discovery-runbook.md --run-url "$G19_RUN_URL" || receipt=$?
