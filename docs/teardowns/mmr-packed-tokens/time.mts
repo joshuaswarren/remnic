@@ -45,6 +45,16 @@ const WARMUP_ROUNDS = 5;
 
 type Kernel = typeof reorderRecallResultsWithMmr;
 
+/** CPU milliseconds per query, one sample per round. */
+interface Samples {
+  replaced: number[];
+  merged: number[];
+  sets: number[];
+  current: number[];
+}
+type Version = keyof Samples;
+const VERSIONS: readonly Version[] = ["replaced", "merged", "sets", "current"];
+
 const git = (...args: string[]): string =>
   execFileSync("git", args, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
 
@@ -88,8 +98,6 @@ try {
     sets: (results: Result[]) => setBaseline(results),
     current: (results: Result[]) => reorderRecallResultsWithMmr(results),
   };
-  type Version = keyof typeof versions;
-  const names = Object.keys(versions) as Version[];
 
   console.log(`tested commit: ${git("rev-parse", "HEAD").trim()}`);
   console.log(`tested ${KERNEL} blob: ${git("rev-parse", `HEAD:${KERNEL}`).trim()}`);
@@ -117,10 +125,10 @@ try {
       }
     }
 
-    const cpuMs: Record<Version, number[]> = { replaced: [], merged: [], sets: [], current: [] };
+    const cpuMs: Samples = { replaced: [], merged: [], sets: [], current: [] };
     for (let round = -WARMUP_ROUNDS; round < ROUNDS; round++) {
-      for (let i = 0; i < names.length; i++) {
-        const name = names[(i + round + WARMUP_ROUNDS) % names.length]!;
+      for (let i = 0; i < VERSIONS.length; i++) {
+        const name = VERSIONS[(i + round + WARMUP_ROUNDS) % VERSIONS.length]!;
         const run = versions[name];
         const start = process.cpuUsage();
         for (const results of inputs) run(results);
@@ -131,7 +139,7 @@ try {
 
     const speedup = (from: Version, to: Version): [number, number, number] =>
       quartiles(cpuMs[from].map((ms, round) => ms / cpuMs[to][round]!));
-    const medians = names.map((name) => `${name}=${quartiles(cpuMs[name])[1].toFixed(3)}`);
+    const medians = VERSIONS.map((name) => `${name}=${quartiles(cpuMs[name])[1].toFixed(3)}`);
     console.log(
       `words=${words} queries=${inputs.length} rounds=${ROUNDS} identical=${inputs.length}/${inputs.length} cpu-ms ${medians.join(" ")}`,
     );
