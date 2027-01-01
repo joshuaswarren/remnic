@@ -199,11 +199,3 @@ export function setBaseline(results: readonly Result[]) {
   const after = headSimilarity(order);
   return { order: order.map((i) => results[i]!.path), before, after, probes };
 }
-
-/** Mean milliseconds per query, after one untimed pass. */
-export function time(inputs: readonly Result[][], run: (results: Result[]) => void): string {
-  for (const results of inputs) run(results);
-  const start = performance.now();
-  for (const results of inputs) run(results);
-  return ((performance.now() - start) / inputs.length).toFixed(3);
-}
