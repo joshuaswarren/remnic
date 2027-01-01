@@ -45,8 +45,8 @@ Of the five CI runs with DFlash2, three failed. Two produced different output. T
 matched, yet it fell short of the 2x target and accepted no drafts.
 
 The local run evicted half of a 512-token prefix and ran roughly twice as slow as stock. It
-used two prompts on different hardware, so the distance from 2.886x down to 0.484x does not
-measure what eviction costs. All runs were CPU only.
+used two prompts on one machine, with different hardware from the CI runs, so the distance
+from 2.886x down to 0.484x does not measure what eviction costs. All runs were CPU only.
 
 To reproduce it, run `./docs/teardowns/sparse-kv-dflash2/run.py`.
 
