@@ -5,8 +5,8 @@ Entry page only. The full roundup, with its limits and negative results, is
 which is also what the [public teardown site](https://joshuaswarren.github.io/remnic/teardowns/) serves.
 
 - Graph-recall PageRank: the rewrite took Map calls from 2,705,330 to zero on a hub graph with
-  20,000 nodes. All 34,820 results matched the old code. The graphs are synthetic, so this says
-  nothing about whether recall found the right memories.
+  20,000 nodes. Across two graphs at three sizes each, all 34,820 results matched the old code.
+  The graphs are synthetic, so this says nothing about whether recall found the right memories.
 - Sparse KV + DFlash2: the prompt cache produced the speedup, and decoding with DFlash2 ran
   at 0.934x stock in the newest CI run. Three of the five CI runs with DFlash2 failed.
 
@@ -27,8 +27,9 @@ The original PageRank timing log is no longer on `main`, so its link uses the co
 | Small local run, 0.484x | [receipt.json](https://github.com/joshuaswarren/remnic/blob/3adae940d327941baadbca85f46676ab45be68f4/docs/teardowns/sparse-kv-dflash2/receipt.json) |
 | All five DFlash2 CI runs, including the three failures | [receipts.log](https://github.com/joshuaswarren/remnic/blob/3adae940d327941baadbca85f46676ab45be68f4/docs/teardowns/sparse-kv-dflash2/receipts.log) |
 
-[SHA256SUMS](./SHA256SUMS) holds the hash of each file above that is still on `main`, both
-teardown pages and the other saved CI reports.
+[SHA256SUMS](./SHA256SUMS) holds the hash of each file above that is still on `main`. It also
+covers both teardown pages, the other saved CI reports, the CI worker log excerpts and the
+sparse KV teardown's own hash list.
 
 ## Check the receipts
 
