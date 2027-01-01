@@ -31,7 +31,8 @@
  *     the shared pre-compact drain+flush never fires here. The daemon-side
  *     extraction pipeline picks up buffered observations on its own schedule.
  *
- * Fail-open everywhere: any unexpected error degrades to `{"continue":true}`.
+ * Fail-open everywhere: any unexpected error degrades to `{}` (valid empty
+ * protojson for all Antigravity CLI hook events).
  */
 
 "use strict";
@@ -270,6 +271,7 @@ run({
     return undefined; // fall through: core handles JSON per transcriptFormat
   },
   projectDirEnv: "AGY_PROJECT_DIR",
+  outputFormat: "agy",
   // No compaction hooks on agy (no PreCompact/PostCompaction event exists),
   // so the shared pre-compact handler is never registered here.
   enablePreCompact: false,

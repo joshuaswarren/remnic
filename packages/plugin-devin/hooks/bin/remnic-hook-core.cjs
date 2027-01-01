@@ -17,7 +17,9 @@
  * `npm run sync:hook-runner` (CI fails on drift via
  * `npm run check:hook-runner-sync`).
  *
- * Fail-open everywhere: any unexpected error degrades to `{"continue":true}`.
+ * Fail-open everywhere: any unexpected error degrades to `{"continue":true}`
+ * (or `{}` when `outputFormat: "agy"` for Antigravity CLI's strict protojson
+ * hook parser).
  *
  * Security note (issue #1518 "guard shell interpolation"): every value that
  * originates from the hook payload (session id, cwd, transcript path, prompt,
@@ -48,6 +50,7 @@ function run(config) {
   const LOG_FILES = config.logFiles;
   const LOG_TAGS = config.logTags;
   const DEFAULT_LOG_FILE = config.defaultLogFile;
+  const OUTPUT_FORMAT = config.outputFormat || "default";
   // Host-configured project-directory env var (e.g. "AGY_PROJECT_DIR" for
   // agy, "DEVIN_PROJECT_DIR" for Devin). The active host's variable wins so
   // a stray cross-host variable cannot reroute another host's recall; the
@@ -270,6 +273,47 @@ function run(config) {
   function emit(obj) {
     process.stdout.write(`${JSON.stringify(obj)}\n`);
     emitted = true;
+  }
+
+  // No-op / fail-open response matching the host's hook output schema.
+  // Antigravity CLI (agy) parses hook stdout strictly via protojson and
+  // rejects unknown keys such as `"continue"`; `{}` is a valid no-op on
+  // SessionStart, PreInvocation, PostToolUse, PostInvocation, and Stop.
+  function emitContinue() {
+    if (OUTPUT_FORMAT === "agy") {
+      emit({});
+      return;
+    }
+    emit({ continue: true });
+  }
+
+  // Context-injection response for SessionStart and UserPromptSubmit/PreInvocation.
+  // Antigravity CLI expects `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}`
+  // and rejects `"continue"` / `"hookSpecificOutput"` under strict protojson.
+  function emitContext(hookEventName, additionalContext) {
+    if (OUTPUT_FORMAT === "agy") {
+      // Go protojson rejects unpaired UTF-16 surrogates (e.g. from JS .slice()
+      // truncating a multi-unit code point in daemon recall snippets). Normalize
+      // to well-formed UTF-16 so lone surrogates become U+FFFD valid UTF-8.
+      const safeContext = String(additionalContext).toWellFormed();
+      emit({
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: safeContext,
+            },
+          },
+        ],
+      });
+      return;
+    }
+    emit({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName,
+        additionalContext,
+      },
+    });
   }
 
   function readStdin() {
@@ -1155,13 +1199,7 @@ function run(config) {
     // operator what to change. Surface the guidance instead of probing.
     if (DAEMON_CONFIG_ERROR) {
       log("daemon disabled by config; skipping health recovery");
-      emit({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: "SessionStart",
-          additionalContext: `[Remnic: daemon disabled — ${DAEMON_CONFIG_ERROR}]`,
-        },
-      });
+      emitContext("SessionStart", `[Remnic: daemon disabled — ${DAEMON_CONFIG_ERROR}]`);
       return;
     }
 
@@ -1194,26 +1232,14 @@ function run(config) {
       await new Promise((r) => setTimeout(r, 2000));
       if (!(await httpHealthy(2000, token))) {
         log("daemon still not responding after start attempt");
-        emit({
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: "SessionStart",
-            additionalContext: "[Remnic: daemon not running — start with: remnic daemon start]",
-          },
-        });
+        emitContext("SessionStart", "[Remnic: daemon not running — start with: remnic daemon start]");
         return;
       }
     }
 
     if (!token) {
       log("skipping: no token found");
-      emit({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: "SessionStart",
-          additionalContext: `[Remnic: no auth token — run: remnic connectors install ${CONNECTOR_INSTALL}]`,
-        },
-      });
+      emitContext("SessionStart", `[Remnic: no auth token — run: remnic connectors install ${CONNECTOR_INSTALL}]`);
       return;
     }
 
@@ -1259,23 +1285,29 @@ function run(config) {
       log(context);
     }
 
-    emit({
-      continue: true,
-      hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context },
-    });
+    emitContext("SessionStart", context);
   }
 
   async function handleUserPromptRecall(input, token, log) {
+    // Antigravity CLI fires PreInvocation before every model call in a turn
+    // (invocationNum: 0, 1, 2, ...; resets to 0 on each new user turn). Gate
+    // recall/injection on invocationNum 0 for agy only so follow-up calls
+    // after tool results do not re-query or inject duplicate system messages,
+    // while leaving non-agy hosts provably unchanged.
+    if (OUTPUT_FORMAT === "agy" && Number.isFinite(input.invocationNum) && input.invocationNum > 0) {
+      emitContinue();
+      return;
+    }
     // No-token → bare continue (no banner noise on every prompt).
     if (!token) {
-      emit({ continue: true });
+      emitContinue();
       return;
     }
     const sessionId = input.session_id || "";
     const prompt = input.prompt || "";
     const wordCount = prompt.trim() ? prompt.trim().split(/\s+/).length : 0;
     if (wordCount < 4) {
-      emit({ continue: true });
+      emitContinue();
       return;
     }
     log(`session=${sessionId} words=${wordCount}`);
@@ -1305,7 +1337,7 @@ function run(config) {
     );
     if (!res.ok || !res.body) {
       log(`recall failed (http=${res.status})`);
-      emit({ continue: true });
+      emitContinue();
       return;
     }
     try {
@@ -1313,22 +1345,19 @@ function run(config) {
       const ctx = isString(d.context) ? d.context : "";
       const count = d.count || 0;
       if (!ctx.trim()) {
-        emit({ continue: true });
+        emitContinue();
       } else {
         // A recall that returned context but count=0 still carries real
         // memories — inject them and report at least one.
         const displayCount = count > 0 ? count : 1;
-        emit({
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: "UserPromptSubmit",
-            additionalContext: `<remnic-memory count="${displayCount}">\n${ctx}\n</remnic-memory>`,
-          },
-        });
+        emitContext(
+          "UserPromptSubmit",
+          `<remnic-memory count="${displayCount}">\n${ctx}\n</remnic-memory>`,
+        );
         log(`done: ${displayCount} memories injected`);
       }
     } catch {
-      emit({ continue: true });
+      emitContinue();
     }
   }
 
@@ -1563,7 +1592,7 @@ function run(config) {
 
   function handlePostToolObserve(input, token, log, rawInput) {
     // Return immediately — never block the tool.
-    emit({ continue: true });
+    emitContinue();
     if (!token) return;
     // Spawn a detached copy to do the observe in the background (mirrors the
     // original `( … ) & disown`). Pass the raw hook payload via the worker's
@@ -1591,7 +1620,7 @@ function run(config) {
   async function handleSessionEnd(input, token, log, raw, opts) {
     const drainRetry = !!(opts && opts.drainRetry);
     // Acknowledge immediately.
-    emit({ continue: true });
+    emitContinue();
 
     const sessionId = input.session_id || "";
     const transcriptPath = transcriptPathFor(input);
@@ -1822,7 +1851,7 @@ function run(config) {
     const trigger = input.trigger || "auto";
     // Acknowledge first so the host never waits on the network for compaction
     // to proceed — the drain + flush are best-effort coordination, not a gate.
-    emit({ continue: true });
+    emitContinue();
     if (!token) {
       log(`skipping pre-compact drain+flush: no token (session=${sessionId} trigger=${trigger})`);
       return;
@@ -1958,7 +1987,7 @@ function run(config) {
 
     if (!Object.prototype.hasOwnProperty.call(LOG_FILES, event)) {
       // Unknown event — fail open without side effects.
-      emit({ continue: true });
+      emitContinue();
       if (event) process.stderr.write(`${PROG_NAME}: unknown event "${event}"\n`);
       return;
     }
@@ -1990,7 +2019,7 @@ function run(config) {
       // Best-effort fail-open: emit a bare continue only if we haven't already.
       if (!emitted) {
         try {
-          emit({ continue: true });
+          emitContinue();
         } catch {
           /* stdout already written */
         }
@@ -2008,7 +2037,7 @@ function run(config) {
     }
     if (!emitted) {
       try {
-        emit({ continue: true });
+        emitContinue();
       } catch {
         /* stdout already written */
       }
