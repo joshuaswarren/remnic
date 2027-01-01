@@ -362,7 +362,8 @@ test("applyLateralInhibition matches reference across topM cutoffs, ties, negati
 
 test("runSpreadingActivationSync is bit-identical to reference across random graphs, recordPaths, and >31 seeds", () => {
   for (let seed = 1; seed <= 8; seed += 1) {
-    const edges = buildRandomEdges(90, 420, seed * 131);
+    // Include a dense graph that promotes both ends of mirrored links to indexed lookup.
+    const edges = buildRandomEdges(90, seed === 1 ? 4_200 : 420, seed * 131);
     const floor = seed % 2 === 0 ? 0.2 : 0;
     const adj = buildActivationAdjacency(edges, floor, () => false)!;
     const indexed = buildIndexedActivationAdjacency(edges, floor, () => false)!;
@@ -392,6 +393,7 @@ test("runSpreadingActivationSync is bit-identical to reference across random gra
           expected,
           `seed=${seed} seedsLen=${seeds.length} recordPaths=${recordPaths}`,
         );
+        assert.deepEqual(runSpreadingActivationSync(indexed, opts), expected, "warm traversal");
       }
     }
     // Probing nonexistent seeds must not intern them into nodeToId.

@@ -323,6 +323,26 @@ test("renderReport prints PASS or FAIL plus every failure line", () => {
   };
   const passed = renderReport({ ...base, failures: [] }).join("\n");
   assert.match(passed, /watercooler staging: PASS/);
+  const withRecord = renderReport({
+    ...base,
+    failures: [],
+    agentQuery: {
+      status: 200,
+      ms: 20,
+      adjacentMembers: 1,
+      slugs: ["project-origin-a"],
+      records: [
+        {
+          repoSlug: "project-origin-a",
+          recordId: "shared",
+          namespace: "staging-agent-project-origin-a",
+          verified: true,
+          problems: [],
+        },
+      ],
+    },
+  }).join("\n");
+  assert.match(withRecord, /agent query surfaced repo slug project-origin-a record id shared/);
   const failed = renderReport({
     ...base,
     ok: false,
@@ -368,6 +388,11 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
   assert.ok(report.agentQuery.ms < LATENCY_BUDGET_MS, `${report.agentQuery.ms} ms is inside the budget`);
   assert.ok(report.agentQuery.adjacentMembers > 0, "at least one adjacent-repo record");
   assert.ok(report.agentQuery.slugs.length > 0, "source repo slugs surfaced");
+  assert.ok(report.agentQuery.records.length >= report.agentQuery.adjacentMembers, "every surfaced record is in the output");
+  for (const record of report.agentQuery.records) {
+    assert.ok(record.repoSlug, "surfaced record output includes its repo slug");
+    assert.ok(record.recordId, "surfaced record output includes its record id");
+  }
   for (const slug of report.agentQuery.slugs) {
     assert.match(slug, /project-origin-/, `${slug} is the source repo slug`);
   }
