@@ -742,6 +742,47 @@ test("user-prompt-recall: PreInvocation invocationNum=0 injects recall and invoc
   }
 });
 
+test("emitContext: lone UTF-16 surrogates in recall context are normalized to well-formed UTF-8 for agy protojson", async () => {
+  const home = mkHome();
+  const { server, port } = await startServer((req, res) => {
+    if (req.url === "/engram/v1/live" || req.url === "/engram/v1/health") return res.writeHead(200).end("ok");
+    if (req.url === "/engram/v1/recall") {
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({ context: "hello \ud83d world", count: 1, mode: "minimal" }),
+      );
+    }
+    res.writeHead(404).end();
+  });
+  try {
+    const startRes = await runHook(
+      "session-start",
+      { conversationId: "s-surrogate-1", source: "startup" },
+      { port, home },
+    );
+    assert.doesNotMatch(startRes.stdout, /\\u[dD][89a-fA-F][0-9a-fA-F]{2}/, "no unpaired surrogate escape on stdout");
+    const startText = assertAgyInject(startRes.json);
+    assert.equal(startText.isWellFormed(), true);
+    assert.ok(startText.includes("hello \ufffd world"), "lone surrogate replaced with U+FFFD");
+
+    const promptRes = await runHook(
+      "user-prompt-recall",
+      {
+        conversationId: "s-surrogate-1",
+        invocationNum: 0,
+        lastUserInput: "please remember the surrogate truncation case",
+      },
+      { port, home },
+    );
+    assert.doesNotMatch(promptRes.stdout, /\\u[dD][89a-fA-F][0-9a-fA-F]{2}/, "no unpaired surrogate escape on stdout");
+    const promptText = assertAgyInject(promptRes.json);
+    assert.equal(promptText.isWellFormed(), true);
+    assert.ok(promptText.includes("hello \ufffd world"), "lone surrogate replaced with U+FFFD");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 // ── fail-open ──────────────────────────────────────────────────────────────
 
 test("fail-open: dead daemon still emits valid agy protojson and never throws", async () => {

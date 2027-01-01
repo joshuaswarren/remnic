@@ -493,6 +493,32 @@ test("user-prompt-recall: no token → bare continue, no banner, no call", async
   }
 });
 
+test("user-prompt-recall: non-agy host ignores invocationNum > 0 and keeps default output", async () => {
+  const home = mkHome();
+  const { server, port, calls } = await startServer((req, res) => {
+    if (req.url === "/engram/v1/recall") {
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({ context: "still recalled on non-agy", count: 1 }),
+      );
+    }
+    res.writeHead(404).end();
+  });
+  try {
+    const { json } = await runHook(
+      "user-prompt-recall",
+      { session_id: "s1", invocationNum: 1, prompt: "please check the non agy invocation handling" },
+      { port, home },
+    );
+    assert.equal(json.continue, true);
+    assert.equal(json.hookSpecificOutput.hookEventName, "UserPromptSubmit");
+    assert.match(json.hookSpecificOutput.additionalContext, /still recalled on non-agy/);
+    assert.equal(calls.filter((c) => c.url === "/engram/v1/recall").length, 1);
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("user-prompt-recall: long prompt injects <remnic-memory> context", async () => {
   const home = mkHome();
   const { server, port, calls } = await startServer((req, res) => {

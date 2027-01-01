@@ -292,11 +292,15 @@ function run(config) {
   // and rejects `"continue"` / `"hookSpecificOutput"` under strict protojson.
   function emitContext(hookEventName, additionalContext) {
     if (OUTPUT_FORMAT === "agy") {
+      // Go protojson rejects unpaired UTF-16 surrogates (e.g. from JS .slice()
+      // truncating a multi-unit code point in daemon recall snippets). Normalize
+      // to well-formed UTF-16 so lone surrogates become U+FFFD valid UTF-8.
+      const safeContext = String(additionalContext).toWellFormed();
       emit({
         injectSteps: [
           {
             systemMessage: {
-              systemMessage: additionalContext,
+              systemMessage: safeContext,
             },
           },
         ],
@@ -1286,10 +1290,11 @@ function run(config) {
 
   async function handleUserPromptRecall(input, token, log) {
     // Antigravity CLI fires PreInvocation before every model call in a turn
-    // (invocationNum: 0, 1, 2, ...). Gate recall/injection on invocationNum 0
-    // (or absent for hosts that fire once per user prompt) so follow-up calls
-    // after tool results do not re-query or inject duplicate system messages.
-    if (Number.isFinite(input.invocationNum) && input.invocationNum > 0) {
+    // (invocationNum: 0, 1, 2, ...; resets to 0 on each new user turn). Gate
+    // recall/injection on invocationNum 0 for agy only so follow-up calls
+    // after tool results do not re-query or inject duplicate system messages,
+    // while leaving non-agy hosts provably unchanged.
+    if (OUTPUT_FORMAT === "agy" && Number.isFinite(input.invocationNum) && input.invocationNum > 0) {
       emitContinue();
       return;
     }
