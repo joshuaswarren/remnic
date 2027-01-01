@@ -14,7 +14,9 @@
  * Rows and the set baseline live in bench-inputs.mts; check-baseline.mts reuses
  * them to verify the baseline against the pre-#4223 kernel.
  *
- * stdout repeats exactly; timings go to stderr. Run it through run.sh.
+ * stdout repeats exactly. Run it through run.sh. Nothing is timed here: counting
+ * goes through Uint32Array proxies, which leave the packed kernel slower for the
+ * rest of the process. time.mts does the timing in a process that never counts.
  */
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -30,7 +32,6 @@ import {
   rowRng,
   SEEDS,
   setBaseline,
-  time,
   WORDS_PER_SNIPPET,
 } from "./bench-inputs.mts";
 import type { Result } from "./bench-inputs.mts";
@@ -81,13 +82,11 @@ console.log(corpusReceipt());
 for (const words of WORDS_PER_SNIPPET) {
   for (const row of buildRows()) {
     let [probes, steps, ands, slots, identical, moved] = [0, 0, 0, 0, 0, 0];
-    const inputs: Result[][] = [];
     for (let seed = 0; seed < SEEDS; seed++) {
       const rng = rowRng(row.variant, row.vocabulary, words, seed);
       const seedInputs = Array.from({ length: QUERIES }, () =>
         makeResults(row.snippets(rng, words, DEFAULT_TOP_N)),
       );
-      inputs.push(...seedInputs);
       for (const results of seedInputs) {
         const { probes: setProbes, ...expected } = setBaseline(results);
         const packed = countPacked(results);
@@ -105,11 +104,6 @@ for (const words of WORDS_PER_SNIPPET) {
         `set-probes=${probes} merge-steps=${steps} mask-ands=${ands} mask-slots=${slots} ` +
         `steps-per-probe=${(steps / probes).toFixed(2)} identical=${identical}/${SEEDS * QUERIES} ` +
         `head-moves=${moved}/${SEEDS * QUERIES * HEAD}`,
-    );
-    console.error(
-      `timing words=${words} sample=${row.label} vocabulary=${row.vocabulary} ` +
-        `set-ms=${time(inputs, setBaseline)} ` +
-        `packed-ms=${time(inputs, (results) => reorderRecallResultsWithMmr(results))}`,
     );
   }
 }

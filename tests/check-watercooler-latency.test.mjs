@@ -16,7 +16,7 @@ import {
 
 const SCRIPT = fileURLToPath(new URL("../scripts/check-watercooler-latency.mjs", import.meta.url));
 const COMMITTED_RECEIPT = fileURLToPath(
-  new URL("../docs/verification/2026-12-30-watercooler-agent-smoke-receipt.json", import.meta.url)
+  new URL("../docs/verification/2027-01-01-watercooler-agent-smoke-receipt.json", import.meta.url)
 );
 
 function reportOf(latencies) {

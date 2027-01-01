@@ -10,8 +10,8 @@
  * watercooler over plain HTTP.
  *
  * `--url`/`--token` verifies an already deployed staging server instead. That
- * mode does not seed; pass `--home-namespace` and use a deployment whose
- * existing memories answer `--query` across projects.
+ * mode does not seed; pass `--home-namespace` and use a deployment with
+ * `watercoolerRecallEnabled` on and both knowledge kinds in the query's results.
  *
  * The local run also asserts adjacent-repo discovery recall across seeded repo
  * scopes: a fixed set of seeded queries is asked from at least two distinct
@@ -912,16 +912,12 @@ export interface WatercoolerStagingReport {
   query: string;
   projectsSeen: number;
   discoveries: VerifiedDiscovery[];
-  /** G19 evidence for the wired path: the plain agent query, its latency, and the adjacent repos and knowledge tags it surfaced (local mode only). */
-  agentQuery?: {
+  /** G19 evidence from the plain live agent query in either mode. */
+  agentQuery: {
     status: number;
     ms: number;
     adjacentMembers: number;
     slugs: string[];
-    breakthroughMembers: number;
-    deadEndMembers: number;
-    breakthroughSlugs: string[];
-    deadEndSlugs: string[];
     /** Every record the plain agent query surfaced, with the identity operators need to inspect it. */
     records: {
       repoSlug: string;
@@ -930,6 +926,10 @@ export interface WatercoolerStagingReport {
       verified: boolean;
       problems: string[];
     }[];
+    breakthroughMembers: number;
+    deadEndMembers: number;
+    breakthroughSlugs: string[];
+    deadEndSlugs: string[];
   };
   scopedRecall?: ScopedAdjacentRecallResult;
   latencyMs: {
@@ -1107,19 +1107,6 @@ export async function runWatercoolerStagingVerification(
 
     const plain = await call("POST", "/engram/v1/recall", recallBody);
     const plainParsed = parseResponse(recallResponseSchema, plain.raw);
-    // The opt-out contract (G27) applies to deployments that never set the
-    // config flag. Local staging wires the watercooler into the live agent
-    // recall path (G19), so a plain recall carries the field there — the
-    // agent-recall-adjacent-repo check below judges it.
-    if (external) {
-      log.record(
-        "no-flag-no-field",
-        plain.status === 200 && plainParsed !== null && plainParsed.watercooler === undefined,
-        plain.status === 200
-          ? "the same recall without watercooler:true carries no watercooler field"
-          : `plain recall answered HTTP ${plain.status}`
-      );
-    }
 
     const recallWithFlag = async (sessionKey: string, query = recallBody.query, cwd?: string) => {
       const body: RecallRequestBody = {
@@ -1192,77 +1179,68 @@ export async function runWatercoolerStagingVerification(
       (await readMemoryRecord(namespace, memoryPath))?.content ?? null;
     const homeProject = watercoolerProjectKey(homeNamespace);
     const discoveries = discovery ? await verifyDiscoveries(discovery, { readMemory, homeProject }) : [];
-    // G19 done-when: a plain agent query — no watercooler flag — against the
-    // seeded multi-repo index surfaces at least one adjacent-repo record
-    // inside the latency budget, and every surfaced record carries its source
-    // repo slug and record id. A verified member is by construction adjacent
-    // and its slug matches its namespace, so the checks below only count
-    // verified members and reject any surfaced record whose identity is missing.
-    let agentQuery: WatercoolerStagingReport["agentQuery"] = undefined;
-    if (!external) {
-      const agentDiscovery = plainParsed?.watercooler;
-      const agentVerified =
-        agentDiscovery !== undefined && agentDiscovery.unavailable === undefined
-          ? await verifyDiscoveries(agentDiscovery, { readMemory, homeProject })
-          : [];
-      const members = agentVerified.flatMap((item) => item.members);
-      const adjacent = members.filter((member) => member.verified);
-      const records = members.map((member) => ({
-        repoSlug: member.project,
-        recordId: memoryRecordId(member.path),
-        namespace: member.namespace,
-        verified: member.verified,
-        problems: member.problems,
-      }));
-      const unidentified = records.filter((record) => record.repoSlug.length === 0 || record.recordId.length === 0);
-      const slugs = [...new Set(adjacent.map((member) => member.project))].sort();
-      const knowledge = await summarizeAgentKnowledgeTags(adjacent, readMemoryRecord);
-      agentQuery = {
-        status: plain.status,
-        ms: plain.elapsedMs,
-        adjacentMembers: adjacent.length,
-        slugs,
-        breakthroughMembers: knowledge.breakthroughMembers,
-        deadEndMembers: knowledge.deadEndMembers,
-        breakthroughSlugs: knowledge.breakthroughSlugs,
-        deadEndSlugs: knowledge.deadEndSlugs,
-        records,
-      };
-      log.record(
-        "agent-recall-adjacent-repo",
-        plain.status === 200 &&
-          agentDiscovery !== undefined &&
-          agentDiscovery.unavailable === undefined &&
-          adjacent.length > 0 &&
-          unidentified.length === 0 &&
-          plain.elapsedMs < options.latencyBudgetMs,
-        [
-          `plain agent query (no watercooler flag) answered HTTP ${plain.status} in ${plain.elapsedMs.toFixed(1)} ms`,
-          adjacent.length > 0
-            ? ` with ${adjacent.length} verified adjacent-repo member(s) from ${slugs.join(", ")}`
-            : " with no verified adjacent-repo member",
-          unidentified.length > 0
-            ? `; ${unidentified.length} surfaced record(s) carried no source repo slug or record id`
-            : "; every surfaced record carries its source repo slug and record id",
-        ].join("")
-      );
-      log.record(
-        "agent-recall-breakthrough-dead-end",
-        knowledge.breakthroughMembers > 0 && knowledge.deadEndMembers > 0,
-        [
-          `plain agent query surfaced ${knowledge.breakthroughMembers} breakthrough record(s) tagged ${BREAKTHROUGH_KNOWLEDGE_TAG}`,
-          knowledge.breakthroughSlugs.length > 0 ? ` from ${knowledge.breakthroughSlugs.join(", ")}` : "",
-          ` and ${knowledge.deadEndMembers} dead-end record(s) tagged ${DEAD_END_KNOWLEDGE_TAG}`,
-          knowledge.deadEndSlugs.length > 0 ? ` from ${knowledge.deadEndSlugs.join(", ")}` : "",
-          knowledge.unreadableMembers > 0
-            ? `; ${knowledge.unreadableMembers} adjacent record(s) could not be read back`
+    // G19 binds the tags to the flagless agent query, not the cold or fuzzy
+    // probes that explicitly opt in. Verify each record against its namespace
+    // and count only stored tags on verified adjacent members.
+    const agentDiscovery = plain.status === 200 ? plainParsed?.watercooler : undefined;
+    const agentVerified =
+      agentDiscovery !== undefined && agentDiscovery.unavailable === undefined
+        ? await verifyDiscoveries(agentDiscovery, { readMemory, homeProject })
+        : [];
+    const members = agentVerified.flatMap((item) => item.members);
+    const adjacent = members.filter((member) => member.verified);
+    const records = members.map((member) => ({
+      repoSlug: member.project,
+      recordId: memoryRecordId(member.path),
+      namespace: member.namespace,
+      verified: member.verified,
+      problems: member.problems,
+    }));
+    const unidentified = records.filter((record) => record.repoSlug.length === 0 || record.recordId.length === 0);
+    const slugs = [...new Set(adjacent.map((member) => member.project))].sort();
+    const knowledge = await summarizeAgentKnowledgeTags(adjacent, readMemoryRecord);
+    const agentQuery: WatercoolerStagingReport["agentQuery"] = {
+      status: plain.status,
+      ms: plain.elapsedMs,
+      adjacentMembers: adjacent.length,
+      slugs,
+      records,
+      breakthroughMembers: knowledge.breakthroughMembers,
+      deadEndMembers: knowledge.deadEndMembers,
+      breakthroughSlugs: knowledge.breakthroughSlugs,
+      deadEndSlugs: knowledge.deadEndSlugs,
+    };
+    log.record(
+      "agent-recall-adjacent-repo",
+      adjacent.length > 0 && unidentified.length === 0 && plain.elapsedMs < options.latencyBudgetMs,
+      [
+        `plain agent query (no watercooler flag) answered HTTP ${plain.status} in ${plain.elapsedMs.toFixed(1)} ms`,
+        adjacent.length > 0
+          ? ` with ${adjacent.length} verified adjacent-repo member(s) from ${slugs.join(", ")}`
+          : " with no verified adjacent-repo member",
+        unidentified.length > 0
+          ? `; ${unidentified.length} surfaced record(s) carried no source repo slug or record id`
+          : records.length > 0
+            ? "; every surfaced record carries its source repo slug and record id"
             : "",
-          knowledge.conflictingMembers > 0
-            ? `; ${knowledge.conflictingMembers} adjacent record(s) carried both knowledge tags`
-            : "",
-        ].join("")
-      );
-    }
+      ].join("")
+    );
+    log.record(
+      "agent-recall-breakthrough-dead-end",
+      knowledge.breakthroughMembers > 0 && knowledge.deadEndMembers > 0,
+      [
+        `plain agent query surfaced ${knowledge.breakthroughMembers} breakthrough record(s) tagged ${BREAKTHROUGH_KNOWLEDGE_TAG}`,
+        knowledge.breakthroughSlugs.length > 0 ? ` from ${knowledge.breakthroughSlugs.join(", ")}` : "",
+        ` and ${knowledge.deadEndMembers} dead-end record(s) tagged ${DEAD_END_KNOWLEDGE_TAG}`,
+        knowledge.deadEndSlugs.length > 0 ? ` from ${knowledge.deadEndSlugs.join(", ")}` : "",
+        knowledge.unreadableMembers > 0
+          ? `; ${knowledge.unreadableMembers} adjacent record(s) could not be read back`
+          : "",
+        knowledge.conflictingMembers > 0
+          ? `; ${knowledge.conflictingMembers} adjacent record(s) carried both knowledge tags`
+          : "",
+      ].join("")
+    );
     let scopedRecall: ScopedAdjacentRecallResult | undefined;
     if (!external) {
       const scopedSeeds: QueryScopeSeed[] = [];
@@ -1315,9 +1293,8 @@ export async function runWatercoolerStagingVerification(
           : "the home namespace does not map to a project key"
     );
 
-    // A deployed corpus may hold no knowledge records, so only the seeded stage must bind both kinds.
-    // The cold recall uses the corpus probe, so a custom `--query` can miss the seeded
-    // knowledge members entirely; only the default probe is bound to the seeded phrasings.
+    // The cold recall's label-to-fixture check only applies to the seeded
+    // repos and default probe; the plain agent query always gates on both tags.
     if (!external && options.query === STAGE.query) {
       const knowledgeProblems = adjacentKnowledgeRecordProblems(
         repos,
@@ -1366,6 +1343,7 @@ export async function runWatercoolerStagingVerification(
       query: options.query,
       projectsSeen: discovery?.projectsSeen ?? 0,
       discoveries,
+      agentQuery,
       scopedRecall,
       latencyMs: {
         cold: cold.elapsedMs,
@@ -1381,7 +1359,6 @@ export async function runWatercoolerStagingVerification(
       checks: log.entries,
       failures,
     };
-    if (agentQuery !== undefined) report.agentQuery = agentQuery;
     return report;
   } finally {
     if (staging) {
