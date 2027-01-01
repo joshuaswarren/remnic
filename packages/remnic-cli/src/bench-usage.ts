@@ -63,6 +63,13 @@ Commands:
                            does not run an experiment. Warm, pilot, and main
                            phases are refused. Any other flag or phase is
                            rejected.
+  replay-fidelity [--model <id>] [--all-swaps] [--min-score <value>] [--json]
+                           Base-model swap replay (G07): replays the frozen
+                           Remnic memory fixture per swap model (llama-3-8b,
+                           qwen-2-7b) and emits a machine-readable recall
+                           fidelity assertion (pass/fail + score) as JSON.
+                           Default is both swaps; exit 0 all passed, 1 an
+                           assertion failed, 2 usage, 3 fixture tampered.
 
 Options:
   --quick                  Run a lightweight quick pass (maps to --lightweight --limit 1)

@@ -1465,6 +1465,7 @@ import {
   printStoredBenchResultSummary,
 } from "./bench-output-printer.js";
 import { cmdBenchCoding } from "./bench-coding-commands.js";
+import { runBenchReplayFidelityCommand } from "./bench-replay-fidelity.js";
 import { cmdBenchSecurity } from "./bench-security-commands.js";
 import { runBenchResearchCommand } from "./bench-research-commands.js";
 import { getBenchUsageText } from "./bench-usage.js";
@@ -10379,6 +10380,13 @@ async function cmdBench(rest: string[]): Promise<void> {
   // H1 outcome prior (#1958). Refuses warm/pilot/main. --gates does not run an experiment.
   if (rest[0] === "ablate" && rest[1] === "outcome-prior") {
     await cmdBenchOutcomePrior(rest.slice(2));
+    return;
+  }
+  // G07 base-model swap replay: emits a machine-readable recall fidelity
+  // assertion (pass/fail + score) per swap model against the frozen Remnic
+  // memory fixture. Handler lives in bench-replay-fidelity.ts (ratchet).
+  if (rest[0] === "replay-fidelity") {
+    await runBenchReplayFidelityCommand(rest.slice(1));
     return;
   }
 
