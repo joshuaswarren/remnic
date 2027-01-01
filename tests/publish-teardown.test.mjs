@@ -97,6 +97,32 @@ test("refuses a link to a file that does not exist", options, (t) => {
   assert.match(output, /linked file does not exist: teardowns\/missing\.log/);
 });
 
+test("adds linked files outside teardowns/ only when they are not committed", options, (t) => {
+  const { remote, root } = setup(t);
+  write(root, { "docs/shared.txt": "committed\n" });
+  git(root, "add", "docs");
+  git(root, "commit", "-qm", "shared");
+  git(root, "push", "-q", "origin", "main");
+  const links = "[a](../docs/shared.txt) [b](../docs/new.txt) [c](./notes.md)";
+  write(root, { ...teardown(1, "demo", links), "docs/new.txt": "new\n", "teardowns/notes.md": "new\n" });
+  write(root, { "docs/shared.txt": "unrelated edit\n" });
+
+  const { status, output } = publish(root, 1, "demo");
+  assert.equal(status, 0, output);
+  const pushed = pushedFiles(remote, "teardown/1-demo");
+  assert.ok(pushed.includes("docs/new.txt") && pushed.includes("teardowns/notes.md"), pushed.join("\n"));
+  assert.equal(git(remote, "show", "teardown/1-demo:docs/shared.txt"), "committed");
+});
+
+test("refuses a link that leaves the repository", options, (t) => {
+  const { dir, root } = setup(t);
+  write(dir, { "private.txt": "x\n" });
+  write(root, teardown(1, "demo", "[log](../../private.txt)"));
+  const { status, output } = publish(root, 1, "demo", "--check");
+  assert.equal(status, 1, output);
+  assert.match(output, /linked file is outside the repository/);
+});
+
 test("pushes from a clone that has no local main", options, (t) => {
   const { dir, remote, root } = setup(t);
   git(root, "push", "-q", "origin", "main:feature");

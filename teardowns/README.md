@@ -83,6 +83,7 @@ The weekly cadence is: audit → fill the form → one publish command.
 
    Evidence files are every `teardowns/<YYYY-MM-DD>-<slug>.*` file and every file the
    teardown links to. A linked file in a subdirectory brings that whole subdirectory.
+   Linked markdown and files outside `teardowns/` are added only if not yet committed.
    A link to a missing file fails validation. Start each week from `main`: the command
    refuses to add a teardown to another teardown's branch.
 
