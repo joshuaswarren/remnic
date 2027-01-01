@@ -22,6 +22,22 @@ function isString(v) {
   return Object.prototype.toString.call(v) === "[object String]";
 }
 
+// Antigravity CLI parses hook stdout strictly with protojson and rejects
+// unknown keys such as "continue" or "hookSpecificOutput".
+function assertAgyNoop(json) {
+  assert.deepEqual(json, {});
+}
+
+function assertAgyInject(json) {
+  assert.deepEqual(Object.keys(json), ["injectSteps"]);
+  assert.ok(Array.isArray(json.injectSteps) && json.injectSteps.length === 1);
+  assert.deepEqual(Object.keys(json.injectSteps[0]), ["systemMessage"]);
+  assert.deepEqual(Object.keys(json.injectSteps[0].systemMessage), ["systemMessage"]);
+  const text = json.injectSteps[0].systemMessage.systemMessage;
+  assert.ok(isString(text) && text.length > 0, "injected systemMessage must be a non-empty string");
+  return text;
+}
+
 const RUNNER = path.join(__dirname, "remnic-agy-hook.cjs");
 
 function startServer(handler) {
@@ -159,7 +175,7 @@ test("post-tool-observe: missing payload transcriptPath falls back to the SQLite
       { session_id: sessionId, tool_name: "edit", prompt_id: "p1", transcriptPath: path.join(home, "ghost.jsonl") },
       { port, home },
     );
-    assert.equal(json.continue, true);
+    assertAgyNoop(json);
     const deadline = Date.now() + 10000;
     let observe = null;
     while (Date.now() < deadline) {
@@ -198,7 +214,7 @@ test("post-tool-observe: parses the agy native JSONL transcript by type", async 
       { session_id: sessionId, tool_name: "edit", prompt_id: "p1", transcriptPath: path.join(dir, "transcript.jsonl") },
       { port, home },
     );
-    assert.equal(json.continue, true);
+    assertAgyNoop(json);
     const deadline = Date.now() + 10000;
     let observe = null;
     while (Date.now() < deadline) {
@@ -234,7 +250,7 @@ test("post-tool-observe: an over-cap JSONL transcript refuses the parse loudly",
       { session_id: sessionId, tool_name: "edit", prompt_id: "p1", transcriptPath: path.join(dir, "transcript.jsonl") },
       { port, home },
     );
-    assert.equal(json.continue, true);
+    assertAgyNoop(json);
     const logFile = path.join(home, ".remnic", "logs", "remnic-post-tool-observe.log");
     const deadline = Date.now() + 10000;
     let logged = "";
@@ -260,8 +276,7 @@ test("session-start: injects recall context and recovers cwd from AGY_PROJECT_DI
       { session_id: "s1", source: "startup" },
       { port, home, env: { extra: { AGY_PROJECT_DIR: home } } },
     );
-    assert.equal(json.continue, true);
-    assert.match(json.hookSpecificOutput.additionalContext, /Remnic Memory Recall — 3 memories/);
+    assert.match(assertAgyInject(json), /Remnic Memory Recall — 3 memories/);
     const recall = calls.find((c) => c.url === "/engram/v1/recall");
     assert.ok(recall, "recall was called");
   } finally {
@@ -281,8 +296,7 @@ test("user-prompt-recall: short prompts are skipped", async () => {
       { session_id: "s1", prompt: "hi" },
       { port, home },
     );
-    assert.equal(json.continue, true);
-    assert.ok(!json.hookSpecificOutput, "no context injected for a trivial prompt");
+    assertAgyNoop(json);
     assert.ok(!calls.find((c) => c.url === "/engram/v1/recall"), "recall not called");
   } finally {
     server.close();
@@ -346,7 +360,7 @@ test("post-tool-observe: observes a turn stored in the agy SQLite conversation d
       { session_id: sessionId, tool_name: "edit", prompt_id: "p1" },
       { port, home },
     );
-    assert.equal(json.continue, true);
+    assertAgyNoop(json);
     const deadline = Date.now() + 10000;
     let observe = null;
     while (Date.now() < deadline) {
@@ -403,7 +417,7 @@ test("post-tool-observe: an over-cap conversation db refuses the parse loudly", 
       { session_id: sessionId, tool_name: "edit", prompt_id: "p1" },
       { port, home },
     );
-    assert.equal(json.continue, true);
+    assertAgyNoop(json);
     // The detached worker hits the cap, logs parse failed, and never posts.
     const logFile = path.join(home, ".remnic", "logs", "remnic-post-tool-observe.log");
     const deadline = Date.now() + 10000;
@@ -448,7 +462,7 @@ test("post-tool-observe: observes ATIF transcript delta resolved from session_id
       { session_id: sessionId, tool_name: "edit", prompt_id: "p1" },
       { port, home },
     );
-    assert.equal(json.continue, true);
+    assertAgyNoop(json);
     // The observe runs in a detached worker — wait for it to hit the mock.
     const deadline = Date.now() + 10000;
     let observe = null;
@@ -497,7 +511,7 @@ test("post-compaction is not registered: agy has no compaction event", async () 
     );
     // Fail-open with no LCM flush: agy exposes no PreCompact/PostCompaction
     // event, so the shared pre-compact handler is never registered here.
-    assert.equal(json.continue, true);
+    assertAgyNoop(json);
     let flush;
     const end = Date.now() + 3000;
     while (Date.now() < end) {
@@ -527,7 +541,7 @@ test("session-end: final flush observes remaining tail and clears cursor", async
       { session_id: sessionId, reason: "exit" },
       { port, home },
     );
-    assert.equal(json.continue, true);
+    assertAgyNoop(json);
     const observe = calls.find((c) => c.url === "/engram/v1/observe");
     assert.ok(observe, "final flush observed the tail");
     assert.match(observe.body.messages[0].content, /migration/);
@@ -622,8 +636,7 @@ test("session-start: accepts conversationId when session_id is absent", async ()
       { conversationId: "camel-1", source: "startup" },
       { port, home },
     );
-    assert.equal(json.continue, true);
-    assert.match(json.hookSpecificOutput.additionalContext, /Remnic Memory Recall/);
+    assert.match(assertAgyInject(json), /Remnic Memory Recall/);
     const recall = calls.find((c) => c.url === "/engram/v1/recall");
     assert.ok(recall, "recall was called");
     assert.equal(recall.body.sessionKey, "camel-1");
@@ -663,7 +676,7 @@ test("session-start: DEVIN_PROJECT_DIR does not override AGY_PROJECT_DIR", async
       { session_id: "s1", source: "startup" },
       { port, home, env: { extra: { AGY_PROJECT_DIR: home, DEVIN_PROJECT_DIR: other } } },
     );
-    assert.equal(json.continue, true);
+    assertAgyInject(json);
     const recall = calls.find((c) => c.url === "/engram/v1/recall");
     assert.ok(recall, "recall was called");
     assert.ok(recall.body.query.includes(`project: ${path.basename(home)}`));
@@ -683,8 +696,7 @@ test("user-prompt-recall: accepts lastUserInput when prompt is absent", async ()
       { session_id: "s1", lastUserInput: "please remember the deployment runbook location" },
       { port, home },
     );
-    assert.equal(json.continue, true);
-    assert.match(json.hookSpecificOutput.additionalContext, /remnic-memory/);
+    assert.match(assertAgyInject(json), /remnic-memory/);
     const recall = calls.find((c) => c.url === "/engram/v1/recall");
     assert.ok(recall, "recall was called");
   } finally {
@@ -693,17 +705,54 @@ test("user-prompt-recall: accepts lastUserInput when prompt is absent", async ()
   }
 });
 
+test("user-prompt-recall: PreInvocation invocationNum=0 injects recall and invocationNum>0 returns {} without re-recalling", async () => {
+  const home = mkHome();
+  const { server, port, calls } = await startServer(okServer());
+  try {
+    const first = await runHook(
+      "user-prompt-recall",
+      {
+        conversationId: "s-inv-1",
+        invocationNum: 0,
+        lastUserInput: "please remember the deployment runbook location",
+      },
+      { port, home },
+    );
+    assert.match(assertAgyInject(first.json), /remnic-memory/);
+    assert.equal(calls.filter((c) => c.url === "/engram/v1/recall").length, 1);
+
+    const followup = await runHook(
+      "user-prompt-recall",
+      {
+        conversationId: "s-inv-1",
+        invocationNum: 1,
+        lastUserInput: "please remember the deployment runbook location",
+      },
+      { port, home },
+    );
+    assertAgyNoop(followup.json);
+    assert.equal(
+      calls.filter((c) => c.url === "/engram/v1/recall").length,
+      1,
+      "follow-up PreInvocation must not re-query recall",
+    );
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 // ── fail-open ──────────────────────────────────────────────────────────────
 
-test("fail-open: dead daemon still emits continue and never throws", async () => {
+test("fail-open: dead daemon still emits valid agy protojson and never throws", async () => {
   const home = mkHome();
   // Nothing listening on this port.
-  const { json, stderr } = await runHook(
+  const { json } = await runHook(
     "session-start",
     { session_id: "dead-1", source: "startup" },
     { port: 1, home },
   );
-  assert.equal(json.continue, true);
+  assert.match(assertAgyInject(json), /daemon not running|server unreachable/);
   fs.rmSync(home, { recursive: true, force: true });
 });
 
@@ -784,7 +833,7 @@ test("hook refuses to send to a non-loopback plain-http daemon without the clear
       { session_id: "cleartext-1", source: "startup" },
       { port, home, env: { extra: { REMNIC_DAEMON_URL: `http://${host}:${port}`, REMNIC_MCP_ALLOW_CLEARTEXT_HTTP: "", AGY_PROJECT_DIR: home } } },
     );
-    assert.equal(json.continue, true, "hook must not break the host session");
+    assert.match(assertAgyInject(json), /daemon disabled/, "hook must emit valid agy protojson without breaking the host session");
     assert.match(stderr, /REMNIC_MCP_ALLOW_CLEARTEXT_HTTP/, "refusal names the opt-in");
     assert.ok(!stderr.slice(stderr.indexOf("plain http://")).includes(host), "refusal must not echo the configured host");
     assert.equal(calls.length, 0, "no request may reach the remote http daemon");
@@ -838,7 +887,7 @@ test("post-tool-observe: batches a large transcript delta under the daemon body 
       { session_id: sessionId, tool_name: "edit", prompt_id: "p1", transcriptPath: transcript },
       { port, home },
     );
-    assert.equal(json.continue, true);
+    assertAgyNoop(json);
     const cursor = () =>
       fs.existsSync(cursorPath(home, sessionId)) ? Number(fs.readFileSync(cursorPath(home, sessionId), "utf8")) : 0;
     const deadline = Date.now() + 15000;
