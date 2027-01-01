@@ -284,7 +284,7 @@ while IFS= read -r target; do
     continue
   fi
   case "$target" in
-    ../*|*/../*|*.md)
+    .|..|../*|*/../*|*.md)
       # Shared files: already committed ones stay as they are.
       resolved="$(realpath -- "teardowns/$target")"
       if [[ "$resolved" != "$(pwd -P)"/* ]]; then

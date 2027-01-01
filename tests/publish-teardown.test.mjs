@@ -123,6 +123,18 @@ test("refuses a link that leaves the repository", options, (t) => {
   assert.match(output, /linked file is outside the repository/);
 });
 
+test("a bare dot link never stages unrelated files", options, (t) => {
+  for (const [link, status] of [["..", 1], [".", 0]]) {
+    const { remote, root } = setup(t);
+    write(root, { ...teardown(1, "demo", `[dir](${link})`), "private.txt": "x\n", "teardowns/draft.txt": "x\n" });
+    const run = publish(root, 1, "demo");
+    assert.equal(run.status, status, run.output);
+    if (status) continue;
+    const pushed = pushedFiles(remote, "teardown/1-demo");
+    assert.ok(!pushed.includes("private.txt") && !pushed.includes("teardowns/draft.txt"), pushed.join("\n"));
+  }
+});
+
 test("pushes from a clone that has no local main", options, (t) => {
   const { dir, remote, root } = setup(t);
   git(root, "push", "-q", "origin", "main:feature");
