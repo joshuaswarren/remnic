@@ -183,6 +183,41 @@ jobs:
           fi
           git checkout -- "$receipt"
 
+  # Teardown #12 has a working bench and an empty pinned receipt. This job keeps
+  # the bench runnable and repeatable until the publish pull request pins its
+  # output and replaces the last two steps with `run.sh reproduce`.
+  entity-prepared-aliases-receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      REMNIC_TEARDOWN_REQUIRE_EXACT_NODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      - name: Validate the pinned receipt without installing dependencies
+        shell: bash
+        run: ./docs/teardowns/entity-prepared-aliases/run.sh | cmp - docs/teardowns/entity-prepared-aliases/receipt.json
+      - run: pnpm install --frozen-lockfile
+      - name: The bench runs twice with identical output
+        shell: bash
+        run: |
+          ./docs/teardowns/entity-prepared-aliases/run.sh bench | tee "$RUNNER_TEMP/first.json"
+          ./docs/teardowns/entity-prepared-aliases/run.sh bench | cmp - "$RUNNER_TEMP/first.json"
+      - name: reproduce fails while the receipt is the empty stub
+        shell: bash
+        run: |
+          if ./docs/teardowns/entity-prepared-aliases/run.sh reproduce 2> "$RUNNER_TEMP/reproduce.err"; then
+            echo "::error::reproduce passed with no measured receipt pinned"
+            exit 1
+          fi
+          grep 'FAIL: receipt.json is an empty stub' "$RUNNER_TEMP/reproduce.err"
+
   sparse-kv-dflash2-receipts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
