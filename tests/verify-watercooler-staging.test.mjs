@@ -441,10 +441,19 @@ test("staging: a fuzzy watercooler recall finds verified adjacent-repo discoveri
     report.agentQuery.records.length >= report.agentQuery.adjacentMembers,
     "every surfaced record is in the output"
   );
+  assert.ok(report.homeNamespace, "homeNamespace is recorded in the report");
   for (const record of report.agentQuery.records) {
     assert.ok(record.repoSlug, "surfaced record output includes its repo slug");
     assert.ok(record.recordId, "surfaced record output includes its record id");
   }
+  assert.ok(
+    report.agentQuery.records.some((record) => record.verified && record.knowledgeKind === BREAKTHROUGH_KNOWLEDGE_TAG),
+    "surfaced records carry per-record know_fact attribution"
+  );
+  assert.ok(
+    report.agentQuery.records.some((record) => record.verified && record.knowledgeKind === DEAD_END_KNOWLEDGE_TAG),
+    "surfaced records carry per-record know_fail attribution"
+  );
   for (const slug of report.agentQuery.slugs) {
     assert.match(slug, /project-origin-/, `${slug} is the source repo slug`);
   }
@@ -528,8 +537,8 @@ test("the CI staging job writes the G19 verification artifact", async () => {
     "main-push runs are never cancelled"
   );
   assert.ok(
-    workflow.includes(`pnpm run verify:watercooler-staging --report ${G19_VERIFICATION_ARTIFACT_PATH}`),
-    "the job passes the G19 verification path to the staging harness without an extra argument separator"
+    workflow.includes(`./scripts/live-cross-repo-watercooler.sh --report ${G19_VERIFICATION_ARTIFACT_PATH}`),
+    "the job invokes live-cross-repo-watercooler.sh with the G19 verification report path"
   );
   assert.ok(workflow.includes(`path: ${G19_VERIFICATION_ARTIFACT_PATH}`), "the job uploads that exact artifact");
 });

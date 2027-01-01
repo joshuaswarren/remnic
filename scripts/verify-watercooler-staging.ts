@@ -905,6 +905,7 @@ export interface WatercoolerStagingReport {
   generatedAt: string;
   ok: boolean;
   mode: "local" | "external";
+  homeNamespace?: string;
   repos: string[];
   /** The seeded repos with the fields the knowledge-label binder needs. */
   seededRepos: readonly { slug: string; namespace?: string; sharedMemory: string }[];
@@ -923,6 +924,7 @@ export interface WatercoolerStagingReport {
       repoSlug: string;
       recordId: string;
       namespace: string;
+      knowledgeKind?: KnowledgeRecordKind;
       verified: boolean;
       problems: string[];
     }[];
@@ -1189,16 +1191,31 @@ export async function runWatercoolerStagingVerification(
         : [];
     const members = agentVerified.flatMap((item) => item.members);
     const adjacent = members.filter((member) => member.verified);
-    const records = members.map((member) => ({
-      repoSlug: member.project,
-      recordId: memoryRecordId(member.path),
-      namespace: member.namespace,
-      verified: member.verified,
-      problems: member.problems,
-    }));
+    const knowledge = await summarizeAgentKnowledgeTags(adjacent, readMemoryRecord);
+    const records = await Promise.all(
+      members.map(async (member) => {
+        const stored = member.verified ? await readMemoryRecord(member.namespace, member.path) : null;
+        const breakthrough = stored?.tags.includes(BREAKTHROUGH_KNOWLEDGE_TAG) ?? false;
+        const deadEnd = stored?.tags.includes(DEAD_END_KNOWLEDGE_TAG) ?? false;
+        const knowledgeKind: KnowledgeRecordKind | undefined =
+          breakthrough && !deadEnd
+            ? BREAKTHROUGH_KNOWLEDGE_TAG
+            : deadEnd && !breakthrough
+              ? DEAD_END_KNOWLEDGE_TAG
+              : undefined;
+        const entry: WatercoolerStagingReport["agentQuery"]["records"][number] = {
+          repoSlug: member.project,
+          recordId: memoryRecordId(member.path),
+          namespace: member.namespace,
+          verified: member.verified,
+          problems: member.problems,
+        };
+        if (knowledgeKind) entry.knowledgeKind = knowledgeKind;
+        return entry;
+      })
+    );
     const unidentified = records.filter((record) => record.repoSlug.length === 0 || record.recordId.length === 0);
     const slugs = [...new Set(adjacent.map((member) => member.project))].sort();
-    const knowledge = await summarizeAgentKnowledgeTags(adjacent, readMemoryRecord);
     const agentQuery: WatercoolerStagingReport["agentQuery"] = {
       status: plain.status,
       ms: plain.elapsedMs,
@@ -1359,6 +1376,7 @@ export async function runWatercoolerStagingVerification(
       checks: log.entries,
       failures,
     };
+    if (homeNamespace) report.homeNamespace = homeNamespace;
     return report;
   } finally {
     if (staging) {

@@ -298,7 +298,7 @@ test("the staging-watercooler-latency-gate job gates the live agent smoke and la
   const stagingJob = workflow.slice(stagingStart, gateStart);
   assert.match(stagingJob, /live agent watercooler smoke/i);
   assert.ok(
-    stagingJob.includes("pnpm run verify:watercooler-staging --report docs/verification/g19-fuzzy-recall-latency.json")
+    stagingJob.includes("./scripts/live-cross-repo-watercooler.sh --report docs/verification/g19-fuzzy-recall-latency.json")
   );
   assert.ok(!stagingJob.includes("continue-on-error"));
   const job = workflow.slice(gateStart);
