@@ -112,6 +112,56 @@ jobs:
           fi
           git checkout -- "$receipt"
 
+  # Teardown #11 is a scaffold: no bench exists yet, so this job validates the
+  # pinned empty receipt only — structure against schema v1, the dependency
+  # pins, and the bytes — and pins the scaffold's gate: `run.sh reproduce`
+  # must fail with empty stdout while the receipt is still the empty stub. No
+  # `pnpm install`: the receipt job needs no dependencies, and the run-twice
+  # job already covers the with-dependencies environment. Nothing here
+  # executes a benchmark.
+  graph-dense-links-receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      REMNIC_TEARDOWN_REQUIRE_EXACT_NODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: pnpm
+      - name: Validate the pinned receipt twice without installing dependencies
+        shell: bash
+        run: |
+          ./docs/teardowns/graph-dense-links/run.sh | tee "$RUNNER_TEMP/receipt-first.json"
+          ./docs/teardowns/graph-dense-links/run.sh | tee "$RUNNER_TEMP/receipt-second.json"
+          cmp "$RUNNER_TEMP/receipt-first.json" "$RUNNER_TEMP/receipt-second.json"
+          cmp "$RUNNER_TEMP/receipt-first.json" docs/teardowns/graph-dense-links/receipt.json
+      - name: reproduce fails cleanly while the receipt is the empty stub
+        shell: bash
+        run: |
+          set +e
+          stdout="$(./docs/teardowns/graph-dense-links/run.sh reproduce 2> "$RUNNER_TEMP/reproduce.err")"
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/reproduce.err"
+          test "$status" -eq 1
+          test -z "$stdout"
+          test "$(grep -c 'FAIL' "$RUNNER_TEMP/reproduce.err")" -eq 1
+          grep -q 'FAIL: receipt.json is an empty stub' "$RUNNER_TEMP/reproduce.err"
+      - name: The validator rejects a receipt that claims a verdict without measuring
+        run: |
+          receipt="docs/teardowns/graph-dense-links/receipt.json"
+          node -e 'const fs=require("node:fs");const p=process.argv[1];const j=JSON.parse(fs.readFileSync(p,"utf8"));j.verdict="reproduced";fs.writeFileSync(p,JSON.stringify(j,null,2)+"\n");' "$receipt"
+          if node docs/teardowns/graph-dense-links/validate-receipt.mjs "$receipt"; then
+            echo "::error::the validator accepted an empty-scaffold receipt with a verdict"
+            exit 1
+          fi
+          git checkout -- "$receipt"
+
   sparse-kv-dflash2-receipts:
     runs-on: ubuntu-latest
     timeout-minutes: 5

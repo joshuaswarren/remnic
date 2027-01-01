@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "teardown": "graph-dense-links",
+  "status": "empty-scaffold",
+  "commit": null,
+  "hardware": null,
+  "verdict": null,
+  "dependencies": {
+    "node": "22.13.0",
+    "pnpm": "10.32.1",
+    "tsx": "4.23.0"
+  },
+  "fixedInputs": {
+    "nodeCounts": [
+      129,
+      257,
+      513
+    ],
+    "linkOffsets": 64,
+    "floor": 0,
+    "indexThresholdRows": 32,
+    "edgeType": "entity"
+  },
+  "rows": []
+}
