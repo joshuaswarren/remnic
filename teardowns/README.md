@@ -47,6 +47,11 @@ that re-runs the audit steps:
 CI runs every teardown's scripts twice and fails if one is missing, errors, or prints
 different stdout the second time. Check locally with `node scripts/check-teardown-scripts.mjs`.
 
+## Publish
+
+One command validates, commits, pushes and opens the PR. See the
+[weekly publish workflow](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/README.md).
+
 ## Preview the site
 
 From the repository root, run `uvx --from mkdocs==1.6.1 mkdocs serve`.
