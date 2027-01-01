@@ -47,6 +47,11 @@ that re-runs the audit steps:
 CI runs every teardown's scripts twice and fails if one is missing, errors, or prints
 different stdout the second time. Check locally with `node scripts/check-teardown-scripts.mjs`.
 
+## Publish
+
+One command validates, commits, pushes and opens the PR. See the
+[weekly publish workflow](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/README.md).
+
 ## Preview the site
 
 From the repository root, run `uvx --from mkdocs==1.6.1 mkdocs serve`.
@@ -56,41 +61,13 @@ Open <http://127.0.0.1:8000/remnic/teardowns/>.
 
 Teardown #10: [does the scoped LCM search stop ranking archive-wide hits?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/lcm-prefix-bm25/README.md), scaffolded with a pinned measured JSON receipt.
 
-## Publishing a weekly teardown (one step)
+Teardown #11: [does the dense-link index cut endpoint reads in the graph-recall adjacency build?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/graph-dense-links/README.md), scaffolded with a pinned empty JSON receipt stub whose `reproduce` mode fails cleanly until a receipt is pinned.
 
-The weekly cadence is: audit → fill the form → one publish command.
+Teardown #12: [does entity resolution do less alias work because aliases are prepared once, or because a token index skips entities?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/entity-prepared-aliases/README.md), scaffolded with a pinned empty JSON receipt stub and a bench that already runs.
 
-1. Start the week's file from the form. This substitutes the date, the next teardown
-   number from the index below, and the slug:
+## Weekly roundups
 
-   ```bash
-   ./scripts/publish-teardown.sh --new <slug>
-   ```
-
-   Write the audit into `teardowns/<YYYY-MM-DD>-<slug>.md`, add its repro script
-   `scripts/repro-teardown-<n>-<slug>.sh` (`chmod +x`), and commit its sample run
-   output to `teardowns/<YYYY-MM-DD>-<slug>.receipts.log`.
-
-2. Publish — one command validates every required section (Claim, Scope, Audit log,
-   Method, Receipts, `honest_negative_results`, Reproduce), refuses leftover template
-   markers, checks the repro script exists and is executable, adds the index row,
-   commits the teardown, repro script, evidence files and index on a non-main branch,
-   pushes the branch, and opens the PR with `gh`:
-
-   ```bash
-   ./scripts/publish-teardown.sh teardowns/<YYYY-MM-DD>-<slug>.md
-   ```
-
-   Evidence files are every `teardowns/<YYYY-MM-DD>-<slug>.*` file and every file the
-   teardown links to. A linked file in a subdirectory brings that whole subdirectory.
-   Linked markdown and files outside `teardowns/` are added only if not yet committed.
-   A link to a missing file fails validation. Start each week from `main`: the command
-   refuses to add a teardown to another teardown's branch.
-
-   `--check` runs the validation and prints the index row without touching files or
-   git; `--no-push` stops after the local commit. A missing or unauthenticated `gh`
-   skips the PR step loudly — the branch is still pushed — the same way the repro
-   scripts skip missing tooling.
+- [2026-12-30](./2026-12-30-weekly-roundup.md): graph-recall PageRank, and sparse KV reuse with DFlash2
 
 ## Index
 
@@ -102,3 +79,4 @@ The weekly cadence is: audit → fill the form → one publish command.
 | 4 | 2026-12-30 | [Sparse KV reuse and DFlash2 on Gemma 4](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/README.md) | [`docs/teardowns/sparse-kv-dflash2/run.py`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/sparse-kv-dflash2/run.py) |
 | 5 | 2026-12-30 | [Remnic's HNSW index lost 4 of 4,800 top-8 results](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/hnsw-recall/README.md) | [`docs/teardowns/hnsw-recall/run.sh`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/hnsw-recall/run.sh) |
 | 6 | 2026-12-30 | [Packed MMR token masks walk 4.4–4.9× fewer compare steps than the token sets they replaced](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-packed-tokens/README.md) | [`docs/teardowns/mmr-packed-tokens/run.sh`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-packed-tokens/run.sh) |
+| 9 | 2026-12-30 | [At default settings, half of packed MMR's speedup came from caching](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-token-cache/README.md) | [`docs/teardowns/mmr-token-cache/run.sh`](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/mmr-token-cache/run.sh) |

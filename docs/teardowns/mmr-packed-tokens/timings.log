@@ -1,0 +1,59 @@
+# process 1
+[receipt] node: v24.24.0, Linux x86_64
+[receipt] tested commit: becbc8a78031eaafe24e42f930db6df6cdd8c4b8
+[receipt] tested packages/remnic-core/src/recall-mmr.ts blob: 195ddc26591ac2cf850fa17d8319a27f86945956
+[receipt] replaced commit: c1f6689190672dbca9a41e43b5ea24be0146aee5
+[receipt] merged commit: 2e7b874877965c761f0f0eb9007d38388ebc6ee7
+[receipt] mmr corpus words=219410 distinct=17144 sha256=b6097371d7d0949a47ce5db42768d490ab6dca868632bd77a9fcdd083574b722
+[receipt] words=50 queries=60 rounds=40 identical=60/60 cpu-ms replaced=1.759 merged=0.987 sets=1.536 current=0.752
+[receipt] words=50 speedup merged-over-replaced=1.75x (quartiles 1.61-1.91)
+[receipt] words=50 speedup current-over-replaced=2.36x (quartiles 2.22-2.51)
+[receipt] words=50 speedup current-over-sets=2.09x (quartiles 1.95-2.25)
+[receipt] words=140 queries=60 rounds=40 identical=60/60 cpu-ms replaced=4.723 merged=2.670 sets=4.610 current=2.156
+[receipt] words=140 speedup merged-over-replaced=1.79x (quartiles 1.68-1.93)
+[receipt] words=140 speedup current-over-replaced=2.40x (quartiles 2.15-2.48)
+[receipt] words=140 speedup current-over-sets=2.14x (quartiles 2.10-2.21)
+[receipt] verdict: positive (current against replaced)
+# process 2
+[receipt] node: v24.24.0, Linux x86_64
+[receipt] tested commit: becbc8a78031eaafe24e42f930db6df6cdd8c4b8
+[receipt] tested packages/remnic-core/src/recall-mmr.ts blob: 195ddc26591ac2cf850fa17d8319a27f86945956
+[receipt] replaced commit: c1f6689190672dbca9a41e43b5ea24be0146aee5
+[receipt] merged commit: 2e7b874877965c761f0f0eb9007d38388ebc6ee7
+[receipt] mmr corpus words=219410 distinct=17144 sha256=b6097371d7d0949a47ce5db42768d490ab6dca868632bd77a9fcdd083574b722
+[receipt] words=50 queries=60 rounds=40 identical=60/60 cpu-ms replaced=2.042 merged=1.208 sets=1.850 current=0.856
+[receipt] words=50 speedup merged-over-replaced=1.67x (quartiles 1.62-1.71)
+[receipt] words=50 speedup current-over-replaced=2.37x (quartiles 2.28-2.47)
+[receipt] words=50 speedup current-over-sets=2.13x (quartiles 2.03-2.21)
+[receipt] words=140 queries=60 rounds=40 identical=60/60 cpu-ms replaced=5.173 merged=2.955 sets=4.575 current=2.117
+[receipt] words=140 speedup merged-over-replaced=1.75x (quartiles 1.66-1.86)
+[receipt] words=140 speedup current-over-replaced=2.47x (quartiles 2.38-2.55)
+[receipt] words=140 speedup current-over-sets=2.17x (quartiles 2.07-2.28)
+[receipt] verdict: positive (current against replaced)
+# process 3
+[receipt] node: v24.24.0, Linux x86_64
+[receipt] tested commit: becbc8a78031eaafe24e42f930db6df6cdd8c4b8
+[receipt] tested packages/remnic-core/src/recall-mmr.ts blob: 195ddc26591ac2cf850fa17d8319a27f86945956
+[receipt] replaced commit: c1f6689190672dbca9a41e43b5ea24be0146aee5
+[receipt] merged commit: 2e7b874877965c761f0f0eb9007d38388ebc6ee7
+[receipt] mmr corpus words=219410 distinct=17144 sha256=b6097371d7d0949a47ce5db42768d490ab6dca868632bd77a9fcdd083574b722
+[receipt] words=50 queries=60 rounds=40 identical=60/60 cpu-ms replaced=1.545 merged=0.897 sets=1.440 current=0.661
+[receipt] words=50 speedup merged-over-replaced=1.76x (quartiles 1.63-1.86)
+[receipt] words=50 speedup current-over-replaced=2.37x (quartiles 2.14-2.48)
+[receipt] words=50 speedup current-over-sets=2.22x (quartiles 1.96-2.30)
+[receipt] words=140 queries=60 rounds=40 identical=60/60 cpu-ms replaced=4.055 merged=2.152 sets=3.611 current=1.551
+[receipt] words=140 speedup merged-over-replaced=1.87x (quartiles 1.78-1.93)
+[receipt] words=140 speedup current-over-replaced=2.54x (quartiles 2.38-2.75)
+[receipt] words=140 speedup current-over-sets=2.31x (quartiles 2.20-2.40)
+[receipt] verdict: positive (current against replaced)
+# proxy check: setBaseline over the tested kernel; four processes, two rows each.
+# "proxy" first ran 60 queries through Uint32Array proxies, as bench.mts does; "clean"
+# did not. One-off; the script is in the pull request that added this log.
+clean 50 sets/current median 2.22 q 2.04 2.42
+clean 140 sets/current median 2.33 q 2.19 2.51
+proxy 50 sets/current median 1.23 q 1.17 1.41
+proxy 140 sets/current median 1.54 q 1.45 1.61
+clean 50 sets/current median 2.21 q 2.08 2.38
+clean 140 sets/current median 2.14 q 2.11 2.20
+proxy 50 sets/current median 1.20 q 1.15 1.36
+proxy 140 sets/current median 1.50 q 1.32 1.64

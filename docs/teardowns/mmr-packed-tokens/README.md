@@ -17,6 +17,12 @@ words carry real text frequencies (0.21 and 0.17 at the 1,600-word rows, 0.22
 and 0.20 at the 6,400-word rows; 0.20–0.23 including the 16,000-word rows and
 real-text windows).
 
+**Result: positive.** On real book text, the MMR pass at
+[`becbc8a78`](https://github.com/joshuaswarren/remnic/commit/becbc8a78031eaafe24e42f930db6df6cdd8c4b8)
+runs 2.36×–2.54× faster in CPU time than the kernel #4223 replaced. #4223 alone
+accounts for 1.67×–1.87×; the rest came with the faster tokenizer in
+[#4252](https://github.com/joshuaswarren/remnic/pull/4252).
+
 ## Scope
 
 Audited `reorderRecallResultsWithMmr` in
@@ -27,7 +33,8 @@ runs on every recall section, against the token-set comparison it replaced in
 #4223. The deliverables are this page, the benchmark
 ([`bench.mts`](bench.mts) with inputs in [`bench-inputs.mts`](bench-inputs.mts)),
 the pinned receipts ([`receipts.log`](receipts.log)), the repro script
-([`run.sh`](run.sh)), the real-text corpus
+([`run.sh`](run.sh)), the CPU timing ([`time.mts`](time.mts)) and its log
+([`timings.log`](timings.log)), the real-text corpus
 ([`corpus-words.txt`](corpus-words.txt) with [`build-corpus.mjs`](build-corpus.mjs)),
 and the one-off baseline check ([`check-baseline.mts`](check-baseline.mts)).
 The kernel, its configuration, and recall's behavior are unchanged.
@@ -45,6 +52,7 @@ on idle hardware, and memory-store snippets — see
 | [#4223](https://github.com/joshuaswarren/remnic/pull/4223) | The claim under audit: 1.87×–2.00× on synthetic 40-candidate snippets, unchanged rankings |
 | [`bench.mts`](bench.mts) + [`bench-inputs.mts`](bench-inputs.mts) | The benchmark: three snippet sources, the set baseline, the packed-work counter |
 | [`receipts.log`](receipts.log) | Pinned counts for all 22 rows, checked in CI |
+| [`time.mts`](time.mts) + [`timings.log`](timings.log) | CPU time of both historical kernels and the tested one, from three processes; not checked in CI |
 | [`corpus-words.txt`](corpus-words.txt) + [`build-corpus.mjs`](build-corpus.mjs) | The real-text corpus and how it is rebuilt; its SHA-256 is pinned by the first receipt |
 | [`check-baseline.mts`](check-baseline.mts) | One-off probe-for-probe check against the pre-#4223 kernel |
 | [`run.sh`](run.sh) | Repro entry point; fails unless stdout matches the pin |
@@ -83,14 +91,37 @@ on idle hardware, and memory-store snippets — see
 7. Pin the counts: `run.sh` reruns the benchmark and fails unless stdout equals
    [`receipts.log`](receipts.log), ignoring only the commit and verdict lines.
    `scripts/check-teardown-scripts.mjs` runs it twice on every pull request.
+8. Time the two windows rows with `run.sh --time`, which never counts. It loads
+   the kernels at `c1f668919` and `2e7b87487` from git history, checks that
+   every version gives the same order and diversity report, then runs 40 rounds
+   in rotating order. A speedup is the median of the within-round CPU-time
+   ratios. The result is positive if the lower quartile of the tested kernel's
+   speedup over the replaced one is above 1 in both rows, negative if the upper
+   quartile is below 1 in both, and inconclusive otherwise. That rule was
+   written before the first run.
 
 ## Receipts
 
-All numbers below are verbatim from [`receipts.log`](receipts.log), the pinned
+The counts below are verbatim from [`receipts.log`](receipts.log), the pinned
 output of `run.sh`. `set-probes` counts the baseline's `Set.has` calls;
 `merge-steps` and `mask-ands` count the packed kernel's element reads;
-`mask-slots` counts packed storage (two elements per packed word). Timings are
-not receipts — they go to stderr and are not pinned.
+`mask-slots` counts packed storage (two elements per packed word).
+
+### CPU time
+
+Tested commit: `becbc8a78031eaafe24e42f930db6df6cdd8c4b8`. Each cell is the range
+of the medians from the three processes in [`timings.log`](timings.log), on the
+real-text windows rows with 40 candidates:
+
+| Speedup | 50 words | 140 words |
+| --- | ---: | ---: |
+| #4223 as merged, over the kernel it replaced | 1.67×–1.76× | 1.75×–1.87× |
+| **Tested commit, over the kernel #4223 replaced** | **2.36×–2.37×** | **2.40×–2.54×** |
+| Tested commit, over `setBaseline` (same tokenizer) | 2.09×–2.22× | 2.14×–2.31× |
+
+The lowest lower quartile in the bold row is 2.14×, so all three processes print
+`verdict: positive`. The tested kernel took 0.66–0.86 ms per query at 50 words
+and 1.55–2.16 ms at 140; the replaced one took 1.55–2.04 ms and 4.06–5.17 ms.
 
 ### Real book text (windows rows)
 
@@ -155,15 +186,25 @@ ones.
 
 ## honest_negative_results
 
-1. **No speedup claim is made, and the ratio is not a speedup.** A merge step
-   does more work than a hash probe (index compare, popcount, two reads), and
-   both implementations pay tokenization while the packed one also pays mask
-   building. On the one shared machine that produced this page, the real-text
-   rows timed between 1.19× and 1.69× faster across four runs (two corpus
-   revisions; the run behind the current receipts: 1.38× and 1.47×) — every run
-   below the 1.87× that #4223 reported, but noisy enough that this teardown
-   pins only the counts. #4223's own ABBA timing on its synthetic inputs is
-   neither reproduced nor contradicted here.
+1. **4.4–4.9× fewer steps is not a 4.4–4.9× speedup.** A merge step does more
+   work than a hash probe (index compare, popcount, two reads), and every
+   version pays tokenization while the packed ones also pay mask building. The
+   measured speedup is about half the counted saving.
+   - **This page first reported 1.19×–1.69×, and that was wrong.** `bench.mts`
+     timed the packed kernel after counting its work through `Uint32Array`
+     proxies in the same process, which slowed it for the rest of the run.
+     Against `setBaseline`, a process that never used the proxies measured
+     2.14×–2.33×; running 60 proxied queries first cut that to 1.20×–1.54×
+     (the proxy check in [`timings.log`](timings.log)).
+     `bench.mts` no longer times anything.
+   - **#4223's synthetic speedups mostly did not carry over to book text.** It
+     reported 2.00× at 50 words, and no process here exceeded 1.76×. It reported
+     1.87× at 140 words, which one process of three matched.
+   - **The `setBaseline` row is not a clean measure of the masks alone.**
+     `setBaseline` is a reimplementation that also counts its probes while it is
+     timed. The verdict does not use it.
+   - **The machine was busy.** It has two cores and its load average was about
+     70–90, so the log reports CPU time and quartiles, not wall-clock time.
 2. **Real memory snippets were not run.** The corpus is one public-domain
    novel; real recall snippets mix languages, code, titles, and near-duplicate
    documents from many sources. The windows rows model one source's text
@@ -215,7 +256,13 @@ Recapture the log in the same pull request:
 ./docs/teardowns/mmr-packed-tokens/run.sh > docs/teardowns/mmr-packed-tokens/receipts.log
 ```
 
-With full history, verify the baseline against the kernel #4223 replaced:
+With full history, measure CPU time, which takes about a minute per process:
+
+```bash
+./docs/teardowns/mmr-packed-tokens/run.sh --time
+```
+
+Or verify the baseline against the kernel #4223 replaced:
 
 ```bash
 node --import tsx docs/teardowns/mmr-packed-tokens/check-baseline.mts

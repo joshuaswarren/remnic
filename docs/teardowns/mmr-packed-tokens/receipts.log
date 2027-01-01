@@ -1,5 +1,5 @@
 [receipt] mmr-packed-tokens repro start
-[receipt] git HEAD: e3d180eeb
+[receipt] git HEAD: becbc8a78031eaafe24e42f930db6df6cdd8c4b8
 [receipt] mmr corpus words=219410 distinct=17144 sha256=b6097371d7d0949a47ce5db42768d490ab6dca868632bd77a9fcdd083574b722
 [receipt] mmr words=50 sample=uniform vocabulary=100 seeds=3 set-probes=2073198 merge-steps=177358 mask-ands=177358 mask-slots=17736 steps-per-probe=0.09 identical=60/60 head-moves=505/600
 [receipt] mmr words=50 sample=uniform vocabulary=400 seeds=3 set-probes=2453971 merge-steps=454044 mask-ands=441708 mask-slots=50366 steps-per-probe=0.19 identical=60/60 head-moves=485/600

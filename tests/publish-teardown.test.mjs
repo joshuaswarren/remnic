@@ -159,3 +159,20 @@ test("refuses to add a teardown to another teardown's branch", options, (t) => {
   const again = publish(root, 1, "demo");
   assert.equal(again.status, 0, again.output);
 });
+
+test("never hands out or accepts a number the README already uses", options, (t) => {
+  const { root } = setup(t);
+  const rows = "| 1 | 2026-01-01 | [a](./a.md) | `a.sh` |\n| 4 | 2026-01-01 | [b](./b.md) | `b.sh` |\n";
+  const reserved = README.replace("## Index", "Teardown #5: [candidate](https://example.com), scaffolded.\n\n## Index");
+  write(root, { "teardowns/README.md": reserved + rows, "teardowns/TEMPLATE.md": "# Teardown #{{N}}\n" });
+
+  const scaffold = spawnSync("bash", ["publish.sh", "--new", "next"], { cwd: root, env, encoding: "utf8" });
+  assert.match(scaffold.stdout, /teardown #6\)/, scaffold.stderr);
+
+  for (const [n, status] of [[3, 0], [4, 1], [5, 1]]) {
+    write(root, teardown(n, "demo"));
+    const run = publish(root, n, "demo", "--check");
+    assert.equal(run.status, status, run.output);
+    if (status) assert.match(run.output, new RegExp(`#${n} is already used`));
+  }
+});

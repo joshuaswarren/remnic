@@ -10,7 +10,8 @@
 #        required H2 sections present and non-empty — Claim, Scope,
 #        Audit log (primary sources), Method, Receipts,
 #        honest_negative_results, Reproduce; no leftover HTML comments; a
-#        real date in the filename; the H1 number matches the README index;
+#        real date in the filename; the H1 number matches this file's index
+#        row, or is unused in the README if it has no row yet;
 #        at least one referenced repro script under scripts/repro-teardown-*
 #        exists and is executable; Receipts carries a link or measured table;
 #        every relative link points at a file that exists;
@@ -97,18 +98,23 @@ check_date() {
   [[ "$(date -u -d "$d" +%F 2>/dev/null || true)" == "$d" ]]
 }
 
-next_teardown_number() {
+# Numbers taken by the Index table or reserved by a "Teardown #N:" candidate line.
+used_teardown_numbers() {
   awk '
+    /^Teardown #[0-9]+:/ { n = $2; gsub(/[^0-9]/, "", n); print n }
     /^## Index/ { in_index = 1 }
     in_index && /^## / && !/^## Index/ { in_index = 0 }
     in_index && /^\|/ {
       cell = $0
       sub(/^\| */, "", cell)
       sub(/ *\|.*/, "", cell)
-      if (cell ~ /^[0-9]+$/ && cell + 0 > max) max = cell + 0
+      if (cell ~ /^[0-9]+$/) print cell
     }
-    END { print max + 1 }
   ' "$README"
+}
+
+next_teardown_number() {
+  used_teardown_numbers | awk '$1 + 0 > max { max = $1 + 0 } END { print max + 1 }'
 }
 
 # Prints the existing Index row for a teardown file basename, if any.
@@ -309,11 +315,9 @@ if [[ -n "$row" ]]; then
   teardown_n="${teardown_n:-$existing_n}"
 else
   index_action=add
-  next_n="$(next_teardown_number)"
-  if [[ -n "$teardown_n" && "$teardown_n" != "$next_n" ]]; then
-    errors+=("H1 says teardown #${teardown_n} but the next unassigned number in the README index is #${next_n}")
+  if [[ -n "$teardown_n" ]] && grep -qx -- "$teardown_n" <<< "$(used_teardown_numbers)"; then
+    errors+=("teardown #${teardown_n} is already used in ${README}; the next free number is #$(next_teardown_number) (publishing a listed candidate? remove its line first)")
   fi
-  teardown_n="${teardown_n:-$next_n}"
 fi
 
 if [[ ${#errors[@]} -gt 0 ]]; then
