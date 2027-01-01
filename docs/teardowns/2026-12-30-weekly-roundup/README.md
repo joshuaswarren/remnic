@@ -33,7 +33,8 @@ sparse KV teardown's own hash list.
 
 ## Check the receipts
 
-Run these from the root of a Remnic checkout, after `pnpm install`. No GPU or model is needed:
+Run these from the root of a Remnic checkout, after `pnpm install`. The last command needs
+Python 3.11 or newer as `python3`. No GPU or model is needed:
 
 ```bash
 sha256sum -c docs/teardowns/2026-12-30-weekly-roundup/SHA256SUMS
