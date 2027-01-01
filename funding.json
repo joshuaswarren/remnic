@@ -1,0 +1,197 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.0.json",
+  "version": "v1.1.0",
+  "entity": {
+    "type": "individual",
+    "role": "maintainer",
+    "name": "Joshua Warren",
+    "email": "joshua.s.warren@gmail.com",
+    "phone": "",
+    "description": "I maintain four open-source local AI projects: SelfForge (Apache-2.0 open models and training toolkit), Remnic (MIT local-first memory for AI agents), omarchy-cluster (MIT software that pools cheap used hardware into one local model server), and NeuralSplice (Apache-2.0 inference compositor and control plane over 20+ local AI engines). I am a solo open-source builder in Dallas, Texas, and I post updates at https://x.com/joshuaswarren. Before this, I ran Creatuity, an ecommerce engineering company, for 18 years, and I was founding chair of the Magento Association board.",
+    "webpageUrl": {
+      "url": "https://github.com/joshuaswarren"
+    }
+  },
+  "projects": [
+    {
+      "guid": "selfforge",
+      "name": "SelfForge",
+      "description": "SelfForge-35B has 2,202,969 Hugging Face downloads as of December 30, 2026, and the SelfForge family has 2,210,506 across 14 repositories (https://huggingface.co/joshuaswarren/SelfForge-35B). SelfForge is an open-weight model family and reproducible training toolkit under Apache-2.0. Models improve through an automated recursive self-improvement loop: coding agents write GPU kernels, real hardware verifies each attempt against reference outputs, and a promotion gate ships a new generation only when it beats the prior model on held-out tasks. SelfForge-Toolkit publishes the turnkey scripts behind that loop: corpus builders, hygiene gates, training recipes, evaluation harnesses (OptBench v5, Apple Silicon held-out, and agent-injection), trajectory SFT exporters, and a ~2,500-test pytest verification suite, so anyone can reproduce the loop. The smaller 9B model trains on a 24 GB RTX 3090 or a 32 GB Mac.\n\nFunding supports ongoing maintenance of SelfForge-Toolkit, keeping training recipes, evaluation harnesses, and corpus hygiene gates current across model generations, and publishing open adapters, GGUF/MLX exports, and reproducible eval receipts under Apache-2.0.",
+      "webpageUrl": {
+        "url": "https://github.com/joshuaswarren/SelfForge-Toolkit"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/joshuaswarren/SelfForge-Toolkit"
+      },
+      "licenses": [
+        "spdx:Apache-2.0"
+      ],
+      "tags": [
+        "ai",
+        "llm",
+        "open-weights",
+        "training",
+        "qlora",
+        "cuda",
+        "mlx",
+        "benchmarks"
+      ]
+    },
+    {
+      "guid": "remnic",
+      "name": "Remnic",
+      "description": "Remnic is a local-first memory layer for AI agents. It saves what agents learn as plain markdown files with a local SQLite index on the user's own disk. Recall, extraction, and search run on a local model, with no cloud account. One memory store works across many coding agents and assistants through plugins and an MCP server. It ships as 37 @remnic/* npm packages, with 970,765 downloads in the last 30 days as of December 29, 2026. What Helps Me, my app built on Remnic, won 1st place at OpenAI Build for Good 2026.\n\nFunding pays for sustained maintenance and the security work users ask for most: AES-256-GCM encryption for every file Remnic stores, including entity files and the search index, a fail-closed local-only mode, and signed releases.",
+      "webpageUrl": {
+        "url": "https://github.com/joshuaswarren/remnic"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/joshuaswarren/remnic"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "ai",
+        "llm",
+        "agents",
+        "memory",
+        "local-first",
+        "privacy",
+        "developer-tools",
+        "mcp"
+      ]
+    },
+    {
+      "guid": "omarchy-mlx",
+      "name": "omarchy-cluster and the local AI runtime",
+      "description": "omarchy-cluster joins cheap used laptops, old desktops, and consumer graphics cards over a cable or a local network. Together they act as one private local model server. It has run an 816-billion-parameter open model split across four machines. It has also run a 216.7 GB model across five mixed machines, one of them an x86 laptop with an NVIDIA card.\n\nRelated projects bring in more hardware. omarchy-egpu lets a laptop use an external GPU over USB4 or Thunderbolt on Linux. omarchy-mlx runs Apple's MLX machine learning tools on Linux on Apple Silicon, using Mesa's open graphics driver. omarchy-ane is an open Linux driver for the Apple Neural Engine. metal2vk turns Apple's Metal compute code into the open Vulkan format. All are MIT-licensed.",
+      "webpageUrl": {
+        "url": "https://github.com/joshuaswarren/omarchy-cluster"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/joshuaswarren/omarchy-cluster"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "ai",
+        "machine-learning",
+        "linux",
+        "vulkan",
+        "apple-silicon",
+        "gpu",
+        "local-first"
+      ]
+    },
+    {
+      "guid": "neuralsplice",
+      "name": "NeuralSplice",
+      "description": "NeuralSplice is an Apache-2.0 inference compositor and control plane that sits above 20+ unmodified local AI engines behind a single OpenAI-compatible port (:18092), including llama.cpp, omarchy-mlx, mlx-serve, vLLM, SGLang, Strata, TensorFold, and Ollama. Verified on Linux (x86_64/ARM64), macOS (Apple Silicon), and Windows 11—including an independent RTX 3090 retest at 240K context reaching 256.7 tok/s warm decode—it runs a lightweight CPU L1 adaptive controller (Neural Reflex, 0.4 us), offloads policy scoring to the Apple Neural Engine (Neural Conductor, up to 260.3 tok/s on M6), and translates live KV caches and hybrid GatedDeltaNet state across engines via xkv-bridge (7.16x faster 64K CUDA-to-Vulkan handoff). Commit, rollback, and seqlock protocols are formally verified in Lean 4 and TLA+ for exact token parity, alongside the open OECP-1 engine compositor specification and a 22-page technical paper.\n\nFunding supports ongoing maintenance of NeuralSplice across Linux, macOS, and Windows: keeping adapters current for 20+ upstream local engines, maintaining the OECP-1 spec, xkv-bridge, and Lean 4/TLA+ parity proofs, and triaging community issues and pull requests.",
+      "webpageUrl": {
+        "url": "https://github.com/joshuaswarren/neuralsplice"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/joshuaswarren/neuralsplice"
+      },
+      "licenses": [
+        "spdx:Apache-2.0"
+      ],
+      "tags": [
+        "ai",
+        "llm",
+        "inference",
+        "local-first",
+        "cuda",
+        "vulkan",
+        "mlx",
+        "apple-silicon"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank",
+        "type": "bank",
+        "address": "",
+        "description": "Direct bank transfer to a US account. Email for details."
+      },
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/joshuaswarren",
+        "description": "One-time or monthly sponsorship through GitHub Sponsors."
+      },
+      {
+        "guid": "ko-fi",
+        "type": "payment-provider",
+        "address": "https://ko-fi.com/joshuaswarren",
+        "description": "One-time or monthly support through Ko-fi."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "selfforge-maintenance",
+        "status": "active",
+        "name": "SelfForge toolkit and open model maintenance",
+        "description": "One year of maintenance for SelfForge-Toolkit and the open SelfForge model family. The work keeps the training recipes, evaluation harnesses, corpus hygiene gates, and ~2,500-test verification suite current across model generations, and funds open Apache-2.0 adapter, GGUF, and MLX releases with reproducible eval receipts.",
+        "amount": 25000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank"
+        ]
+      },
+      {
+        "guid": "remnic-maintenance",
+        "status": "active",
+        "name": "Remnic maintenance and security hardening",
+        "description": "One year of maintenance for Remnic. The work adds AES-256-GCM encryption to every stored file and index. It also adds a fail-closed local-only mode and signed releases. I will triage issues and pull requests from outside contributors and keep the 37 npm packages current.",
+        "amount": 25000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank"
+        ]
+      },
+      {
+        "guid": "omarchy-mlx-maintenance",
+        "status": "active",
+        "name": "omarchy-cluster and local AI runtime maintenance",
+        "description": "One year of maintenance for omarchy-cluster and its related projects. The work hardens the pooled private local model server and keeps Linux and Mesa changes upstream. It adds packages for more Linux distributions. It also adds public test receipts on cheap used hardware from mixed makers.",
+        "amount": 25000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank"
+        ]
+      },
+      {
+        "guid": "neuralsplice-maintenance",
+        "status": "active",
+        "name": "NeuralSplice maintenance and engine compatibility",
+        "description": "One year of maintenance for NeuralSplice across Linux, macOS, and Windows. The work keeps adapters current for 20+ upstream local inference engines, maintains xkv-bridge, the OECP-1 specification, and the Lean 4 and TLA+ rollback proofs, and covers issue triage, pull requests, and signed releases.",
+        "amount": 25000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank"
+        ]
+      },
+      {
+        "guid": "community-support",
+        "status": "active",
+        "name": "Community support",
+        "description": "Any amount from individuals, one-time or monthly, supporting SelfForge, Remnic, omarchy-cluster, and NeuralSplice.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "monthly",
+        "channels": [
+          "github-sponsors",
+          "ko-fi"
+        ]
+      }
+    ]
+  }
+}

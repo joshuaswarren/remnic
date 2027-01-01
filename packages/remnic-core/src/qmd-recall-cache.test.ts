@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { tokenCapabilityStore } from "./access-token-capabilities.js";
+import { parseConfig } from "./config.js";
+import { invalidateForScope } from "./memory-cache.js";
 
 import {
   buildQmdRecallCacheKey,
   clearQmdRecallCache,
+  createRecallCacheScope,
+  getHotQuery,
+  setHotQuery,
   getCachedQmdRecall,
   setCachedQmdRecall,
 } from "./qmd-recall-cache.js";
 
-test("qmd recall cache returns fresh and then stale entries within TTL windows", async () => {
+test("qmd recall cache returns fresh and then stale entries within TTL windows", (t) => {
+  let now = 100;
+  t.mock.method(Date, "now", () => now);
   clearQmdRecallCache();
   const key = buildQmdRecallCacheKey({
     query: "API Rate Limit issue",
@@ -28,7 +36,7 @@ test("qmd recall cache returns fresh and then stale entries within TTL windows",
   assert.equal(fresh?.source, "fresh");
   assert.deepEqual(fresh?.value.hits, ["a"]);
 
-  await new Promise((resolve) => setTimeout(resolve, 75));
+  now += 75;
 
   const stale = getCachedQmdRecall<{ hits: string[] }>(key, {
     freshTtlMs: 50,
@@ -36,6 +44,59 @@ test("qmd recall cache returns fresh and then stale entries within TTL windows",
   });
   assert.equal(stale?.source, "stale");
   assert.deepEqual(stale?.value.hits, ["a"]);
+});
+
+test("reads promote LRU entries without extending their TTL", (t) => {
+  clearQmdRecallCache();
+  let now = 100;
+  t.mock.method(Date, "now", () => now);
+  const get = (key: string) => getCachedQmdRecall(key, { freshTtlMs: 10, staleTtlMs: 0 })?.value;
+  const put = (key: string) => setCachedQmdRecall(key, key, { maxEntries: 2 });
+  put("a");
+  put("b");
+  now += 5;
+  assert.equal(get("a"), "a");
+  put("c");
+  assert.equal(get("b"), undefined);
+  assert.equal(get("a"), "a");
+  now += 5;
+  assert.equal(get("a"), undefined);
+  assert.equal(get("c"), "c");
+});
+
+test("hot queries isolate directory, read set, principal, token, connector and exact query", () => {
+  const config = parseConfig({ memoryDir: "/test/one" });
+  const context = { query: "Scope", namespaces: ["team"], principal: "reader", connector: "local" };
+  const get = () => getHotQuery("fts");
+  const run = createRecallCacheScope(config, context);
+  run(() => setHotQuery("fts", ["id"]));
+  assert.equal(get(), undefined);
+  for (const change of [{ namespaces: ["other"] }, { principal: "guest" }, { connector: "remote" }, { query: "scope" }]) {
+    assert.equal(createRecallCacheScope(config, { ...context, ...change })(get), undefined);
+  }
+  for (const change of [{ memoryDir: "/test/two" }, { qmdRecallCacheTtlMs: 0 }, { qmdRecallCacheMaxEntries: 0 }]) {
+    assert.equal(createRecallCacheScope({ ...config, ...change }, context)(get), undefined);
+  }
+  tokenCapabilityStore.run({ version: 1, namespaces: ["team"] }, () => {
+    assert.equal(createRecallCacheScope(config, context)(get), undefined);
+  });
+  assert.deepEqual(createRecallCacheScope(config, context)(get), ["id"]);
+});
+
+test("mutations evict hot queries and fence late results from overlapping reads", async () => {
+  const config = parseConfig({ memoryDir: "/test/shared" });
+  const request = () => createRecallCacheScope(config, { query: "test", namespaces: ["team"] });
+  for (const mutation of ["memory-mutate", "secure-key-change", "entity-write"] as const) {
+    const inFlight = request()(async () => {
+      setHotQuery("vector", [1]);
+      await Promise.resolve();
+      setHotQuery("vector", [2]);
+    });
+    assert.deepEqual(request()(() => getHotQuery("vector")), [1]);
+    invalidateForScope(config.memoryDir, mutation);
+    await inFlight;
+    assert.equal(request()(() => getHotQuery("vector")), undefined);
+  }
 });
 
 test("qmd recall cache key normalizes query and namespace ordering", () => {

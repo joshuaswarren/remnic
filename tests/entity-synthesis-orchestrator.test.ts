@@ -5,12 +5,13 @@ import path from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { parseConfig } from "../packages/remnic-core/src/config.js";
 import { Orchestrator } from "../packages/remnic-core/src/orchestrator.js";
-import { dedupeEntitySynthesisEvidenceEntries } from "../packages/remnic-core/src/orchestration/entity-synthesis-coordinator.js";
+import { EntitySynthesisCoordinator, dedupeEntitySynthesisEvidenceEntries } from "../packages/remnic-core/src/orchestration/entity-synthesis-coordinator.js";
 import {
   isEntitySynthesisStale,
   normalizeEntityName,
   parseEntityFile,
   serializeEntityFile,
+  StorageManager,
 } from "../packages/remnic-core/src/storage.js";
 
 test("processEntitySynthesisQueue refreshes stale entities in bounded batches", async () => {
@@ -299,14 +300,47 @@ test("processEntitySynthesisQueue counts failed entities against the maxEntities
     assert.equal(processed, 0);
     assert.equal(completionCalls, 1);
     assert.equal(success.synthesis, undefined);
-    assert.deepEqual(queue, [
-      normalizeEntityName("Alice Failure", "person"),
-      succeedingCanonical,
-    ]);
+    const failingCanonical = normalizeEntityName("Alice Failure", "person");
+    assert.deepEqual(queue, [succeedingCanonical, failingCanonical]);
+
+    // A fresh pass must not spend its only attempt on the same failing head.
+    assert.equal(await orchestrator.entitySynthesisCoordinator.processQueue("default", 1), 1);
+    assert.equal(completionCalls, 2);
+    assert.deepEqual(await storage.readEntitySynthesisQueue(), [failingCanonical]);
+    assert.equal(await orchestrator.entitySynthesisCoordinator.processQueue("default", 1), 0);
+    assert.equal(completionCalls, 3, "the failed entity remains retryable");
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
     await rm(workspaceDir, { recursive: true, force: true });
   }
+});
+
+test("a full pass of unusable syntheses cannot starve older evidence after restart", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-entity-retry-"));
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  const storage = new StorageManager(memoryDir);
+  await storage.ensureDirectories();
+  for (const [index, name] of ["Cedar", "Falcon", "Opal", "Summit", "Bamboo", "Willow"].entries()) {
+    const day = index + 1;
+    await storage.writeEntity(name, "project", [`Evidence number ${day}.`], {
+      timestamp: `2026-04-0${day}T10:00:00Z`, source: "extraction",
+    });
+  }
+  let calls = 0;
+  assert.equal((await storage.listEntityNames()).length, 6);
+  const pass = () => new EntitySynthesisCoordinator({
+    config: parseConfig({ memoryDir, entitySummaryEnabled: true, entitySynthesisMaxTokens: 120 }),
+    getStorage: async () => new StorageManager(memoryDir),
+    fastChatCompletion: async (messages) => {
+      calls++;
+      return { content: messages.some(m => m.content.includes("Evidence number 1.")) ? "The first project is ready." : "" };
+    },
+  }).processQueue();
+  assert.equal(await pass(), 0);
+  assert.equal(calls, 5);
+  assert.equal(await pass(), 1);
+  assert.equal(calls, 10);
+  assert.equal((await storage.readEntitySynthesisQueue()).length, 5);
 });
 
 test("processEntitySynthesisQueue keeps the newest and oldest repeated facts before truncating evidence", async () => {

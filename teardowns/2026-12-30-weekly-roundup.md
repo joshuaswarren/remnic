@@ -1,7 +1,7 @@
 # Weekly teardown roundup: 2026-12-30
 
-December 30 brought two raw-receipt teardowns. One covered a rewrite that trimmed the work
-and left every result unchanged. The other found that a prompt cache made Gemma 4 quicker,
+Here are two raw-receipt teardowns from December 30. One covered a rewrite that trimmed the
+work and left every result unchanged. The other found that a prompt cache made Gemma 4 quicker,
 while stacking the drafting model on top dragged decoding below stock.
 
 ## A rewrite cuts the work and keeps every ranking
@@ -16,10 +16,10 @@ nodes. Eight PageRank iterations cost 2,705,330 Map calls under the old code and
 the new one. On a shared server, the median time to expand the graph dropped from 69.115 ms
 to 2.575 ms per query.
 
-The rankings did not change, though. Every one of the 34,820 results matched the old code
-exactly. Those graphs are synthetic and carry no relevance labels, so an exact match proves
-nothing about whether either version surfaced the right memories. The timings cover graph
-expansion alone, not a full recall run.
+The rankings did not change, though. Across two graphs at three sizes each, all 34,820
+results matched the old code exactly. Those graphs are synthetic and carry no relevance
+labels, so an exact match proves nothing about whether either version surfaced the right
+memories. The timings cover graph expansion alone, not a full recall run.
 
 You can reproduce it with `./teardowns/graph-recall-pagerank/run.sh`. That script runs
 `scripts/repro-teardown-3-graph-pagerank.sh` and checks the output against the pinned
