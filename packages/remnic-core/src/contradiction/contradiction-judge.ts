@@ -382,7 +382,6 @@ function parseJudgeResponse(
   inputs: ContradictionJudgeInput[],
   inputByKey: ReadonlyMap<string, ContradictionJudgeInput>,
 ): ContradictionJudgeResult[] {
-  const VALID_VERDICTS: ContradictionVerdict[] = ["contradicts", "independent", "duplicates", "needs-user"];
   let conservativeFallback: ContradictionJudgeResult[] | null = null;
 
   for (const candidate of candidates) {
@@ -395,9 +394,11 @@ function parseJudgeResponse(
       for (const item of items) {
         if (!item || typeof item !== "object") continue;
 
-        const verdict = typeof item.verdict === "string" && VALID_VERDICTS.includes(item.verdict as ContradictionVerdict)
-          ? (item.verdict as ContradictionVerdict)
-          : "needs-user";
+        // An invalid verdict was not a classification. Leave the pair unmatched
+        // so a later parse candidate can classify it or the stand-in can be retried.
+        const verdict: unknown = item.verdict;
+        if (verdict !== "contradicts" && verdict !== "independent" &&
+            verdict !== "duplicates" && verdict !== "needs-user") continue;
 
         const pairKeyVal = typeof item.pairKey === "string" && item.pairKey.length > 0
           ? item.pairKey

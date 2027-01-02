@@ -180,6 +180,8 @@ test("a waiting verdict stored without content hashes outlasts a run in which no
     ["no model answers", null],
     ["the reply does not parse", "I cannot classify these."],
     ["the reply leaves the pair out", "[]"],
+    ["the reply supplies an unsupported verdict", '[{"pairKey":"m1:m2","verdict":"unknown","confidence":1}]'],
+    ["the reply omits the verdict field", '[{"pairKey":"m1:m2","confidence":1}]'],
   ];
   for (const [name, content] of replies) {
     await t.test(name, async () => {
