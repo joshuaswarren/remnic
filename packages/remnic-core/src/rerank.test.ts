@@ -4,11 +4,13 @@ import test from "node:test";
 import {
   rerankOutputTokenBudget,
   rerankModelReplyIsStructured,
+  RERANK_HTTP_SNIPPET_CHARS,
   RERANK_LLM_MAX_CANDIDATES,
   RERANK_LLM_SNIPPET_CHARS,
   RerankCache,
   parseRerankResponse,
   rerankLocalOrNoop,
+  tryHttpRerank,
 } from "./rerank.js";
 
 test("rerankLocalOrNoop tags rerank requests as recall-critical", async () => {
@@ -300,4 +302,487 @@ test("rerankLocalOrNoop applies the model's order when ids are long paths", asyn
     assert.deepEqual(ranked, [candidates[2]!.id, candidates[0]!.id, candidates[1]!.id]);
     assert.doesNotMatch(prompt, /facts\//);
   }
+});
+
+interface FakeHttpRerankCall {
+  url: Parameters<typeof fetch>[0];
+  init: RequestInit | undefined;
+}
+
+interface FakeHttpRerankRequestBody {
+  model: string;
+  query: string;
+  documents: string[];
+  top_n: number;
+  return_documents: boolean;
+}
+
+function makeFakeFetch(
+  handler: (input: Parameters<typeof fetch>[0], init: RequestInit | undefined) => Response | Promise<Response>,
+) {
+  const calls: FakeHttpRerankCall[] = [];
+  // SAFETY: test double narrows fetch's overloads to the (input, init) call shape issued by tryHttpRerank.
+  const impl = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    calls.push({ url: input, init });
+    return handler(input, init);
+  }) as typeof fetch;
+  return { impl, calls };
+}
+
+function makeJsonResponse(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+test("rerankLocalOrNoop HTTP /v1/rerank fast path succeeds, skips LLM, clamps to 280 chars, and caches", async () => {
+  const longSnippet = `${"a".repeat(320)} tail`;
+  let llmCalls = 0;
+  const cache = new RerankCache();
+  const { impl, calls } = makeFakeFetch((_input, init) => {
+    // SAFETY: init.body is the JSON string serialized by tryHttpRerank.
+    const body = JSON.parse(String(init?.body)) as FakeHttpRerankRequestBody;
+    assert.equal(body.model, "custom-npu-rerank");
+    assert.equal(body.query, "which snippet matches?");
+    assert.equal(body.top_n, 3);
+    assert.equal(body.return_documents, false);
+    assert.equal(body.documents.length, 3);
+    assert.equal(body.documents[0].length, RERANK_HTTP_SNIPPET_CHARS);
+    assert.equal(RERANK_HTTP_SNIPPET_CHARS, 280);
+    assert.ok(body.documents[0].length > RERANK_LLM_SNIPPET_CHARS);
+    assert.equal(body.documents[1], "second candidate");
+    assert.equal(body.documents[2], "third candidate");
+    return makeJsonResponse(
+      JSON.stringify({
+        results: [
+          { index: 2, relevance_score: 0.92 },
+          { index: 0, relevance_score: 0.55 },
+          { index: 1, relevance_score: 0.12 },
+        ],
+      }),
+    );
+  });
+
+  const opts = {
+    query: "which snippet matches?",
+    candidates: [
+      { id: "ns|a.md", snippet: longSnippet },
+      { id: "ns|b.md", snippet: "second candidate" },
+      { id: "ns|c.md", snippet: "third candidate" },
+    ],
+    local: {
+      async chatCompletion() {
+        llmCalls += 1;
+        return { content: JSON.stringify({ order: [1, 2, 3] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 1_500,
+    maxCandidates: 5,
+    cache,
+    cacheEnabled: true,
+    cacheTtlMs: 60_000,
+    rerankUrl: "http://127.0.0.1:8080/v1/rerank",
+    rerankModel: "custom-npu-rerank",
+    fetchImpl: impl,
+  };
+
+  const first = await rerankLocalOrNoop(opts);
+  assert.deepEqual(first, ["ns|c.md", "ns|a.md", "ns|b.md"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.url, "http://127.0.0.1:8080/v1/rerank");
+  assert.equal(calls[0]?.init?.method, "POST");
+  assert.equal(llmCalls, 0);
+
+  // Second call hits cache without invoking fetchImpl or local.chatCompletion.
+  const second = await rerankLocalOrNoop(opts);
+  assert.deepEqual(second, ["ns|c.md", "ns|a.md", "ns|b.md"]);
+  assert.equal(calls.length, 1);
+  assert.equal(llmCalls, 0);
+});
+
+test("rerankLocalOrNoop activates HTTP fast path via REMNIC_RERANK_URL and REMNIC_RERANK_MODEL env vars", async (t) => {
+  const prevUrl = process.env.REMNIC_RERANK_URL;
+  const prevModel = process.env.REMNIC_RERANK_MODEL;
+  t.after(() => {
+    if (prevUrl === undefined) delete process.env.REMNIC_RERANK_URL;
+    else process.env.REMNIC_RERANK_URL = prevUrl;
+    if (prevModel === undefined) delete process.env.REMNIC_RERANK_MODEL;
+    else process.env.REMNIC_RERANK_MODEL = prevModel;
+  });
+
+  // With env vars set, HTTP fast path runs with configured URL and model.
+  process.env.REMNIC_RERANK_URL = "  http://127.0.0.1:8081/v1/rerank  ";
+  process.env.REMNIC_RERANK_MODEL = "  npu-tiny-reranker  ";
+  let llmCalls = 0;
+  const seenModels: string[] = [];
+  const { impl, calls } = makeFakeFetch((_input, init) => {
+    // SAFETY: init.body is the JSON string serialized by tryHttpRerank.
+    const body = JSON.parse(String(init?.body)) as FakeHttpRerankRequestBody;
+    seenModels.push(body.model);
+    return makeJsonResponse(
+      JSON.stringify({
+        results: [
+          { index: 1, relevance_score: 0.8 },
+          { index: 0, relevance_score: 0.2 },
+        ],
+      }),
+    );
+  });
+
+  const envRanked = await rerankLocalOrNoop({
+    query: "env query",
+    candidates: [
+      { id: "a", snippet: "first" },
+      { id: "b", snippet: "second" },
+    ],
+    local: {
+      async chatCompletion() {
+        llmCalls += 1;
+        return { content: JSON.stringify({ order: [1, 2] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 1_000,
+    maxCandidates: 5,
+    cacheEnabled: false,
+    cacheTtlMs: 0,
+    fetchImpl: impl,
+  });
+  assert.deepEqual(envRanked, ["b", "a"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.url, "http://127.0.0.1:8081/v1/rerank");
+  assert.deepEqual(seenModels, ["npu-tiny-reranker"]);
+  assert.equal(llmCalls, 0);
+
+  // Without REMNIC_RERANK_MODEL, model defaults to "hailo-rerank".
+  delete process.env.REMNIC_RERANK_MODEL;
+  await rerankLocalOrNoop({
+    query: "default model query",
+    candidates: [
+      { id: "a", snippet: "first" },
+      { id: "b", snippet: "second" },
+    ],
+    local: {
+      async chatCompletion() {
+        llmCalls += 1;
+        return { content: JSON.stringify({ order: [1, 2] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 1_000,
+    maxCandidates: 5,
+    cacheEnabled: false,
+    cacheTtlMs: 0,
+    fetchImpl: impl,
+  });
+  assert.deepEqual(seenModels, ["npu-tiny-reranker", "hailo-rerank"]);
+  assert.equal(llmCalls, 0);
+
+  // With REMNIC_RERANK_URL unset, exact existing LLM path runs and fetchImpl is untouched.
+  delete process.env.REMNIC_RERANK_URL;
+  const fallbackRanked = await rerankLocalOrNoop({
+    query: "unset env query",
+    candidates: [
+      { id: "a", snippet: "first" },
+      { id: "b", snippet: "second" },
+    ],
+    local: {
+      async chatCompletion() {
+        llmCalls += 1;
+        return { content: JSON.stringify({ order: [1, 2] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 1_000,
+    maxCandidates: 5,
+    cacheEnabled: false,
+    cacheTtlMs: 0,
+    fetchImpl: impl,
+  });
+  assert.deepEqual(fallbackRanked, ["a", "b"]);
+  assert.equal(calls.length, 2);
+  assert.equal(llmCalls, 1);
+});
+
+test("rerankLocalOrNoop fails open to local LLM on HTTP transport, status, payload, and URL errors", async () => {
+  const candidates = [
+    { id: "a", snippet: "alpha" },
+    { id: "b", snippet: "beta" },
+    { id: "c", snippet: "gamma" },
+  ];
+
+  const cases: Array<{
+    name: string;
+    rerankUrl?: string;
+    timeoutMs?: number;
+    expectFetchCalled: boolean;
+    handler: (input: Parameters<typeof fetch>[0], init: RequestInit | undefined) => Response | Promise<Response>;
+  }> = [
+    {
+      name: "network reject",
+      expectFetchCalled: true,
+      handler: () => Promise.reject(new Error("ECONNREFUSED")),
+    },
+    {
+      name: "AbortError timeout",
+      expectFetchCalled: true,
+      handler: () => Promise.reject(new DOMException("The operation was aborted", "AbortError")),
+    },
+    {
+      name: "real timeout expires AbortSignal",
+      timeoutMs: 50,
+      expectFetchCalled: true,
+      handler: (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(init.signal?.reason ?? new DOMException("Timed out", "TimeoutError"));
+          });
+        }),
+    },
+    {
+      name: "HTTP 500",
+      expectFetchCalled: true,
+      handler: () => makeJsonResponse(JSON.stringify({ error: "internal" }), 500),
+    },
+    {
+      name: "malformed JSON",
+      expectFetchCalled: true,
+      handler: () => makeJsonResponse("{not valid json"),
+    },
+    {
+      name: "null JSON body",
+      expectFetchCalled: true,
+      handler: () => makeJsonResponse("null"),
+    },
+    {
+      name: "partial coverage",
+      expectFetchCalled: true,
+      handler: () =>
+        makeJsonResponse(
+          JSON.stringify({
+            results: [
+              { index: 0, relevance_score: 0.9 },
+              { index: 1, relevance_score: 0.4 },
+            ],
+          }),
+        ),
+    },
+    {
+      name: "NaN/non-numeric score",
+      expectFetchCalled: true,
+      handler: () =>
+        makeJsonResponse(
+          JSON.stringify({
+            results: [
+              { index: 0, relevance_score: 0.9 },
+              { index: 1, relevance_score: "NaN" },
+              { index: 2, relevance_score: 0.1 },
+            ],
+          }),
+        ),
+    },
+    {
+      name: "NaN numeric score",
+      expectFetchCalled: true,
+      handler: () => {
+        const res = new Response("", { status: 200 });
+        Object.defineProperty(res, "json", {
+          value: async () => ({
+            results: [
+              { index: 0, relevance_score: Number.NaN },
+              { index: 1, relevance_score: 0.5 },
+              { index: 2, relevance_score: 0.1 },
+            ],
+          }),
+        });
+        return res;
+      },
+    },
+    {
+      name: "Infinity numeric score",
+      expectFetchCalled: true,
+      handler: () => {
+        const res = new Response("", { status: 200 });
+        Object.defineProperty(res, "json", {
+          value: async () => ({
+            results: [
+              { index: 0, relevance_score: Number.POSITIVE_INFINITY },
+              { index: 1, relevance_score: 0.5 },
+              { index: 2, relevance_score: 0.1 },
+            ],
+          }),
+        });
+        return res;
+      },
+    },
+    {
+      name: "non-integer float index",
+      expectFetchCalled: true,
+      handler: () =>
+        makeJsonResponse(
+          JSON.stringify({
+            results: [
+              { index: 0.5, relevance_score: 0.9 },
+              { index: 1, relevance_score: 0.5 },
+              { index: 2, relevance_score: 0.1 },
+            ],
+          }),
+        ),
+    },
+    {
+      name: "duplicate index",
+      expectFetchCalled: true,
+      handler: () =>
+        makeJsonResponse(
+          JSON.stringify({
+            results: [
+              { index: 0, relevance_score: 0.9 },
+              { index: 0, relevance_score: 0.8 },
+              { index: 1, relevance_score: 0.5 },
+              { index: 2, relevance_score: 0.1 },
+            ],
+          }),
+        ),
+    },
+    {
+      name: "out-of-range index",
+      expectFetchCalled: true,
+      handler: () =>
+        makeJsonResponse(
+          JSON.stringify({
+            results: [
+              { index: 0, relevance_score: 0.9 },
+              { index: 1, relevance_score: 0.5 },
+              { index: 99, relevance_score: 0.1 },
+            ],
+          }),
+        ),
+    },
+    {
+      name: "negative index",
+      expectFetchCalled: true,
+      handler: () =>
+        makeJsonResponse(
+          JSON.stringify({
+            results: [
+              { index: -1, relevance_score: 0.9 },
+              { index: 1, relevance_score: 0.5 },
+              { index: 2, relevance_score: 0.1 },
+            ],
+          }),
+        ),
+    },
+    {
+      name: "invalid URL scheme (ftp://)",
+      rerankUrl: "ftp://127.0.0.1:8080/v1/rerank",
+      expectFetchCalled: false,
+      handler: () => makeJsonResponse(JSON.stringify({ results: [] })),
+    },
+    {
+      name: "malformed URL",
+      rerankUrl: "not-a-valid-url",
+      expectFetchCalled: false,
+      handler: () => makeJsonResponse(JSON.stringify({ results: [] })),
+    },
+  ];
+
+  for (const tc of cases) {
+    let llmCalls = 0;
+    const { impl, calls } = makeFakeFetch(tc.handler);
+    const ranked = await rerankLocalOrNoop({
+      query: `fail-open ${tc.name}`,
+      candidates,
+      local: {
+        async chatCompletion() {
+          llmCalls += 1;
+          return { content: JSON.stringify({ order: [3, 1, 2] }) };
+        },
+      },
+      enabled: true,
+      timeoutMs: tc.timeoutMs ?? 500,
+      maxCandidates: 5,
+      cacheEnabled: false,
+      cacheTtlMs: 0,
+      rerankUrl: tc.rerankUrl ?? "http://127.0.0.1:8080/v1/rerank",
+      fetchImpl: impl,
+    });
+    assert.deepEqual(ranked, ["c", "a", "b"], `case "${tc.name}" should fall back to LLM order`);
+    assert.equal(llmCalls, 1, `case "${tc.name}" should call local.chatCompletion once`);
+    assert.equal(
+      calls.length,
+      tc.expectFetchCalled ? 1 : 0,
+      `case "${tc.name}" fetch call count mismatch`,
+    );
+  }
+});
+
+test("tryHttpRerank breaks relevance_score ties by original index ascending", async () => {
+  const { impl } = makeFakeFetch(() =>
+    makeJsonResponse(
+      JSON.stringify({
+        results: [
+          { index: 3, relevance_score: 0.75 },
+          { index: 2, relevance_score: 0.25 },
+          { index: 1, relevance_score: 0.75 },
+          { index: 0, relevance_score: 0.25 },
+        ],
+      }),
+    ),
+  );
+
+  const ranked = await tryHttpRerank({
+    url: "https://rerank.example.invalid/v1/rerank",
+    query: "tie break",
+    candidates: [
+      { id: "id0", snippet: "zero" },
+      { id: "id1", snippet: "one" },
+      { id: "id2", snippet: "two" },
+      { id: "id3", snippet: "three" },
+    ],
+    timeoutMs: 500,
+    fetchImpl: impl,
+  });
+
+  assert.deepEqual(ranked, ["id1", "id3", "id0", "id2"]);
+});
+
+test("rerankLocalOrNoop stops without calling local LLM when caller signal aborts during HTTP rerank", async () => {
+  const caller = new AbortController();
+  let llmCalls = 0;
+  const { impl, calls } = makeFakeFetch((_input, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+      });
+      caller.abort();
+    }),
+  );
+
+  const ranked = await rerankLocalOrNoop({
+    query: "aborted recall",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      async chatCompletion() {
+        llmCalls += 1;
+        return { content: JSON.stringify({ order: [1, 2] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 1_000,
+    maxCandidates: 5,
+    cacheEnabled: false,
+    cacheTtlMs: 0,
+    signal: caller.signal,
+    rerankUrl: "http://127.0.0.1:8080/v1/rerank",
+    fetchImpl: impl,
+  });
+
+  assert.equal(ranked, null);
+  assert.equal(calls.length, 1);
+  assert.equal(llmCalls, 0);
 });
