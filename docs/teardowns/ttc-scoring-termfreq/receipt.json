@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "teardown": "ttc-scoring-termfreq",
+  "status": "measured",
+  "pinnedCommit": "fcaf6a1d58277e8b347e16acc79ec630093bd723",
+  "paperDois": [
+    "10.1111/j.1469-1809.1936.tb02137.x",
+    "10.1145/1571941.1572114"
+  ],
+  "verdict": "reproduced",
+  "dependencies": {
+    "node": "22.13.0",
+    "tsx": "4.23.0"
+  },
+  "fixedInputs": {
+    "entryCounts": [
+      200,
+      800,
+      1600
+    ],
+    "vocabs": [
+      400,
+      2000
+    ],
+    "wordsPerEntry": 120,
+    "levels": 3,
+    "topRelevant": 3,
+    "tau": 0.05,
+    "query": "t1 t7 t42 t99 multi-hop recall"
+  },
+  "rows": [
+    {
+      "entries": 200,
+      "vocab": 400,
+      "directionTerms": 400,
+      "baselineTermFreqCalls": 607,
+      "sharedTermFreqCalls": 201,
+      "baselineExpandedNormOps": 49000,
+      "sharedExpandedNormOps": 245,
+      "rocchioDocGetLookups": 71200,
+      "ldaDirectionGetLookups": 80000,
+      "identicalRanking": true
+    },
+    {
+      "entries": 200,
+      "vocab": 2000,
+      "directionTerms": 2000,
+      "baselineTermFreqCalls": 607,
+      "sharedTermFreqCalls": 201,
+      "baselineExpandedNormOps": 61000,
+      "sharedExpandedNormOps": 305,
+      "rocchioDocGetLookups": 85000,
+      "ldaDirectionGetLookups": 400000,
+      "identicalRanking": true
+    },
+    {
+      "entries": 800,
+      "vocab": 400,
+      "directionTerms": 400,
+      "baselineTermFreqCalls": 2407,
+      "sharedTermFreqCalls": 801,
+      "baselineExpandedNormOps": 196000,
+      "sharedExpandedNormOps": 245,
+      "rocchioDocGetLookups": 284800,
+      "ldaDirectionGetLookups": 320000,
+      "identicalRanking": true
+    },
+    {
+      "entries": 800,
+      "vocab": 2000,
+      "directionTerms": 2000,
+      "baselineTermFreqCalls": 2407,
+      "sharedTermFreqCalls": 801,
+      "baselineExpandedNormOps": 244000,
+      "sharedExpandedNormOps": 305,
+      "rocchioDocGetLookups": 340000,
+      "ldaDirectionGetLookups": 1600000,
+      "identicalRanking": true
+    },
+    {
+      "entries": 1600,
+      "vocab": 400,
+      "directionTerms": 400,
+      "baselineTermFreqCalls": 4807,
+      "sharedTermFreqCalls": 1601,
+      "baselineExpandedNormOps": 392000,
+      "sharedExpandedNormOps": 245,
+      "rocchioDocGetLookups": 569600,
+      "ldaDirectionGetLookups": 640000,
+      "identicalRanking": true
+    },
+    {
+      "entries": 1600,
+      "vocab": 2000,
+      "directionTerms": 2000,
+      "baselineTermFreqCalls": 4807,
+      "sharedTermFreqCalls": 1601,
+      "baselineExpandedNormOps": 488000,
+      "sharedExpandedNormOps": 305,
+      "rocchioDocGetLookups": 680000,
+      "ldaDirectionGetLookups": 3200000,
+      "identicalRanking": true
+    }
+  ]
+}
