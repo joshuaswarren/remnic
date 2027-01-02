@@ -17,6 +17,7 @@ import type { BetterSqlite3Database } from "../runtime/better-sqlite.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { QmdSearchResult, RecallPlanMode } from "../types.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
+import { readMemoryUnlessUnchanged } from "../unchanged-memory-reads.js";
 import { sleepAbortable } from "../utils/sleep.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import type { QueryAwarePrefilter, RecallInvocationOptions } from "./orchestrator-helpers.js";
@@ -178,8 +179,8 @@ async function localCandidates(
       && !isGenericRecallExcludedPath(file, deps.config, "filesystem");
     const paths = (await projectedPaths(storage.dir, query, signal)).filter(allowed);
     const memories = paths.length
-      ? await Promise.all(paths.map(file => storage.readMemoryByPath(file)))
-      : (await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal })).memories;
+      ? await Promise.all(paths.map(file => readMemoryUnlessUnchanged(storage, file)))
+      : (await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, reuseUnchanged: true, abortSignal: signal })).memories;
     throwIfAborted(signal);
     const rows: QmdSearchResult[] = [];
     for (const memory of memories) {

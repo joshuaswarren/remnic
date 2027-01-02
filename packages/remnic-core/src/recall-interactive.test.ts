@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { request, type IncomingMessage } from "node:http";
 import { json } from "node:stream/consumers";
 import { tmpdir } from "node:os";
@@ -241,6 +241,34 @@ test("partial QMD rows are kept when local search finds no token overlap", async
   const { result } = await recall("xylophone nebula", undefined, undefined, 2);
   assert.deepEqual(result.memoryIds, [id]);
   assert.ok(result.sourcesUsed.includes("hot_qmd"));
+});
+
+test("HTTP FTS scoring reuses settled files, keeps admission fresh and sees edits", async (t) => {
+  const { id, memoryDir, orchestrator, recall } = await fixture(t);
+  const storage = await orchestrator.getStorage();
+  orchestrator.qmd.search = async () => [];
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 60_000 });
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  const memory = await storage.getMemoryById(id);
+  assert.ok(memory);
+  const prime = await recall("Citrine launch", undefined, undefined, 1, 10_000);
+  assert.deepEqual(prime.result.memoryIds, [id]);
+  const reads = t.mock.method(storage, "readMemoryByPath");
+  const { result } = await recall("Citrine port", undefined, undefined, 1, 10_000);
+  assert.ok(result.sourcesUsed.includes("local_fts5"));
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.match(result.context, /8312/);
+  // Admission, post-race recheck and serialization still read the winner.
+  assert.equal(reads.mock.calls.filter(call => call.arguments[0] === memory.path).length, 3);
+
+  const raw = await readFile(memory.path, "utf8");
+  await writeFile(memory.path, raw.replace("Citrine", "Saffron").replace("8312", "8412"));
+  // The old index still selects this file; only scoring the edit can reject the stale term.
+  const stale = await recall("Citrine", undefined, undefined, 1, 10_000);
+  assert.deepEqual(stale.result.memoryIds, []);
+  const edited = await recall("launch port", undefined, undefined, 1, 10_000);
+  assert.match(edited.result.context, /8412/);
+  assert.doesNotMatch(edited.result.context, /8312/);
 });
 
 // A lock that keeps readers out exists only outside WAL mode. In WAL mode the index answers while a writer holds it.
