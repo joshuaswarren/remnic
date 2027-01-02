@@ -291,12 +291,16 @@ export interface HarmonicRetrievalResult {
   matchedAnchors: HarmonicMatchedAnchor[];
 }
 
+const ANCHOR_FIELD = { anchor: 1, anchorValue: 2, anchorType: 4, anchorTags: 8 };
+const ANCHOR_FIELDS = Object.entries(ANCHOR_FIELD);
+
 interface HarmonicCandidate {
   node: AbstractionNode;
   nodeScore: number;
   anchorScore: number;
-  matchedFields: Set<string>;
-  matchedAnchors: Map<string, HarmonicMatchedAnchor>;
+  nodeFields: string[];
+  anchorFields: number;
+  matchedAnchors: Map<string, CueAnchor>;
 }
 
 function tokenOverlap(queryTokens: Set<string>, fieldTokens: ReadonlySet<string>): number {
@@ -346,8 +350,8 @@ function scoreNode(tokens: HarmonicNodeTokens, queryTokens: Set<string>): { scor
   return { score, matchedFields };
 }
 
-function scoreAnchor(tokens: HarmonicAnchorTokens, queryTokens: Set<string>): { score: number; matchedFields: string[] } {
-  const matchedFields: string[] = [];
+function scoreAnchor(tokens: HarmonicAnchorTokens, queryTokens: Set<string>): { score: number; matchedFields: number } {
+  let matchedFields = 0;
   let score = 0;
 
   const valueMatches = tokenOverlap(queryTokens, tokens.value);
@@ -355,20 +359,19 @@ function scoreAnchor(tokens: HarmonicAnchorTokens, queryTokens: Set<string>): { 
   const cueMatches = Math.max(valueMatches, normalizedMatches);
   if (cueMatches > 0) {
     score += cueMatches * 4;
-    if (valueMatches > 0) matchedFields.push("anchorValue");
-    if (normalizedMatches > 0) matchedFields.push("anchor");
+    if (valueMatches > 0) matchedFields |= ANCHOR_FIELD.anchorValue;
   }
 
   const typeMatches = tokenOverlap(queryTokens, tokens.type);
   if (typeMatches > 0) {
     score += typeMatches;
-    matchedFields.push("anchorType");
+    matchedFields |= ANCHOR_FIELD.anchorType;
   }
 
   const tagMatches = tokenOverlap(queryTokens, tokens.eligibleTags);
   if (tagMatches > 0) {
     score += tagMatches * 2;
-    matchedFields.push("anchorTags");
+    matchedFields |= ANCHOR_FIELD.anchorTags;
   }
 
   return { score, matchedFields };
@@ -997,7 +1000,8 @@ export async function searchHarmonicRetrieval(options: {
       node,
       nodeScore: score,
       anchorScore: 0,
-      matchedFields: new Set(matchedFields),
+      nodeFields: matchedFields,
+      anchorFields: 0,
       matchedAnchors: new Map(),
     });
   }
@@ -1013,50 +1017,47 @@ export async function searchHarmonicRetrieval(options: {
       const { score, matchedFields } = scoreAnchor(anchorTokens, queryTokens);
       if (score <= 0) continue;
       for (const nodeRef of eligibleNodeRefs) {
-        const node = searchIndex.nodesById.get(nodeRef);
-        if (!node) continue;
-        const existing = candidates.get(nodeRef) ?? {
-          node,
-          nodeScore: 0,
-          anchorScore: 0,
-          matchedFields: new Set<string>(),
-          matchedAnchors: new Map<string, HarmonicMatchedAnchor>(),
-        };
-        existing.anchorScore += score;
-        existing.matchedFields.add("anchor");
-        for (const field of matchedFields) existing.matchedFields.add(field);
-        existing.matchedAnchors.set(anchor.anchorId, {
-          anchorId: anchor.anchorId,
-          anchorType: anchor.anchorType,
-          anchorValue: anchor.anchorValue,
-        });
-        candidates.set(nodeRef, existing);
+        let candidate = candidates.get(nodeRef);
+        if (!candidate) {
+          const node = searchIndex.nodesById.get(nodeRef);
+          if (!node) continue;
+          candidate = { node, nodeScore: 0, anchorScore: 0, nodeFields: [], anchorFields: 0, matchedAnchors: new Map() };
+          candidates.set(nodeRef, candidate);
+        }
+        candidate.anchorScore += score;
+        candidate.anchorFields |= ANCHOR_FIELD.anchor | matchedFields;
+        candidate.matchedAnchors.set(anchor.anchorId, anchor);
       }
     }
   }
 
-  return [...candidates.values()]
-    .map((candidate) => {
-      let score = candidate.nodeScore + candidate.anchorScore;
-      if (options.sessionKey && candidate.node.sessionKey === options.sessionKey) score += 0.5;
-      return {
-        node: candidate.node,
-        score,
-        nodeScore: candidate.nodeScore,
-        anchorScore: candidate.anchorScore,
-        matchedFields: [...candidate.matchedFields].sort(),
-        matchedAnchors: [...candidate.matchedAnchors.values()].sort(
-          (left, right) =>
-            left.anchorType.localeCompare(right.anchorType) || left.anchorValue.localeCompare(right.anchorValue)
-        ),
-      };
-    })
-    .filter((result) => result.nodeScore > 0 || result.anchorScore > 0)
-    .sort(
-      (left, right) =>
-        right.score - left.score ||
-        right.anchorScore - left.anchorScore ||
-        right.node.recordedAt.localeCompare(left.node.recordedAt)
-    )
-    .slice(0, options.maxResults);
+  // Matched fields and anchors are output details, not ranking inputs.
+  const ranked = [];
+  for (const candidate of candidates.values()) {
+    if (!(candidate.nodeScore > 0 || candidate.anchorScore > 0)) continue;
+    let score = candidate.nodeScore + candidate.anchorScore;
+    if (options.sessionKey && candidate.node.sessionKey === options.sessionKey) score += 0.5;
+    ranked.push({ candidate, score });
+  }
+  ranked.sort(
+    (left, right) =>
+      right.score - left.score ||
+      right.candidate.anchorScore - left.candidate.anchorScore ||
+      right.candidate.node.recordedAt.localeCompare(left.candidate.node.recordedAt)
+  );
+  return ranked.slice(0, options.maxResults).map(({ candidate, score }) => ({
+    node: candidate.node,
+    score,
+    nodeScore: candidate.nodeScore,
+    anchorScore: candidate.anchorScore,
+    matchedFields: candidate.nodeFields
+      .concat(ANCHOR_FIELDS.filter(([, bit]) => (candidate.anchorFields & bit) !== 0).map(([field]) => field))
+      .sort(),
+    matchedAnchors: [...candidate.matchedAnchors.values()]
+      .sort(
+        (left, right) =>
+          left.anchorType.localeCompare(right.anchorType) || left.anchorValue.localeCompare(right.anchorValue)
+      )
+      .map(({ anchorId, anchorType, anchorValue }) => ({ anchorId, anchorType, anchorValue })),
+  }));
 }
