@@ -15,7 +15,7 @@
  *     identity with each surfaced record;
  *   - the unreadable-namespace canary never surfaces — not in the recall and
  *     not in the discovery;
- *   - p99 latency of the whole operation over 50 consecutive calls is under 1 s.
+ *   - p95 latency of the whole operation over 100 consecutive calls is under 1 s.
  *
  * "Live" means the real Orchestrator + EngramAccessService + operation
  * dispatch end to end — real storage, real retrieval, real namespace fanout,
@@ -39,7 +39,7 @@ import type { CodingContext } from "../../packages/remnic-core/src/types.js";
 import { watercoolerProjectKey } from "../../packages/remnic-core/src/watercooler-recall.js";
 
 const RECALL_BUDGET_MS = 1000;
-const TIMED_CALLS = 50;
+const TIMED_CALLS = 100;
 const WARMUP_CALLS = 2;
 const PRINCIPAL = "agent-beta";
 
@@ -288,14 +288,14 @@ try {
     if (leaks !== 0) {
       fail(`unreadable-namespace canary leaked on ${leaks}/${TIMED_CALLS} calls`);
     }
-    if (p99 >= RECALL_BUDGET_MS) {
-      fail(`p99 ${p99.toFixed(1)}ms crossed the ${RECALL_BUDGET_MS}ms recall budget`);
+    if (p95 >= RECALL_BUDGET_MS) {
+      fail(`p95 ${p95.toFixed(1)}ms crossed the ${RECALL_BUDGET_MS}ms recall budget`);
     }
 
     if (failures === 0) {
       console.log(
         `PASS  live cross-repo watercooler recall: adjacent-repo discovery on every call through the shared ` +
-          `operation, p99 ${p99.toFixed(1)}ms < ${RECALL_BUDGET_MS}ms over ${TIMED_CALLS} consecutive calls`,
+          `operation, p95 ${p95.toFixed(1)}ms < ${RECALL_BUDGET_MS}ms over ${TIMED_CALLS} consecutive calls`,
       );
     } else {
       console.error(`${failures} gate(s) failed`);

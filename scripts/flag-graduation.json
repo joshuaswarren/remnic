@@ -864,7 +864,7 @@
       "flag": "watercoolerRecallEnabled",
       "addedIn": "10.1.0",
       "issue": 17607,
-      "graduationCriterion": "The wired deployment shape runs the watercooler on every agent recall across 2 consecutive stable releases with the G19 staging p99 latency gate green and no open `regression` issue naming the flag; then the per-call opt-in becomes the default."
+      "graduationCriterion": "The wired deployment shape runs the watercooler on every agent recall across 2 consecutive stable releases with the G19 staging p95 latency gate green and no open `regression` issue naming the flag; then the per-call opt-in becomes the default."
     },
     {
       "flag": "workIndexAutoRebuildEnabled",

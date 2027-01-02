@@ -28,7 +28,7 @@ import { dirname, join } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
-import { evaluateWatercoolerStagingGate, P99_LIMIT_MS, P99_TARGET_MS } from "./check-watercooler-latency.mjs";
+import { evaluateWatercoolerStagingGate, P95_LIMIT_MS, P95_TARGET_MS } from "./check-watercooler-latency.mjs";
 
 export const RECEIPT_MARKER_START = "<!-- g19-watercooler-staging-receipt:start -->";
 export const RECEIPT_MARKER_END = "<!-- g19-watercooler-staging-receipt:end -->";
@@ -227,9 +227,9 @@ export function buildReceipt(report, gate, meta) {
     latencyGate: {
       pass: usable ? gate.latency.ok === true : false,
       recorded: usable ? gate.latency.recorded : 0,
-      p99Ms: usable ? gate.latency.p99Ms : null,
-      limitMs: P99_LIMIT_MS,
-      targetMs: P99_TARGET_MS,
+      p95Ms: usable ? gate.latency.p95Ms : null,
+      limitMs: P95_LIMIT_MS,
+      targetMs: P95_TARGET_MS,
     },
     combinedGate: { pass, harnessOk, failures, warnings },
   };
@@ -264,7 +264,7 @@ export function renderReceiptMarkdown(receipt) {
   const liveDetail = live.pass !== null && Number.isInteger(live.status)
     ? `HTTP ${live.status}${live.ms !== null && live.ms !== undefined ? ` in ${Number(live.ms).toFixed(1)} ms` : ""}${(live.adjacentMembers ?? 0) > 0 ? `, ${live.adjacentMembers} verified adjacent-repo member(s)${live.slugs?.length ? ` (${live.slugs.join(", ")})` : ""}` : ", no verified adjacent-repo member"}`
     : null;
-  const p99Text = latencyGate.p99Ms === null ? "n/a" : `${latencyGate.p99Ms.toFixed(1)} ms`;
+  const p95Text = latencyGate.p95Ms === null ? "n/a" : `${latencyGate.p95Ms.toFixed(1)} ms`;
 
   const lines = [
     `**G19 staging receipt — ${receipt.generatedAt} — ${receipt.verdict}**`,
@@ -285,7 +285,7 @@ export function renderReceiptMarkdown(receipt) {
       live,
       liveDetail
     ),
-    `| 1 s latency gate (recomputed from raw samples) | ${verdictWord(latencyGate.pass)} — p99 ${p99Text} over ${latencyGate.recorded} usable sample(s) (limit ${latencyGate.limitMs} ms, clean target ${latencyGate.targetMs} ms) |`,
+    `| 1 s latency gate (recomputed from raw samples) | ${verdictWord(latencyGate.pass)} — p95 ${p95Text} over ${latencyGate.recorded} usable sample(s) (limit ${latencyGate.limitMs} ms, clean target ${latencyGate.targetMs} ms) |`,
     `| Harness verdict | ${verdictWord(combinedGate.harnessOk)} — ok=${combinedGate.harnessOk}, ${receipt.harnessChecks.passed}/${receipt.harnessChecks.total} checks, ${combinedGate.failures.length} gate failure(s) |`,
   ];
   if (combinedGate.failures.length > 0) {
@@ -329,7 +329,7 @@ export async function postReceipt({ reportPath, runbook = DEFAULT_RUNBOOK, runUr
   const failedGate = (failures) => ({
     ok: false,
     smoke: { ok: false, agentQueryMs: null, adjacentMembers: 0, adjacentSlugs: [], verifiedDiscoveries: 0, failures: [], warnings: [] },
-    latency: { ok: false, recorded: 0, p99Ms: null, failures: [], warnings: [] },
+    latency: { ok: false, recorded: 0, p95Ms: null, failures: [], warnings: [] },
     failures,
     warnings: [],
   });

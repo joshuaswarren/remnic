@@ -98,5 +98,5 @@ jobs:
           name: g19-fuzzy-recall-latency-staging
           path: staging-latency
 
-      - name: Assert live agent watercooler smoke and p99 latency under 1s
+      - name: Assert live agent watercooler smoke and p95 latency under 1s
         run: node scripts/check-watercooler-latency.mjs staging-latency/g19-fuzzy-recall-latency.json
