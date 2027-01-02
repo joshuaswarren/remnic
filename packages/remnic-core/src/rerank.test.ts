@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { initLogger, resetLogger } from "./logger.js";
 import {
   rerankOutputTokenBudget,
   rerankModelReplyIsStructured,
@@ -531,17 +532,6 @@ test("rerankLocalOrNoop fails open to local LLM on HTTP transport, status, paylo
       handler: () => Promise.reject(new DOMException("The operation was aborted", "AbortError")),
     },
     {
-      name: "real timeout expires AbortSignal",
-      timeoutMs: 50,
-      expectFetchCalled: true,
-      handler: (_input, init) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => {
-            reject(init.signal?.reason ?? new DOMException("Timed out", "TimeoutError"));
-          });
-        }),
-    },
-    {
       name: "HTTP 500",
       expectFetchCalled: true,
       handler: () => makeJsonResponse(JSON.stringify({ error: "internal" }), 500),
@@ -785,4 +775,263 @@ test("rerankLocalOrNoop stops without calling local LLM when caller signal abort
   assert.equal(ranked, null);
   assert.equal(calls.length, 1);
   assert.equal(llmCalls, 0);
+});
+
+test("rerankLocalOrNoop enforces one shared timeout deadline across HTTP and LLM fallback", async () => {
+  // Part A: HTTP consumes the entire 60ms timeout budget -> local.chatCompletion is never invoked.
+  let llmCallsWhenExhausted = 0;
+  const { impl: hangingFetch, calls: hangingCalls } = makeFakeFetch((_input, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(init.signal?.reason ?? new DOMException("Timed out", "TimeoutError"));
+      });
+    }),
+  );
+
+  const startedAt = Date.now();
+  const exhaustedResult = await rerankLocalOrNoop({
+    query: "shared budget exhausted",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      async chatCompletion() {
+        llmCallsWhenExhausted += 1;
+        return { content: JSON.stringify({ order: [2, 1] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 60,
+    maxCandidates: 5,
+    cacheEnabled: false,
+    cacheTtlMs: 0,
+    rerankUrl: "http://127.0.0.1:8080/v1/rerank",
+    fetchImpl: hangingFetch,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(exhaustedResult, null);
+  assert.equal(hangingCalls.length, 1);
+  assert.equal(llmCallsWhenExhausted, 0);
+  assert.ok(elapsedMs < 250, `expected bounded elapsed time under 60ms budget, got ${elapsedMs}ms`);
+
+  // Part B: HTTP consumes part of a 250ms budget before failing -> LLM receives only the remaining budget.
+  const llmTimeouts: number[] = [];
+  const { impl: slowFailFetch } = makeFakeFetch(
+    () =>
+      new Promise<Response>((resolve) => {
+        setTimeout(() => resolve(makeJsonResponse(JSON.stringify({ error: "busy" }), 503)), 50);
+      }),
+  );
+
+  const fallbackResult = await rerankLocalOrNoop({
+    query: "shared budget remainder",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      async chatCompletion(_messages, options) {
+        if (options?.timeoutMs !== undefined) llmTimeouts.push(options.timeoutMs);
+        return { content: JSON.stringify({ order: [2, 1] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 250,
+    maxCandidates: 5,
+    cacheEnabled: false,
+    cacheTtlMs: 0,
+    rerankUrl: "http://127.0.0.1:8080/v1/rerank",
+    fetchImpl: slowFailFetch,
+  });
+
+  assert.deepEqual(fallbackResult, ["b", "a"]);
+  assert.equal(llmTimeouts.length, 1);
+  assert.ok(
+    llmTimeouts[0] > 0 && llmTimeouts[0] <= 215,
+    `expected LLM fallback timeout strictly reduced by HTTP duration, got ${llmTimeouts[0]}ms`,
+  );
+});
+
+test("tryHttpRerank sanitizes debug error logs and never leaks URLs or credentials", async (t) => {
+  const debugLines: string[] = [];
+  initLogger(
+    {
+      info() {},
+      warn() {},
+      error() {},
+      debug(msg) {
+        debugLines.push(msg);
+      },
+    },
+    true,
+  );
+  t.after(() => {
+    resetLogger();
+  });
+
+  const secretUrl = "https://user:secretpass@127.0.0.1:9999/v1/rerank";
+  const { impl } = makeFakeFetch(() =>
+    Promise.reject(
+      new TypeError(`fetch failed for ${secretUrl}`, {
+        cause: new Error(`ECONNREFUSED ${secretUrl}`),
+      }),
+    ),
+  );
+
+  const result = await tryHttpRerank({
+    url: secretUrl,
+    query: "sanitize error logs",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    timeoutMs: 200,
+    fetchImpl: impl,
+  });
+
+  assert.equal(result, null);
+  assert.ok(debugLines.length > 0, "expected at least one debug log entry");
+  assert.ok(
+    debugLines.some((line) => line.includes("TypeError")),
+    "expected error class name in debug log",
+  );
+  for (const line of debugLines) {
+    assert.ok(!line.includes("secretpass"), `credential leaked in debug log: ${line}`);
+    assert.ok(!line.includes("user:"), `username leaked in debug log: ${line}`);
+    assert.ok(!line.includes("127.0.0.1:9999"), `raw URL host leaked in debug log: ${line}`);
+  }
+});
+
+test("rerankLocalOrNoop partitions RerankCache by effective reranker (HTTP vs LLM and model)", async () => {
+  const cache = new RerankCache();
+  let llmCalls = 0;
+  const { impl, calls } = makeFakeFetch((_input, init) => {
+    // SAFETY: init.body is the JSON string serialized by tryHttpRerank.
+    const body = JSON.parse(String(init?.body)) as FakeHttpRerankRequestBody;
+    return makeJsonResponse(
+      JSON.stringify({
+        results:
+          body.model === "model-a"
+            ? [
+                { index: 1, relevance_score: 0.9 },
+                { index: 0, relevance_score: 0.1 },
+              ]
+            : [
+                { index: 0, relevance_score: 0.95 },
+                { index: 1, relevance_score: 0.05 },
+              ],
+      }),
+    );
+  });
+
+  const shared = {
+    query: "partitioned cache query",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      async chatCompletion() {
+        llmCalls += 1;
+        return { content: JSON.stringify({ order: [1, 2] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 500,
+    maxCandidates: 5,
+    cache,
+    cacheEnabled: true,
+    cacheTtlMs: 60_000,
+  };
+
+  // 1. Populate cache via HTTP rerank (model-a).
+  const httpA = await rerankLocalOrNoop({
+    ...shared,
+    rerankUrl: "http://127.0.0.1:8080/v1/rerank",
+    rerankModel: "model-a",
+    fetchImpl: impl,
+  });
+  assert.deepEqual(httpA, ["b", "a"]);
+  assert.equal(calls.length, 1);
+  assert.equal(llmCalls, 0);
+
+  // 2. Subsequent call with rerankUrl unset MUST NOT receive the cached HTTP result.
+  const llmRes = await rerankLocalOrNoop({
+    ...shared,
+    fetchImpl: impl,
+  });
+  assert.deepEqual(llmRes, ["a", "b"]);
+  assert.equal(llmCalls, 1);
+  assert.equal(calls.length, 1);
+
+  // 3. Different HTTP model gets its own cache partition.
+  const httpB = await rerankLocalOrNoop({
+    ...shared,
+    rerankUrl: "http://127.0.0.1:8080/v1/rerank",
+    rerankModel: "model-b",
+    fetchImpl: impl,
+  });
+  assert.deepEqual(httpB, ["a", "b"]);
+  assert.equal(calls.length, 2);
+  assert.equal(llmCalls, 1);
+});
+
+test("rerankLocalOrNoop ignores legacy ENGRAM_RERANK_URL when REMNIC_RERANK_URL is unset", async (t) => {
+  const prevRemnicUrl = process.env.REMNIC_RERANK_URL;
+  const prevRemnicModel = process.env.REMNIC_RERANK_MODEL;
+  const prevEngramUrl = process.env.ENGRAM_RERANK_URL;
+  const prevEngramModel = process.env.ENGRAM_RERANK_MODEL;
+  t.after(() => {
+    if (prevRemnicUrl === undefined) delete process.env.REMNIC_RERANK_URL;
+    else process.env.REMNIC_RERANK_URL = prevRemnicUrl;
+    if (prevRemnicModel === undefined) delete process.env.REMNIC_RERANK_MODEL;
+    else process.env.REMNIC_RERANK_MODEL = prevRemnicModel;
+    if (prevEngramUrl === undefined) delete process.env.ENGRAM_RERANK_URL;
+    else process.env.ENGRAM_RERANK_URL = prevEngramUrl;
+    if (prevEngramModel === undefined) delete process.env.ENGRAM_RERANK_MODEL;
+    else process.env.ENGRAM_RERANK_MODEL = prevEngramModel;
+  });
+
+  delete process.env.REMNIC_RERANK_URL;
+  delete process.env.REMNIC_RERANK_MODEL;
+  process.env.ENGRAM_RERANK_URL = "http://127.0.0.1:8080/v1/rerank";
+  process.env.ENGRAM_RERANK_MODEL = "legacy-model";
+
+  let llmCalls = 0;
+  const { impl, calls } = makeFakeFetch(() =>
+    makeJsonResponse(
+      JSON.stringify({
+        results: [
+          { index: 1, relevance_score: 0.9 },
+          { index: 0, relevance_score: 0.1 },
+        ],
+      }),
+    ),
+  );
+
+  const ranked = await rerankLocalOrNoop({
+    query: "ignore legacy env",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      async chatCompletion() {
+        llmCalls += 1;
+        return { content: JSON.stringify({ order: [1, 2] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 500,
+    maxCandidates: 5,
+    cacheEnabled: false,
+    cacheTtlMs: 0,
+    fetchImpl: impl,
+  });
+
+  assert.deepEqual(ranked, ["a", "b"]);
+  assert.equal(calls.length, 0);
+  assert.equal(llmCalls, 1);
 });

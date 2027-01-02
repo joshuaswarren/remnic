@@ -1,5 +1,5 @@
+import { createHash } from "node:crypto";
 import { log } from "./logger.js";
-import { readEnvVar } from "./runtime/env.js";
 
 export interface RerankCandidate {
   id: string;
@@ -26,8 +26,9 @@ export const RERANK_HTTP_SNIPPET_CHARS = 280;
 export const RERANK_LLM_MAX_CANDIDATES = 8;
 
 const RERANK_HTTP_DEFAULT_MODEL = "hailo-rerank";
-const RERANK_HTTP_MIN_TIMEOUT_MS = 50;
+const RERANK_HTTP_MIN_TIMEOUT_MS = 1;
 const RERANK_HTTP_MAX_TIMEOUT_MS = 1000;
+const RERANK_LOCAL_MAX_TIMEOUT_MS = 2500;
 
 export interface HttpRerankOptions {
   url: string;
@@ -93,6 +94,12 @@ function mapHttpRerankResults(
   return scored.map((entry) => ids[entry.index]!);
 }
 
+function httpCacheScope(url: string, model: string): string {
+  // Hash endpoint + model so cache partitions never retain URL credentials in memory keys.
+  const digest = createHash("sha256").update(`${url}\0${model}`).digest("hex");
+  return `http:${digest}`;
+}
+
 /**
  * Call a Cohere/Jina/vLLM/Hailo-10H compatible HTTP `POST /v1/rerank` service.
  * Returns ranked candidate IDs best-first, or `null` to fail open on any error.
@@ -101,9 +108,11 @@ export async function tryHttpRerank(opts: HttpRerankOptions): Promise<string[] |
   const url = parseHttpRerankUrl(opts.url);
   if (url === null || opts.candidates.length === 0 || opts.signal?.aborted) return null;
 
+  const rawTimeout = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : RERANK_HTTP_MAX_TIMEOUT_MS;
+  if (rawTimeout <= 0) return null;
+
   const ids = opts.candidates.map((c) => c.id);
   const model = opts.model?.trim() || RERANK_HTTP_DEFAULT_MODEL;
-  const rawTimeout = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : RERANK_HTTP_MAX_TIMEOUT_MS;
   const httpTimeoutMs = Math.trunc(
     Math.max(RERANK_HTTP_MIN_TIMEOUT_MS, Math.min(rawTimeout, RERANK_HTTP_MAX_TIMEOUT_MS)),
   );
@@ -127,9 +136,8 @@ export async function tryHttpRerank(opts: HttpRerankOptions): Promise<string[] |
       signal,
     });
   } catch (err) {
-    log.debug(
-      `http rerank request failed; falling back to local llm: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    const errName = err instanceof Error && err.name ? err.name : "UnknownError";
+    log.debug(`http rerank request failed (${errName}); falling back to local llm`);
     return null;
   }
 
@@ -303,9 +311,12 @@ export function parseRerankResponse(
   });
 }
 
-export function stableKey(query: string, ids: string[]): string {
+export function stableKey(query: string, ids: string[], scope?: string): string {
   // Keep candidate boundaries explicit; candidate IDs are arbitrary strings.
-  return JSON.stringify([query.trim().toLowerCase(), ids]);
+  const normalizedQuery = query.trim().toLowerCase();
+  return scope === undefined
+    ? JSON.stringify([normalizedQuery, ids])
+    : JSON.stringify([scope, normalizedQuery, ids]);
 }
 
 export function clampSnippet(snippet: string, maxChars: number): string {
@@ -352,31 +363,46 @@ export async function rerankLocalOrNoop(opts: {
   const ids = picked.map((c) => c.id);
   if (ids.length <= 1) return ids;
 
-  const key = stableKey(opts.query, ids);
+  const rawRerankUrl =
+    opts.rerankUrl !== undefined ? opts.rerankUrl : process.env.REMNIC_RERANK_URL?.trim();
+  const validatedUrl = parseHttpRerankUrl(rawRerankUrl);
+  const effectiveModel =
+    opts.rerankModel?.trim() ||
+    process.env.REMNIC_RERANK_MODEL?.trim() ||
+    RERANK_HTTP_DEFAULT_MODEL;
+  const llmCacheKey = stableKey(opts.query, ids, "llm");
+  const httpCacheKey =
+    validatedUrl !== null
+      ? stableKey(opts.query, ids, httpCacheScope(validatedUrl, effectiveModel))
+      : null;
+
   if (opts.cache && opts.cacheEnabled) {
-    const cached = opts.cache.get(key);
+    const cached = opts.cache.get(httpCacheKey ?? llmCacheKey);
     if (cached) return cached;
   }
 
-  const rawRerankUrl =
-    opts.rerankUrl !== undefined ? opts.rerankUrl : readEnvVar("REMNIC_RERANK_URL");
-  const validatedUrl = parseHttpRerankUrl(rawRerankUrl);
+  const totalBudgetMs = Number.isFinite(opts.timeoutMs)
+    ? Math.max(0, Math.min(opts.timeoutMs, RERANK_LOCAL_MAX_TIMEOUT_MS))
+    : RERANK_LOCAL_MAX_TIMEOUT_MS;
+  const deadlineMs = Date.now() + totalBudgetMs;
+
+  let timeoutMs = totalBudgetMs;
   if (validatedUrl !== null) {
+    const httpBudgetMs = Math.min(totalBudgetMs, RERANK_HTTP_MAX_TIMEOUT_MS);
+    if (httpBudgetMs <= 0) return null;
+
     const httpRanked = await tryHttpRerank({
       url: validatedUrl,
-      model:
-        opts.rerankModel?.trim() ||
-        readEnvVar("REMNIC_RERANK_MODEL")?.trim() ||
-        RERANK_HTTP_DEFAULT_MODEL,
+      model: effectiveModel,
       query: opts.query,
       candidates: picked,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: httpBudgetMs,
       signal: opts.signal,
       fetchImpl: opts.fetchImpl,
     });
     if (httpRanked !== null) {
-      if (opts.cache && opts.cacheEnabled) {
-        opts.cache.set(key, httpRanked, opts.cacheTtlMs);
+      if (opts.cache && opts.cacheEnabled && httpCacheKey !== null) {
+        opts.cache.set(httpCacheKey, httpRanked, opts.cacheTtlMs);
       }
       return httpRanked;
     }
@@ -384,6 +410,18 @@ export async function rerankLocalOrNoop(opts: {
       log.debug("local rerank stopped before it had an answer; keeping pre-rerank order");
       return null;
     }
+    if (opts.cache && opts.cacheEnabled) {
+      const cachedLlm = opts.cache.get(llmCacheKey);
+      if (cachedLlm) return cachedLlm;
+    }
+    const llmRemainingMs = deadlineMs - Date.now();
+    if (llmRemainingMs <= 0) {
+      log.debug("local rerank budget exhausted after http rerank; keeping pre-rerank order");
+      return null;
+    }
+    timeoutMs = llmRemainingMs;
+  } else if (timeoutMs <= 0) {
+    return null;
   }
 
   // Candidates go to the model as "1", "2", ... and not by id. Ids are file paths:
@@ -396,8 +434,6 @@ export async function rerankLocalOrNoop(opts: {
     q: opts.query,
     c: picked.map((c, i) => [i + 1, clampSnippet(c.snippet, RERANK_LLM_SNIPPET_CHARS)]),
   });
-
-  const timeoutMs = Math.min(opts.timeoutMs, 2500);
 
   // The client runs one recall-critical request at a time and starts its own
   // timer only when a request's turn comes. Without a signal, a rerank that no
@@ -439,7 +475,7 @@ export async function rerankLocalOrNoop(opts: {
   const rankedIds = parsed.map((p) => ids[p.originalIndex]!);
 
   if (opts.cache && opts.cacheEnabled && rerankModelReplyIsStructured(res.content)) {
-    opts.cache.set(key, rankedIds, opts.cacheTtlMs);
+    opts.cache.set(llmCacheKey, rankedIds, opts.cacheTtlMs);
   }
 
   return rankedIds;
