@@ -3,11 +3,18 @@
 // rebuild saves plus the deferred durable-retry machinery. storage.ts imports
 // these back and re-exports the class + companion types that were previously
 // part of its public API.
-import { mkdir, stat, utimes } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { appendFile, copyFile, mkdir, rename, stat, unlink, utimes } from "node:fs/promises";
 import path from "node:path";
 import { computeContentHash, normalizeContent } from "../content-hash.js";
 import { log } from "../logger.js";
-import { SecureStoreLockedError, readMaybeEncryptedFile, writeMaybeEncryptedFile } from "../secure-store/secure-fs.js";
+import {
+  SecureStoreLockedError,
+  readMaybeEncryptedFile,
+  readMaybeEncryptedFileBuffer,
+  writeMaybeEncryptedFile,
+} from "../secure-store/secure-fs.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { withHeldFileLock } from "../utils/serialize-mutations.js";
 
@@ -35,6 +42,22 @@ function parseHashIndex(raw: string): { versioned: boolean; hashes: Set<string> 
 
 function serializeHashIndex(hashes: Set<string>): string {
   return `${CONTENT_HASH_INDEX_FORMAT_HEADER}\n${[...hashes].join("\n")}\n`;
+}
+
+type PublishedIndex = { size: number; plaintext: boolean };
+
+async function extendPlainIndex(filePath: string, tail: string): Promise<void> {
+  // Keep atomic replacement for lock-free readers. The filesystem can clone
+  // the prefix; even when it must copy, no corpus-sized buffer enters JS.
+  const temp = `${filePath}.tmp-${randomUUID()}`;
+  await copyFile(filePath, temp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+  try {
+    if (tail) await appendFile(temp, tail);
+    await rename(temp, filePath);
+  } catch (err) {
+    await unlink(temp).catch(() => {});
+    throw err;
+  }
 }
 
 /**
@@ -212,6 +235,8 @@ export class ContentHashIndex {
    * without an O(file-size) read on the hot path.
    */
   private lastSyncedFingerprint: DiskFingerprint | null = null;
+  // Only a locked publish establishes the exact set behind this file generation.
+  private published?: PublishedIndex;
   constructor(
     stateDir: string,
     secureStoreKeyProvider: () => Buffer | null = () => null,
@@ -267,6 +292,7 @@ export class ContentHashIndex {
     this.factHashes = new Set(other.factHashes);
     this.formatMigrationRequired = other.formatMigrationRequired;
     this.lastSyncedFingerprint = other.lastSyncedFingerprint;
+    this.published = other.published;
     return true;
   }
 
@@ -289,9 +315,11 @@ export class ContentHashIndex {
   }
 
   /** Record the current on-disk fingerprint as this instance's synced baseline. */
-  private async captureSyncedFingerprint(): Promise<void> {
+  private async captureSyncedFingerprint(published?: PublishedIndex): Promise<void> {
+    this.published = undefined;
     try {
       this.lastSyncedFingerprint = await this.statIndexFile();
+      if (this.lastSyncedFingerprint) this.published = published;
     } catch (err) {
       // A stat failure other than ENOENT leaves no baseline; the next freshness
       // check reports non-current and the caller confirms against the corpus.
@@ -396,6 +424,7 @@ export class ContentHashIndex {
 
   /** Clear all loaded hashes so the next save rewrites the index from scratch. */
   clear(): void {
+    this.published = undefined;
     this.rebuilds += 1;
     if (this.hashes.size > 0) {
       this.hashes.clear();
@@ -415,6 +444,10 @@ export class ContentHashIndex {
 
   /** Persist index to disk if changed (plain whole-file overwrite). */
   async save(): Promise<void> {
+    await this.overwrite(false);
+  }
+
+  private async overwrite(underLock: boolean): Promise<void> {
     if (!this.dirty) return;
     await mkdir(path.dirname(this.filePath), { recursive: true });
     // Snapshot the deltas + overwrite body THIS save publishes BEFORE the write
@@ -427,8 +460,10 @@ export class ContentHashIndex {
     // what we published; late deltas stay pending. Mirrors saveMergingWithDisk.
     const publishedAdded = new Set<string>(this.added);
     const publishedRemoved = new Set<string>(this.removed);
+    const size = this.hashes.size;
     const serialized = serializeHashIndex(this.hashes);
-    await writeMaybeEncryptedFile(this.filePath, serialized, this.secureStoreWriteKeyProvider(), {}, this.memoryDir);
+    const key = this.secureStoreWriteKeyProvider();
+    await writeMaybeEncryptedFile(this.filePath, serialized, key, {}, this.memoryDir);
     this.formatMigrationRequired = false;
     // Consume ONLY the deltas this overwrite published; anything that arrived
     // during the awaits above remains pending for the next save.
@@ -438,7 +473,7 @@ export class ContentHashIndex {
     this.dirty = this.added.size > 0 || this.removed.size > 0;
     // This overwrite is now the on-disk state — re-baseline the freshness
     // fingerprint so our own write is not later mistaken for a peer's (PR #2016).
-    await this.captureSyncedFingerprint();
+    await this.captureSyncedFingerprint(underLock ? { size, plaintext: key === null } : undefined);
     if (this.dirty) {
       // Late deltas landed mid-save: arm a bounded durable retry so they reach
       // disk even without a further batch save — never a silent in-memory-only
@@ -488,32 +523,36 @@ export class ContentHashIndex {
       // anything that arrived meanwhile stays pending for the next save.
       const publishedAdded = new Set<string>(this.added);
       const publishedRemoved = new Set<string>(this.removed);
-      const merged = new Set<string>(publishedAdded);
-      try {
-        const raw = await readMaybeEncryptedFile(this.filePath, this.secureStoreKeyProvider(), this.memoryDir);
-        const parsed = parseHashIndex(raw);
-        if (parsed.versioned) {
-          for (const hash of parsed.hashes) {
-            // Keep prior/concurrent on-disk hashes EXCEPT the ones we removed.
-            if (!publishedRemoved.has(hash)) merged.add(hash);
-          }
+      const size = this.hashes.size;
+      const base = this.published;
+      let merged: Set<string>;
+      let published: PublishedIndex;
+      // With no removals and the same generation, growth by the entire
+      // delta means all rows are new. Zero growth means all are re-adds.
+      // Mixed batches need the full merge. Snapshot before yielding to I/O.
+      if (
+        base &&
+        publishedRemoved.size === 0 &&
+        (size === base.size || size === base.size + publishedAdded.size) &&
+        (await this.isDiskFingerprintCurrent()) &&
+        this.published === base
+      ) {
+        const tail = size === base.size ? "" : `${[...publishedAdded].join("\n")}\n`;
+        const key = this.secureStoreWriteKeyProvider();
+        if (base.plaintext && key === null) {
+          await extendPlainIndex(this.filePath, tail);
         } else {
-          // Do not carry hashes from the pre-NFC format into a v2 write.
-          log.warn(`content-hash index: discarded legacy unversioned entries from ${this.filePath}`);
+          const raw = await readMaybeEncryptedFileBuffer(this.filePath, this.secureStoreKeyProvider(), this.memoryDir);
+          await writeMaybeEncryptedFile(this.filePath, Buffer.concat([raw, Buffer.from(tail)]), key, {}, this.memoryDir);
         }
-      } catch (err) {
-        if (err instanceof SecureStoreLockedError) throw err;
-        if (!isErrnoCode(err, "ENOENT")) throw err;
-        // ENOENT → no on-disk index yet; write our additions as-is.
+        merged = this.hashes;
+        published = { size, plaintext: key === null };
+      } else {
+        merged = await this.mergeDiskRows(publishedAdded, publishedRemoved);
+        const key = this.secureStoreWriteKeyProvider();
+        await writeMaybeEncryptedFile(this.filePath, serializeHashIndex(merged), key, {}, this.memoryDir);
+        published = { size: merged.size, plaintext: key === null };
       }
-      await mkdir(path.dirname(this.filePath), { recursive: true });
-      await writeMaybeEncryptedFile(
-        this.filePath,
-        serializeHashIndex(merged),
-        this.secureStoreWriteKeyProvider(),
-        {},
-        this.memoryDir
-      );
       this.formatMigrationRequired = false;
       // Consume ONLY the deltas we just published; deltas that arrived during
       // the awaits above remain pending.
@@ -530,7 +569,7 @@ export class ContentHashIndex {
       // The reconciled set is now the on-disk state — re-baseline the freshness
       // fingerprint (captured under the held lock) so our own publish is not
       // later mistaken for a peer's advance (PR #2016 review).
-      await this.captureSyncedFingerprint();
+      await this.captureSyncedFingerprint(published);
     };
     await withHeldFileLock(
       `${this.filePath}.lock`,
@@ -572,6 +611,24 @@ export class ContentHashIndex {
       }
     );
     log.debug(`content-hash index: reconcile-saved ${this.hashes.size} hashes`);
+  }
+
+  private async mergeDiskRows(added: Set<string>, removed: Set<string>): Promise<Set<string>> {
+    const merged = new Set(added);
+    try {
+      const raw = await readMaybeEncryptedFile(this.filePath, this.secureStoreKeyProvider(), this.memoryDir);
+      const parsed = parseHashIndex(raw);
+      if (parsed.versioned) {
+        for (const hash of parsed.hashes) {
+          if (!removed.has(hash)) merged.add(hash);
+        }
+      } else {
+        log.warn(`content-hash index: discarded legacy unversioned entries from ${this.filePath}`);
+      }
+    } catch (err) {
+      if (!isErrnoCode(err, "ENOENT")) throw err;
+    }
+    return merged;
   }
 
   /**
@@ -622,9 +679,7 @@ export class ContentHashIndex {
           return;
         }
         await populate();
-        // Publish under the held lock. save() takes no lock (no re-entrancy) and
-        // is a full overwrite that supersedes any pending add/remove deltas.
-        await this.save();
+        await this.overwrite(true);
         published = true;
       }
     );
