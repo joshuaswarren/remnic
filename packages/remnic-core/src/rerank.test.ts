@@ -1164,4 +1164,34 @@ test("rerankLocalOrNoop enforces hard deadline even when HTTP or LLM provider ig
   });
   assert.deepEqual(afterLlm, ["a", "b"]);
   assert.equal(probeCalls, 1);
+
+  // Case 3: Synchronous setup delay before promise return still honors the exact deadline.
+  const syncDelayStart = Date.now();
+  const syncOut = await rerankLocalOrNoop({
+    query: "sync setup delay",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      chatCompletion() {
+        const until = Date.now() + 30;
+        while (Date.now() < until) {
+          // intentional synchronous setup delay
+        }
+        return new Promise((resolve) =>
+          setTimeout(() => resolve({ content: JSON.stringify({ order: [2, 1] }) }), 200),
+        );
+      },
+    },
+    enabled: true,
+    timeoutMs: 45,
+    maxCandidates: 5,
+    cache: new RerankCache(),
+    cacheEnabled: true,
+    cacheTtlMs: 60_000,
+  });
+  const syncElapsed = Date.now() - syncDelayStart;
+  assert.equal(syncOut, null);
+  assert.ok(syncElapsed < 75, `expected sync setup + timer <= 45ms budget, got ${syncElapsed}ms`);
 });

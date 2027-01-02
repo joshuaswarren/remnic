@@ -101,12 +101,18 @@ function httpCacheScope(url: string, model: string): string {
 }
 
 async function awaitWithHardDeadline<T>(
-  work: Promise<T>,
-  timeoutMs: number,
+  startWork: () => Promise<T>,
+  deadlineMs: number,
   limitController: AbortController,
   externalSignal?: AbortSignal,
 ): Promise<{ settled: true; value: T } | { settled: false }> {
-  if (externalSignal?.aborted || limitController.signal.aborted || timeoutMs <= 0) {
+  if (deadlineMs - Date.now() <= 0) {
+    if (!limitController.signal.aborted) limitController.abort();
+    return { settled: false };
+  }
+  const work = startWork();
+  const remainingMs = deadlineMs - Date.now();
+  if (externalSignal?.aborted || limitController.signal.aborted || remainingMs <= 0) {
     if (!limitController.signal.aborted) limitController.abort();
     void work.catch(() => {});
     return { settled: false };
@@ -126,7 +132,7 @@ async function awaitWithHardDeadline<T>(
       resolve({ settled: false });
     };
     const onAbort = () => onStop();
-    const timer = setTimeout(onStop, timeoutMs);
+    const timer = setTimeout(onStop, remainingMs);
     if (externalSignal) {
       externalSignal.addEventListener("abort", onAbort, { once: true });
     }
@@ -135,6 +141,11 @@ async function awaitWithHardDeadline<T>(
         if (done) return;
         done = true;
         cleanup();
+        if (Date.now() > deadlineMs || externalSignal?.aborted || limitController.signal.aborted) {
+          if (!limitController.signal.aborted) limitController.abort();
+          resolve({ settled: false });
+          return;
+        }
         resolve({ settled: true, value });
       },
       (err) => {
@@ -163,64 +174,69 @@ export async function tryHttpRerank(opts: HttpRerankOptions): Promise<string[] |
   const httpTimeoutMs = Math.trunc(
     Math.max(RERANK_HTTP_MIN_TIMEOUT_MS, Math.min(rawTimeout, RERANK_HTTP_MAX_TIMEOUT_MS)),
   );
+  const httpDeadlineMs = Date.now() + httpTimeoutMs;
   const limit = new AbortController();
   const signal = opts.signal ? AbortSignal.any([opts.signal, limit.signal]) : limit.signal;
   const doFetch = opts.fetchImpl ?? fetch;
 
-  const httpWork = (async (): Promise<string[] | null> => {
-    let res: Response;
-    try {
-      res = await doFetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model,
-          query: opts.query,
-          documents: opts.candidates.map((c) => clampSnippet(c.snippet, RERANK_HTTP_SNIPPET_CHARS)),
-          top_n: opts.candidates.length,
-          return_documents: false,
-        }),
-        redirect: "manual",
-        signal,
-      });
-    } catch (err) {
-      const errName = err instanceof Error && err.name ? err.name : "UnknownError";
-      log.debug(`http rerank request failed (${errName}); falling back to local llm`);
-      return null;
-    }
+  const raced = await awaitWithHardDeadline(
+    () =>
+      (async (): Promise<string[] | null> => {
+        let res: Response;
+        try {
+          res = await doFetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              model,
+              query: opts.query,
+              documents: opts.candidates.map((c) => clampSnippet(c.snippet, RERANK_HTTP_SNIPPET_CHARS)),
+              top_n: opts.candidates.length,
+              return_documents: false,
+            }),
+            redirect: "manual",
+            signal,
+          });
+        } catch (err) {
+          const errName = err instanceof Error && err.name ? err.name : "UnknownError";
+          log.debug(`http rerank request failed (${errName}); falling back to local llm`);
+          return null;
+        }
 
-    if (signal.aborted) {
-      void res.body?.cancel().catch(() => {});
-      return null;
-    }
+        if (signal.aborted || Date.now() > httpDeadlineMs) {
+          void res.body?.cancel().catch(() => {});
+          return null;
+        }
 
-    if (!res.ok) {
-      void res.body?.cancel().catch(() => {});
-      log.debug(`http rerank returned HTTP ${res.status}; falling back to local llm`);
-      return null;
-    }
+        if (!res.ok) {
+          void res.body?.cancel().catch(() => {});
+          log.debug(`http rerank returned HTTP ${res.status}; falling back to local llm`);
+          return null;
+        }
 
-    let parsed: HttpRerankWireResponse | null;
-    try {
-      // SAFETY: res.json() returns an unparsed JSON value; mapHttpRerankResults strictly validates
-      // plain-object shape, unique integer indices in [0, take), and finite numeric relevance_score.
-      parsed = (await res.json()) as HttpRerankWireResponse | null;
-    } catch {
-      log.debug("http rerank returned malformed JSON; falling back to local llm");
-      return null;
-    }
+        let parsed: HttpRerankWireResponse | null;
+        try {
+          // SAFETY: res.json() returns an unparsed JSON value; mapHttpRerankResults strictly validates
+          // plain-object shape, unique integer indices in [0, take), and finite numeric relevance_score.
+          parsed = (await res.json()) as HttpRerankWireResponse | null;
+        } catch {
+          log.debug("http rerank returned malformed JSON; falling back to local llm");
+          return null;
+        }
 
-    if (signal.aborted) return null;
+        if (signal.aborted || Date.now() > httpDeadlineMs) return null;
 
-    const rankedIds = mapHttpRerankResults(parsed, ids);
-    if (rankedIds === null) {
-      log.debug("http rerank response failed validation; falling back to local llm");
-      return null;
-    }
-    return rankedIds;
-  })();
-
-  const raced = await awaitWithHardDeadline(httpWork, httpTimeoutMs, limit, opts.signal);
+        const rankedIds = mapHttpRerankResults(parsed, ids);
+        if (rankedIds === null) {
+          log.debug("http rerank response failed validation; falling back to local llm");
+          return null;
+        }
+        return rankedIds;
+      })(),
+    httpDeadlineMs,
+    limit,
+    opts.signal,
+  );
   if (!raced.settled) {
     log.debug("http rerank exceeded deadline; falling back to local llm");
     return null;
@@ -510,21 +526,26 @@ export async function rerankLocalOrNoop(opts: {
   const signal = opts.signal ? AbortSignal.any([opts.signal, limit.signal]) : limit.signal;
   let res: { content: string } | null;
   try {
-    const llmPromise = opts.local.chatCompletion(
-      [
-        { role: "system", content: system },
-        { role: "user", content: user },
-      ],
-      {
-        maxTokens: rerankOutputTokenBudget(ids.length),
-        temperature: 0.0,
-        timeoutMs,
-        operation: "rerank",
-        priority: "recall-critical",
-        signal,
-      }
+    const raced = await awaitWithHardDeadline(
+      () =>
+        opts.local.chatCompletion(
+          [
+            { role: "system", content: system },
+            { role: "user", content: user },
+          ],
+          {
+            maxTokens: rerankOutputTokenBudget(ids.length),
+            temperature: 0.0,
+            timeoutMs,
+            operation: "rerank",
+            priority: "recall-critical",
+            signal,
+          }
+        ),
+      deadlineMs,
+      limit,
+      opts.signal,
     );
-    const raced = await awaitWithHardDeadline(llmPromise, timeoutMs, limit, opts.signal);
     if (!raced.settled) {
       log.debug("local rerank stopped before it had an answer; keeping pre-rerank order");
       return null;
