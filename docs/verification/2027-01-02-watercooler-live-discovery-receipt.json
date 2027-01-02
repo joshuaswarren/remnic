@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "goal": "G19",
+  "ok": true,
+  "mode": "local",
+  "generatedAt": "2027-01-02T00:01:07.615Z",
+  "query": "failing webhook deliveries under load",
+  "homeRepoScope": "default-project-origin-8df526f2",
+  "queryLatencyMs": 171.103,
+  "latencyBudgetMs": 1000,
+  "p99LatencyMs": 535.428,
+  "sampleCount": 50,
+  "discoveredRecords": [
+    {
+      "recordId": "seeded-project-origin-dd165e50",
+      "repoScope": "default-project-origin-dd165e50",
+      "repoSlug": "project-origin-dd165e50",
+      "differentRepoScope": true,
+      "knowledgeKind": "know_fact",
+      "verified": true
+    },
+    {
+      "recordId": "seeded-project-origin-a6f6f231",
+      "repoScope": "default-project-origin-a6f6f231",
+      "repoSlug": "project-origin-a6f6f231",
+      "differentRepoScope": true,
+      "knowledgeKind": "know_fail",
+      "verified": true
+    }
+  ],
+  "deadEndRecords": [
+    {
+      "recordId": "seeded-project-origin-a6f6f231",
+      "repoScope": "default-project-origin-a6f6f231",
+      "repoSlug": "project-origin-a6f6f231",
+      "differentRepoScope": true,
+      "knowledgeKind": "know_fail",
+      "verified": true
+    }
+  ],
+  "breakthroughRecords": [
+    {
+      "recordId": "seeded-project-origin-dd165e50",
+      "repoScope": "default-project-origin-dd165e50",
+      "repoSlug": "project-origin-dd165e50",
+      "differentRepoScope": true,
+      "knowledgeKind": "know_fact",
+      "verified": true
+    }
+  ],
+  "assertions": {
+    "adjacentRepoDiscovered": true,
+    "deadEndRecordDiscovered": true,
+    "breakthroughRecordDiscovered": true,
+    "queryLatencyUnderBudget": true,
+    "p99LatencyUnderBudget": true,
+    "stagingGatePassed": true
+  },
+  "failures": []
+}
