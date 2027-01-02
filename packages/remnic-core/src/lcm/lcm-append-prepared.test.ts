@@ -15,8 +15,8 @@ import { applyLcmSchema } from "./schema.js";
 // batch of N messages must compile its three insert statements once, not once
 // per message; the same holds for summary-node writes.
 
-function openArchive() {
-  const db = openBetterSqlite3(":memory:");
+function openArchive(options?: Parameters<typeof openBetterSqlite3>[1]) {
+  const db = openBetterSqlite3(":memory:", options);
   applyLcmSchema(db);
   return { db, archive: new LcmArchive(db) };
 }
@@ -47,10 +47,76 @@ test("appendMessages prepares its insert statements once per batch, not once per
 
   assert.equal(counts.get(INSERT_MESSAGE_SQL), 1);
   assert.equal(counts.get(INSERT_MESSAGE_FTS_SQL), 1);
-  // Plain messages parse to a rendered text part, so the part statement may
-  // be prepared — at most once for the whole batch.
   assert.ok((counts.get(INSERT_MESSAGE_PART_SQL) ?? 0) <= 1);
 });
+
+test("appendMessages uses a savepoint only for a caller-owned transaction, never per row", (t) => {
+  let savepoints = 0;
+  const { db, archive } = openArchive({
+    verbose(sql) {
+      if (String(sql).startsWith("SAVEPOINT ")) savepoints++;
+    },
+  });
+  t.after(() => { db.close(); });
+  const messages = Array.from({ length: 16 }, (_, i) => ({
+    turnIndex: i,
+    role: "assistant",
+    content: `indexed turn ${i}`,
+    parts: [{ kind: "text" as const, payload: { i } }],
+  }));
+
+  archive.appendMessages("plain", messages, { messagePartsEnabled: false });
+  assert.equal(savepoints, 0);
+  db.transaction(() => archive.appendMessages("parts", messages)).immediate();
+  assert.equal(savepoints, 1);
+
+  const rows = db.prepare(`
+    SELECT m.session_id, m.turn_index, p.payload
+    FROM lcm_messages_fts f JOIN lcm_messages m ON m.id = f.rowid
+    LEFT JOIN lcm_message_parts p ON p.message_id = m.id
+    WHERE lcm_messages_fts MATCH 'indexed' ORDER BY m.id
+  `).all();
+  assert.deepEqual(rows, ["plain", "parts"].flatMap((session_id) =>
+    messages.map(({ turnIndex: i }) => ({
+      session_id, turn_index: i, payload: session_id === "plain" ? null : JSON.stringify({ i }),
+    })),
+  ));
+});
+
+for (const kind of ["single", "batch"]) {
+  test(`a failed ${kind} append rolls back messages, FTS hits and parts without aborting the caller`, (t) => {
+    const { db, archive } = openArchive();
+    t.after(() => { db.close(); });
+    db.exec(`
+      CREATE TRIGGER reject_second_part BEFORE INSERT ON lcm_message_parts
+      WHEN NEW.ordinal = 1 BEGIN SELECT RAISE(ABORT, 'rejected part'); END
+    `);
+    const part = { kind: "text" as const, payload: { text: "marker" } };
+    const rejected = {
+      turnIndex: 2, role: "assistant", content: "marker rejected", parts: [part, part],
+    };
+    db.transaction(() => {
+      archive.appendMessage("s", 0, "user", "marker before");
+      assert.throws(() => {
+        if (kind === "single") {
+          archive.appendMessage("s", 2, rejected.role, rejected.content, undefined, rejected.parts);
+        } else {
+          archive.appendMessages("s", [
+            { turnIndex: 1, role: "user", content: "marker discarded", parts: [part] },
+            rejected,
+          ]);
+        }
+      }, /rejected part/);
+      archive.appendMessage("s", 1, "assistant", "marker after", undefined, [part]);
+    }).immediate();
+
+    const kept = archive.getMessages("s", 0, 2);
+    assert.deepEqual(kept.map((row) => row.content), ["marker before", "marker after"]);
+    const hits = db.prepare("SELECT rowid FROM lcm_messages_fts WHERE lcm_messages_fts MATCH 'marker' ORDER BY rowid");
+    assert.deepEqual(hits.pluck().all(), kept.map((row) => row.id));
+    assert.deepEqual(db.prepare("SELECT message_id FROM lcm_message_parts").pluck().all(), [kept[1]!.id]);
+  });
+}
 
 test("appendMessages prepares the part insert once across many parted messages", () => {
   const { db, archive } = openArchive();
@@ -127,10 +193,7 @@ test("reused statements still write every row identically", () => {
     assert.equal(rows[i]!.metadata, JSON.stringify({ i }));
   }
 
-  // The FTS rows landed once per message, keyed to the message rowid.
-  // SAFETY: this query selects only the numeric COUNT(*) alias.
-  const ftsCount = db
-    .prepare("SELECT COUNT(*) AS n FROM lcm_messages_fts")
-    .get() as { n: number };
-  assert.equal(ftsCount.n, 30);
+  // Without MATCH, external-content FTS5 reads the message table instead of the index.
+  const hits = db.prepare("SELECT rowid FROM lcm_messages_fts WHERE lcm_messages_fts MATCH 'body' ORDER BY rowid");
+  assert.deepEqual(hits.pluck().all(), rows.map((row) => row.id));
 });

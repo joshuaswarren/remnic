@@ -194,26 +194,32 @@ export class LcmArchive {
     metadata?: Record<string, unknown>,
     parts?: LcmMessagePartInput[],
   ): number {
+    return this.db.transaction(() =>
+      this.insertMessage(sessionId, turnIndex, role, content, metadata, parts),
+    )();
+  }
+
+  // Both public append methods own the transaction. A savepoint per row would flush FTS5's pending terms.
+  private insertMessage(
+    sessionId: string,
+    turnIndex: number,
+    role: string,
+    content: string,
+    metadata?: Parameters<LcmArchive["appendMessage"]>[4],
+    parts?: LcmMessagePartInput[],
+  ): number {
     const tokenCount = estimateTokens(content);
     const now = new Date().toISOString();
     const metaJson = metadata ? JSON.stringify(metadata) : null;
+    const stmt = (this.stmtInsertMessage ??= this.db.prepare(INSERT_MESSAGE_SQL));
+    const result = stmt.run(sessionId, turnIndex, role, content, tokenCount, now, metaJson);
+    const rowId = Number(result.lastInsertRowid);
 
-    // One commit covers the message, its FTS row and its parts; inside
-    // appendMessages' transaction this is a savepoint, not an extra commit.
-    return this.db.transaction(() => {
-      const stmt = (this.stmtInsertMessage ??= this.db.prepare(INSERT_MESSAGE_SQL));
-      const result = stmt.run(sessionId, turnIndex, role, content, tokenCount, now, metaJson);
-      const rowId = Number(result.lastInsertRowid);
-
-      // Keep FTS in sync
-      (this.stmtInsertMessageFts ??= this.db.prepare(INSERT_MESSAGE_FTS_SQL)).run(rowId, content);
-
-      if (parts && parts.length > 0) {
-        this.insertMessageParts(rowId, parts, now);
-      }
-
-      return rowId;
-    })();
+    (this.stmtInsertMessageFts ??= this.db.prepare(INSERT_MESSAGE_FTS_SQL)).run(rowId, content);
+    if (parts && parts.length > 0) {
+      this.insertMessageParts(rowId, parts, now);
+    }
+    return rowId;
   }
 
   /** Append multiple messages in a single transaction. */
@@ -248,7 +254,7 @@ export class LcmArchive {
                 renderedContent: msg.content,
               })
             : undefined;
-        this.appendMessage(
+        this.insertMessage(
           sessionId,
           msg.turnIndex,
           msg.role,
