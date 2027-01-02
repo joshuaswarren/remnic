@@ -1035,3 +1035,133 @@ test("rerankLocalOrNoop ignores legacy ENGRAM_RERANK_URL when REMNIC_RERANK_URL 
   assert.equal(calls.length, 0);
   assert.equal(llmCalls, 1);
 });
+
+test("rerankLocalOrNoop enforces hard deadline even when HTTP or LLM provider ignores abort signal", async () => {
+  const cache = new RerankCache();
+
+  // Case 1: Uncooperative HTTP fetch ignores AbortSignal and resolves at 150ms despite 45ms budget.
+  let llmCalls = 0;
+  const { impl: uncooperativeFetch } = makeFakeFetch(
+    () =>
+      new Promise<Response>((resolve) => {
+        setTimeout(
+          () =>
+            resolve(
+              makeJsonResponse(
+                JSON.stringify({
+                  results: [
+                    { index: 1, relevance_score: 0.99 },
+                    { index: 0, relevance_score: 0.1 },
+                  ],
+                }),
+              ),
+            ),
+          150,
+        );
+      }),
+  );
+
+  const t0 = Date.now();
+  const httpOut = await rerankLocalOrNoop({
+    query: "uncooperative http",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      async chatCompletion() {
+        llmCalls += 1;
+        return { content: JSON.stringify({ order: [2, 1] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 45,
+    maxCandidates: 5,
+    cache,
+    cacheEnabled: true,
+    cacheTtlMs: 60_000,
+    rerankUrl: "http://127.0.0.1:8895/v1/rerank",
+    fetchImpl: uncooperativeFetch,
+  });
+  const httpElapsed = Date.now() - t0;
+
+  assert.equal(httpOut, null);
+  assert.equal(llmCalls, 0);
+  assert.ok(httpElapsed < 120, `expected hard deadline near 45ms, got ${httpElapsed}ms`);
+
+  // Wait past the late 150ms resolution and verify late result was NEVER cached.
+  await new Promise((r) => setTimeout(r, 140));
+  const afterHttp = await rerankLocalOrNoop({
+    query: "uncooperative http",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      async chatCompletion() {
+        return { content: JSON.stringify({ order: [1, 2] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 500,
+    maxCandidates: 5,
+    cache,
+    cacheEnabled: true,
+    cacheTtlMs: 60_000,
+    rerankUrl: "http://127.0.0.1:8895/v1/rerank",
+    fetchImpl: makeFakeFetch(() => Promise.reject(new Error("down"))).impl,
+  });
+  assert.deepEqual(afterHttp, ["a", "b"]);
+
+  // Case 2: Uncooperative local LLM ignores AbortSignal and resolves at 150ms despite 45ms budget.
+  const llmCache = new RerankCache();
+  const t1 = Date.now();
+  const llmOut = await rerankLocalOrNoop({
+    query: "uncooperative llm",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      async chatCompletion() {
+        await new Promise((r) => setTimeout(r, 150));
+        return { content: JSON.stringify({ order: [2, 1] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 45,
+    maxCandidates: 5,
+    cache: llmCache,
+    cacheEnabled: true,
+    cacheTtlMs: 60_000,
+  });
+  const llmElapsed = Date.now() - t1;
+
+  assert.equal(llmOut, null);
+  assert.ok(llmElapsed < 120, `expected hard LLM deadline near 45ms, got ${llmElapsed}ms`);
+
+  // Wait past the late 150ms LLM resolution and verify late result was NEVER cached.
+  await new Promise((r) => setTimeout(r, 140));
+  let probeCalls = 0;
+  const afterLlm = await rerankLocalOrNoop({
+    query: "uncooperative llm",
+    candidates: [
+      { id: "a", snippet: "alpha" },
+      { id: "b", snippet: "beta" },
+    ],
+    local: {
+      async chatCompletion() {
+        probeCalls += 1;
+        return { content: JSON.stringify({ order: [1, 2] }) };
+      },
+    },
+    enabled: true,
+    timeoutMs: 500,
+    maxCandidates: 5,
+    cache: llmCache,
+    cacheEnabled: true,
+    cacheTtlMs: 60_000,
+  });
+  assert.deepEqual(afterLlm, ["a", "b"]);
+  assert.equal(probeCalls, 1);
+});
