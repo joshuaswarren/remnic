@@ -12,6 +12,7 @@ import { closeSync, openSync, statSync, writeSync } from "node:fs";
 import { mkdir, readFile, readdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { readProjectedMemoryStatesInSlices } from "../memory-projection-batch.js";
@@ -20,7 +21,12 @@ import { getMemoryProjectionPath, openProjectionReadonly } from "../memory-proje
 import { type BetterSqlite3Database, openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { runSqlInSecondProcess } from "../testing/second-sqlite-process.js";
 import { withTempDir } from "../testing/tmp-dir.js";
-import { backUpAndPublishProjection, backupLiveProjection, projectionPublishTiming, publishProjection } from "./projection-publish.js";
+import {
+  backUpAndPublishProjection,
+  backupLiveProjection,
+  projectionPublishTiming,
+  publishProjection,
+} from "./projection-publish.js";
 import { readPublishedProjectionBuildId } from "./projection-support.js";
 import { rebuildMemoryProjection } from "./rebuild-memory-projection.js";
 
@@ -33,12 +39,18 @@ interface BuildOptions {
 }
 
 /** A small database in the shape a publish looks at: a build id, and rows that all carry the build's name. */
-function build(file: string, name: string, { rows = 200, mode = "delete", pageSize = 4096 }: BuildOptions = {}): string {
+function build(
+  file: string,
+  name: string,
+  { rows = 200, mode = "delete", pageSize = 4096 }: BuildOptions = {}
+): string {
   const db = openBetterSqlite3(file);
   try {
     db.pragma(`page_size = ${pageSize}`);
     db.pragma(`journal_mode = ${mode}`);
-    db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE item(id INTEGER PRIMARY KEY, build TEXT, pad TEXT)");
+    db.exec(
+      "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE item(id INTEGER PRIMARY KEY, build TEXT, pad TEXT)"
+    );
     db.prepare("INSERT INTO meta VALUES ('buildId', ?)").run(name);
     const insert = db.prepare("INSERT INTO item(build, pad) VALUES (?, hex(randomblob(200)))");
     db.transaction(() => {
@@ -126,7 +138,7 @@ function giveUpAfter(t: TestContext, waitMs: number): void {
 async function withFiles(run: (files: { live: string; staged: string; dir: string }) => Promise<void>): Promise<void> {
   await withTempDir(
     (dir) => run({ dir, live: path.join(dir, "live.sqlite"), staged: path.join(dir, "staged.sqlite") }),
-    "remnic-projection-publish-",
+    "remnic-projection-publish-"
   );
 }
 
@@ -191,7 +203,11 @@ for (const [holder, mode, sql] of [
       const { signal, tryFailed } = afterFailedTry();
       const publish = publishProjection(staged, live, signal).then(() => "published");
       try {
-        assert.equal(await Promise.race([publish, tryFailed]), "still trying", "reported as published while the lock is held");
+        assert.equal(
+          await Promise.race([publish, tryFailed]),
+          "still trying",
+          "reported as published while the lock is held"
+        );
         assert.deepEqual(content(live), whole("old"));
       } finally {
         await other.release();
@@ -274,7 +290,10 @@ test("a publish that is locked out to the end fails, and the old build stays", a
     build(live, "old", { mode: "wal" });
     const other = await runSqlInSecondProcess(live, "BEGIN IMMEDIATE");
     try {
-      await assert.rejects(publishProjection(build(staged, "new"), live), /could not publish the rebuilt one, the database stayed locked for 0.2 s/);
+      await assert.rejects(
+        publishProjection(build(staged, "new"), live),
+        /could not publish the rebuilt one, the database stayed locked for 0.2 s/
+      );
     } finally {
       await other.release();
     }
@@ -283,29 +302,32 @@ test("a publish that is locked out to the end fails, and the old build stays", a
 });
 
 // The first step of a copy only takes the lock. So there is a look before any page is copied, also when one step is enough.
-for (const [size, rows, cancelAt] of [["one step", 200, 1], ["several steps", 20_000, 2]] as const) {
-test(`a publish of ${size} that is cancelled halfway leaves the old build`, async () => {
-  await withFiles(async ({ live, staged }) => {
-    build(live, "old", { mode: "wal" });
-    build(staged, "new", { rows });
-    let looks = 0;
-    const cancel = watch({
-      beforeStep() {
-        looks += 1;
-        if (looks === cancelAt) cancel.abort(new Error("the parent is gone"));
-      },
+for (const [size, rows, cancelAt] of [
+  ["one step", 200, 1],
+  ["several steps", 20_000, 2],
+] as const) {
+  test(`a publish of ${size} that is cancelled halfway leaves the old build`, async () => {
+    await withFiles(async ({ live, staged }) => {
+      build(live, "old", { mode: "wal" });
+      build(staged, "new", { rows });
+      let looks = 0;
+      const cancel = watch({
+        beforeStep() {
+          looks += 1;
+          if (looks === cancelAt) cancel.abort(new Error("the parent is gone"));
+        },
+      });
+      await assert.rejects(publishProjection(staged, live, cancel.signal), /the parent is gone/);
+      assert.equal(looks, cancelAt, "the copy had started");
+      assert.deepEqual(content(live), whole("old"));
+      const writer = openBetterSqlite3(live, { timeout: 0 });
+      try {
+        writer.exec("UPDATE meta SET value = value");
+      } finally {
+        writer.close();
+      }
     });
-    await assert.rejects(publishProjection(staged, live, cancel.signal), /the parent is gone/);
-    assert.equal(looks, cancelAt, "the copy had started");
-    assert.deepEqual(content(live), whole("old"));
-    const writer = openBetterSqlite3(live, { timeout: 0 });
-    try {
-      writer.exec("UPDATE meta SET value = value");
-    } finally {
-      writer.close();
-    }
   });
-});
 }
 
 test("while another rebuild publishes, a damaged live file is not touched, and the wait has an end", async (t) => {
@@ -416,7 +438,7 @@ test("two rebuilds from the same second have a backup each, and the one that fai
       });
       const failed = assert.rejects(
         backUpAndPublishProjection(build(path.join(dir, "b.sqlite"), "b"), live, target, cancel.signal),
-        /the parent is gone/,
+        /the parent is gone/
       );
       await waiting.tryFailed;
       await failed;
@@ -476,7 +498,8 @@ for (const [name, apply] of Object.entries(damage)) {
         assert.throws(() => open.prepare("SELECT count(*), sum(length(pad)) FROM item").get());
         const kept = path.join(dir, "backup", "old.sqlite");
         assert.equal(await backupLiveProjection(live, kept), true);
-        if (name === "is no database") assert.ok((await readFile(kept)).equals(damaged), "the damaged file is kept as it was");
+        if (name === "is no database")
+          assert.ok((await readFile(kept)).equals(damaged), "the damaged file is kept as it was");
         await publishProjection(build(staged, "new"), live);
         assert.equal(statSync(live).ino, ino);
         assert.equal(readProjectionBuildId(open), "new");
@@ -503,16 +526,20 @@ test("a live file with another page size is published into, and is back in WAL m
   });
 });
 
-test("a link in place of the live file is replaced, and the file it leads to is not written", { skip: process.platform === "win32" }, async () => {
-  await withFiles(async ({ live, staged, dir }) => {
-    const elsewhere = path.join(dir, "elsewhere.txt");
-    await writeFile(elsewhere, "not ours");
-    await symlink(elsewhere, live);
-    await publishProjection(build(staged, "new"), live);
-    assert.equal(await readFile(elsewhere, "utf8"), "not ours");
-    assert.deepEqual(content(live), whole("new"));
-  });
-});
+test(
+  "a link in place of the live file is replaced, and the file it leads to is not written",
+  { skip: process.platform === "win32" },
+  async () => {
+    await withFiles(async ({ live, staged, dir }) => {
+      const elsewhere = path.join(dir, "elsewhere.txt");
+      await writeFile(elsewhere, "not ours");
+      await symlink(elsewhere, live);
+      await publishProjection(build(staged, "new"), live);
+      assert.equal(await readFile(elsewhere, "utf8"), "not ours");
+      assert.deepEqual(content(live), whole("new"));
+    });
+  }
+);
 
 test("a backup is one file with every commit, also one that is only in the `-wal`", async () => {
   await withFiles(async ({ live, dir }) => {
@@ -540,10 +567,28 @@ async function writeFacts(memoryDir: string, entity: string): Promise<string[]> 
   const dir = path.join(memoryDir, "facts", "2026-01-01");
   await mkdir(dir, { recursive: true });
   const ids = Array.from({ length: FACTS }, (_, n) => `fact-${String(n).padStart(4, "0")}`);
-  await Promise.all(ids.map((id) => writeFile(path.join(dir, `${id}.md`), [
-    "---", `id: ${id}`, "category: fact", "confidence: 0.8", "created: 2026-01-01T00:00:00.000Z",
-    "updated: 2026-01-02T00:00:00.000Z", "status: active", "source: test", `entityRef: ${entity}`, "---", "", `${id} body`, "",
-  ].join("\n"))));
+  await Promise.all(
+    ids.map((id) =>
+      writeFile(
+        path.join(dir, `${id}.md`),
+        [
+          "---",
+          `id: ${id}`,
+          "category: fact",
+          "confidence: 0.8",
+          "created: 2026-01-01T00:00:00.000Z",
+          "updated: 2026-01-02T00:00:00.000Z",
+          "status: active",
+          "source: test",
+          `entityRef: ${entity}`,
+          "---",
+          "",
+          `${id} body`,
+          "",
+        ].join("\n")
+      )
+    )
+  );
   return ids;
 }
 
@@ -584,20 +629,40 @@ test("a read that pauses while a rebuild is published returns one build", async 
     try {
       // Another build with the same `rebuiltAt`, as two rebuilds with the same `now` have.
       const publish = (db: BetterSqlite3Database, name: string) => () =>
-        db.exec(`BEGIN IMMEDIATE; UPDATE memory_current SET entity_ref = '${name}'; UPDATE meta SET value = '${name}' WHERE key = 'buildId'; COMMIT`);
+        db.exec(
+          `BEGIN IMMEDIATE; UPDATE memory_current SET entity_ref = '${name}'; UPDATE meta SET value = '${name}' WHERE key = 'buildId'; COMMIT`
+        );
 
-      const inWal = await duringFirstPause(t, () => readProjectedMemoryStatesInSlices(memoryDir, ids), publish(other, "build-b"));
-      assert.deepEqual([...new Set([...(inWal?.states.values() ?? [])].map((state) => state.entityRef))], ["person-new"]);
+      const inWal = await duringFirstPause(
+        t,
+        () => readProjectedMemoryStatesInSlices(memoryDir, ids),
+        publish(other, "build-b")
+      );
+      assert.deepEqual(
+        [...new Set([...(inWal?.states.values() ?? [])].map((state) => state.entityRef))],
+        ["person-new"]
+      );
       assert.equal(inWal?.rebuiltAt, "2026-02-02T00:00:00.000Z");
       assert.equal(inWal?.complete, true);
 
       // Outside WAL mode the read lets the writer in, so its rows are from both. It must not call them complete.
       assert.equal(other.pragma("journal_mode = DELETE", { simple: true }), "delete");
-      const mixed = await duringFirstPause(t, () => readProjectedMemoryStatesInSlices(memoryDir, ids), publish(other, "build-c"));
-      assert.deepEqual([...new Set([...(mixed?.states.values() ?? [])].map((state) => state.entityRef))], ["build-b", "build-c"]);
+      const mixed = await duringFirstPause(
+        t,
+        () => readProjectedMemoryStatesInSlices(memoryDir, ids),
+        publish(other, "build-c")
+      );
+      assert.deepEqual(
+        [...new Set([...(mixed?.states.values() ?? [])].map((state) => state.entityRef))],
+        ["build-b", "build-c"]
+      );
       assert.equal(mixed?.complete, false);
       // A pause alone is no reason for doubt.
-      const calm = await duringFirstPause(t, () => readProjectedMemoryStatesInSlices(memoryDir, ids), () => {});
+      const calm = await duringFirstPause(
+        t,
+        () => readProjectedMemoryStatesInSlices(memoryDir, ids),
+        () => {}
+      );
       assert.equal(calm?.complete, true);
     } finally {
       other.close();
@@ -657,6 +722,43 @@ test("rebuilds stay whole while two other processes keep opening the file, waiti
       assert.deepEqual(content(live), whole("build-25"));
     } finally {
       for (const { child } of writers) child.kill("SIGKILL");
+    }
+  });
+});
+test("a publish that changes the page size leaves WAL mode and lands the staged page size", async () => {
+  await withFiles(async ({ live, staged }) => {
+    build(live, "old", { mode: "wal" });
+    await publishProjection(build(staged, "new", { pageSize: 8192 }), live);
+    assert.deepEqual(content(live), whole("new"));
+    const db = openBetterSqlite3(live, { readonly: true, fileMustExist: true });
+    try {
+      assert.equal(db.pragma("page_size", { simple: true }), 8192);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("an idle connection of another process only delays a differing-page-size publish until it closes", async (t) => {
+  await withFiles(async ({ live, staged }) => {
+    build(live, "old", { mode: "wal" });
+    // Another process holds the file open with no transaction: idle, but enough
+    // to refuse the switch out of WAL mode that a page-size change needs.
+    const other = await runSqlInSecondProcess(live, "BEGIN; SELECT count(*) FROM item; COMMIT");
+    // It closes while the publish is trying, like a reader going idle for good.
+    const closing = sleep(250).then(() => other.release());
+    try {
+      giveUpAfter(t, 10_000);
+      await publishProjection(build(staged, "new", { pageSize: 8192 }), live);
+    } finally {
+      await closing;
+    }
+    assert.deepEqual(content(live), whole("new"));
+    const db = openBetterSqlite3(live, { readonly: true, fileMustExist: true });
+    try {
+      assert.equal(db.pragma("page_size", { simple: true }), 8192);
+    } finally {
+      db.close();
     }
   });
 });
