@@ -69,6 +69,8 @@ Teardown #12: [does entity resolution do less alias work because aliases are pre
 
 - [2026-12-30](./2026-12-30-weekly-roundup.md): graph-recall PageRank, and sparse KV reuse with DFlash2
 
+Teardown #7: [does surface normalization earn its work in recall scoring?](https://github.com/joshuaswarren/remnic/blob/main/docs/teardowns/surface-normalization/README.md).
+
 ## Index
 
 | # | Date | Teardown | Repro script |
