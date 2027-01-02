@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { log } from "./logger.js";
 
 export interface RerankCandidate {
@@ -18,8 +19,230 @@ export interface RerankCacheEntry {
 /** Snippet chars sent to the local rerank model (full snippets stay in storage). */
 export const RERANK_LLM_SNIPPET_CHARS = 64;
 
+/** Snippet chars sent to an HTTP `/v1/rerank` service (fits 77-token encoders with richer context). */
+export const RERANK_HTTP_SNIPPET_CHARS = 280;
+
 /** Hard cap on candidates included in one local rerank prompt (latency). */
 export const RERANK_LLM_MAX_CANDIDATES = 8;
+
+const RERANK_HTTP_DEFAULT_MODEL = "hailo-rerank";
+const RERANK_HTTP_MIN_TIMEOUT_MS = 1;
+const RERANK_HTTP_MAX_TIMEOUT_MS = 1000;
+const RERANK_LOCAL_MAX_TIMEOUT_MS = 2500;
+
+export interface HttpRerankOptions {
+  url: string;
+  model?: string;
+  query: string;
+  candidates: ReadonlyArray<{ id: string; snippet: string }>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+interface HttpRerankWireResult {
+  index?: number;
+  relevance_score?: number;
+}
+
+interface HttpRerankWireResponse {
+  results?: Array<HttpRerankWireResult | null> | null;
+}
+
+function parseHttpRerankUrl(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  return trimmed;
+}
+
+function mapHttpRerankResults(
+  parsed: HttpRerankWireResponse | null,
+  ids: readonly string[],
+): string[] | null {
+  if (parsed === null || parsed === undefined) return null;
+  if (Array.isArray(parsed) || Object.getPrototypeOf(parsed) !== Object.prototype) return null;
+  const results = parsed.results;
+  if (!Array.isArray(results) || results.length !== ids.length) return null;
+
+  const scored: Array<{ index: number; score: number }> = [];
+  const seen = new Set<number>();
+  for (const item of results) {
+    if (item === null || item === undefined) return null;
+    if (Array.isArray(item) || Object.getPrototypeOf(item) !== Object.prototype) return null;
+    const index = item.index;
+    const score = item.relevance_score;
+    if (index === undefined || !Number.isInteger(index) || index < 0 || index >= ids.length) {
+      return null;
+    }
+    if (seen.has(index)) return null;
+    if (score === undefined || !Number.isFinite(score)) return null;
+    seen.add(index);
+    scored.push({ index, score });
+  }
+  if (scored.length !== ids.length) return null;
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score > a.score ? 1 : -1;
+    return a.index - b.index;
+  });
+  return scored.map((entry) => ids[entry.index]!);
+}
+
+function httpCacheScope(url: string, model: string): string {
+  // Hash endpoint + model so cache partitions never retain URL credentials in memory keys.
+  const digest = createHash("sha256").update(`${url}\0${model}`).digest("hex");
+  return `http:${digest}`;
+}
+
+async function awaitWithHardDeadline<T>(
+  startWork: () => Promise<T>,
+  deadlineMs: number,
+  limitController: AbortController,
+  externalSignal?: AbortSignal,
+): Promise<{ settled: true; value: T } | { settled: false }> {
+  if (deadlineMs - Date.now() <= 0) {
+    if (!limitController.signal.aborted) limitController.abort();
+    return { settled: false };
+  }
+  const work = startWork();
+  const remainingMs = deadlineMs - Date.now();
+  if (externalSignal?.aborted || limitController.signal.aborted || remainingMs <= 0) {
+    if (!limitController.signal.aborted) limitController.abort();
+    void work.catch(() => {});
+    return { settled: false };
+  }
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
+    };
+    const onStop = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      if (!limitController.signal.aborted) limitController.abort();
+      void work.catch(() => {});
+      resolve({ settled: false });
+    };
+    const onAbort = () => onStop();
+    const timer = setTimeout(onStop, remainingMs);
+    if (externalSignal) {
+      externalSignal.addEventListener("abort", onAbort, { once: true });
+    }
+    work.then(
+      (value) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        if (Date.now() > deadlineMs || externalSignal?.aborted || limitController.signal.aborted) {
+          if (!limitController.signal.aborted) limitController.abort();
+          resolve({ settled: false });
+          return;
+        }
+        resolve({ settled: true, value });
+      },
+      (err) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * Call a Cohere/Jina/vLLM/Hailo-10H compatible HTTP `POST /v1/rerank` service.
+ * Returns ranked candidate IDs best-first, or `null` to fail open on any error.
+ */
+export async function tryHttpRerank(opts: HttpRerankOptions): Promise<string[] | null> {
+  const url = parseHttpRerankUrl(opts.url);
+  if (url === null || opts.candidates.length === 0 || opts.signal?.aborted) return null;
+
+  const rawTimeout = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : RERANK_HTTP_MAX_TIMEOUT_MS;
+  if (rawTimeout <= 0) return null;
+
+  const ids = opts.candidates.map((c) => c.id);
+  const model = opts.model?.trim() || RERANK_HTTP_DEFAULT_MODEL;
+  const httpTimeoutMs = Math.trunc(
+    Math.max(RERANK_HTTP_MIN_TIMEOUT_MS, Math.min(rawTimeout, RERANK_HTTP_MAX_TIMEOUT_MS)),
+  );
+  const httpDeadlineMs = Date.now() + httpTimeoutMs;
+  const limit = new AbortController();
+  const signal = opts.signal ? AbortSignal.any([opts.signal, limit.signal]) : limit.signal;
+  const doFetch = opts.fetchImpl ?? fetch;
+
+  const raced = await awaitWithHardDeadline(
+    () =>
+      (async (): Promise<string[] | null> => {
+        let res: Response;
+        try {
+          res = await doFetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              model,
+              query: opts.query,
+              documents: opts.candidates.map((c) => clampSnippet(c.snippet, RERANK_HTTP_SNIPPET_CHARS)),
+              top_n: opts.candidates.length,
+              return_documents: false,
+            }),
+            redirect: "manual",
+            signal,
+          });
+        } catch (err) {
+          const errName = err instanceof Error && err.name ? err.name : "UnknownError";
+          log.debug(`http rerank request failed (${errName}); falling back to local llm`);
+          return null;
+        }
+
+        if (signal.aborted || Date.now() > httpDeadlineMs) {
+          void res.body?.cancel().catch(() => {});
+          return null;
+        }
+
+        if (!res.ok) {
+          void res.body?.cancel().catch(() => {});
+          log.debug(`http rerank returned HTTP ${res.status}; falling back to local llm`);
+          return null;
+        }
+
+        let parsed: HttpRerankWireResponse | null;
+        try {
+          // SAFETY: res.json() returns an unparsed JSON value; mapHttpRerankResults strictly validates
+          // plain-object shape, unique integer indices in [0, take), and finite numeric relevance_score.
+          parsed = (await res.json()) as HttpRerankWireResponse | null;
+        } catch {
+          log.debug("http rerank returned malformed JSON; falling back to local llm");
+          return null;
+        }
+
+        if (signal.aborted || Date.now() > httpDeadlineMs) return null;
+
+        const rankedIds = mapHttpRerankResults(parsed, ids);
+        if (rankedIds === null) {
+          log.debug("http rerank response failed validation; falling back to local llm");
+          return null;
+        }
+        return rankedIds;
+      })(),
+    httpDeadlineMs,
+    limit,
+    opts.signal,
+  );
+  if (!raced.settled) {
+    log.debug("http rerank exceeded deadline; falling back to local llm");
+    return null;
+  }
+  return raced.value;
+}
 
 /** Decode budget scales with id count so long order lists are not truncated. */
 export function rerankOutputTokenBudget(candidateCount: number): number {
@@ -167,9 +390,12 @@ export function parseRerankResponse(
   });
 }
 
-export function stableKey(query: string, ids: string[]): string {
+export function stableKey(query: string, ids: string[], scope?: string): string {
   // Keep candidate boundaries explicit; candidate IDs are arbitrary strings.
-  return JSON.stringify([query.trim().toLowerCase(), ids]);
+  const normalizedQuery = query.trim().toLowerCase();
+  return scope === undefined
+    ? JSON.stringify([normalizedQuery, ids])
+    : JSON.stringify([scope, normalizedQuery, ids]);
 }
 
 export function clampSnippet(snippet: string, maxChars: number): string {
@@ -202,17 +428,83 @@ export async function rerankLocalOrNoop(opts: {
   cacheTtlMs: number;
   /** Aborts when the recall no longer waits for this rerank. */
   signal?: AbortSignal;
+  /** Optional HTTP `/v1/rerank` endpoint (falls back to `REMNIC_RERANK_URL`). */
+  rerankUrl?: string;
+  /** Model name for HTTP `/v1/rerank` (falls back to `REMNIC_RERANK_MODEL` or `"hailo-rerank"`). */
+  rerankModel?: string;
+  /** Injectable fetch implementation for deterministic HTTP rerank tests. */
+  fetchImpl?: typeof fetch;
 }): Promise<string[] | null> {
   if (!opts.enabled) return null;
 
-  const take = Math.min(opts.maxCandidates, RERANK_LLM_MAX_CANDIDATES);
-  const ids = opts.candidates.slice(0, take).map((c) => c.id);
+  const take = Math.min(opts.maxCandidates, RERANK_LLM_MAX_CANDIDATES, opts.candidates.length);
+  const picked = opts.candidates.slice(0, take);
+  const ids = picked.map((c) => c.id);
   if (ids.length <= 1) return ids;
 
-  const key = stableKey(opts.query, ids);
+  const rawRerankUrl =
+    opts.rerankUrl !== undefined ? opts.rerankUrl : process.env.REMNIC_RERANK_URL?.trim();
+  const validatedUrl = parseHttpRerankUrl(rawRerankUrl);
+  const effectiveModel =
+    opts.rerankModel?.trim() ||
+    process.env.REMNIC_RERANK_MODEL?.trim() ||
+    RERANK_HTTP_DEFAULT_MODEL;
+  const llmCacheKey = stableKey(opts.query, ids, "llm");
+  const httpCacheKey =
+    validatedUrl !== null
+      ? stableKey(opts.query, ids, httpCacheScope(validatedUrl, effectiveModel))
+      : null;
+
   if (opts.cache && opts.cacheEnabled) {
-    const cached = opts.cache.get(key);
+    const cached = opts.cache.get(httpCacheKey ?? llmCacheKey);
     if (cached) return cached;
+  }
+
+  const totalBudgetMs = Number.isFinite(opts.timeoutMs)
+    ? Math.max(0, Math.min(opts.timeoutMs, RERANK_LOCAL_MAX_TIMEOUT_MS))
+    : RERANK_LOCAL_MAX_TIMEOUT_MS;
+  const deadlineMs = Date.now() + totalBudgetMs;
+
+  let timeoutMs = totalBudgetMs;
+  if (validatedUrl !== null) {
+    const httpBudgetMs = Math.min(totalBudgetMs, RERANK_HTTP_MAX_TIMEOUT_MS);
+    if (httpBudgetMs <= 0) return null;
+
+    const httpRanked = await tryHttpRerank({
+      url: validatedUrl,
+      model: effectiveModel,
+      query: opts.query,
+      candidates: picked,
+      timeoutMs: httpBudgetMs,
+      signal: opts.signal,
+      fetchImpl: opts.fetchImpl,
+    });
+    if (httpRanked !== null) {
+      if (opts.signal?.aborted || Date.now() > deadlineMs) {
+        log.debug("http rerank finished after deadline; discarding late result");
+        return null;
+      }
+      if (opts.cache && opts.cacheEnabled && httpCacheKey !== null) {
+        opts.cache.set(httpCacheKey, httpRanked, opts.cacheTtlMs);
+      }
+      return httpRanked;
+    }
+    if (opts.signal?.aborted) {
+      log.debug("local rerank stopped before it had an answer; keeping pre-rerank order");
+      return null;
+    }
+    if (opts.cache && opts.cacheEnabled) {
+      const cachedLlm = opts.cache.get(llmCacheKey);
+      if (cachedLlm) return cachedLlm;
+    }
+    const llmRemainingMs = deadlineMs - Date.now();
+    if (llmRemainingMs <= 0) {
+      log.debug("local rerank budget exhausted after http rerank; keeping pre-rerank order");
+      return null;
+    }
+    timeoutMs = llmRemainingMs;
+  } else if (timeoutMs <= 0) {
+    return null;
   }
 
   // Candidates go to the model as "1", "2", ... and not by id. Ids are file paths:
@@ -223,43 +515,53 @@ export async function rerankLocalOrNoop(opts: {
     'Return JSON only: {"order":[number,...]} with the candidate numbers best-first. Every number exactly once.';
   const user = JSON.stringify({
     q: opts.query,
-    c: opts.candidates.slice(0, take).map((c, i) => [i + 1, clampSnippet(c.snippet, RERANK_LLM_SNIPPET_CHARS)]),
+    c: picked.map((c, i) => [i + 1, clampSnippet(c.snippet, RERANK_LLM_SNIPPET_CHARS)]),
   });
-
-  const timeoutMs = Math.min(opts.timeoutMs, 2500);
 
   // The client runs one recall-critical request at a time and starts its own
   // timer only when a request's turn comes. Without a signal, a rerank that no
   // recall waits for any more still takes its turn, and the next recalls wait
   // behind it. Not AbortSignal.timeout(): it throws on a fractional limit.
   const limit = new AbortController();
-  const limitTimer = setTimeout(() => limit.abort(), timeoutMs);
   const signal = opts.signal ? AbortSignal.any([opts.signal, limit.signal]) : limit.signal;
   let res: { content: string } | null;
   try {
-    res = await opts.local.chatCompletion(
-      [
-        { role: "system", content: system },
-        { role: "user", content: user },
-      ],
-      {
-        maxTokens: rerankOutputTokenBudget(ids.length),
-        temperature: 0.0,
-        timeoutMs,
-        operation: "rerank",
-        priority: "recall-critical",
-        signal,
-      }
+    const raced = await awaitWithHardDeadline(
+      () =>
+        opts.local.chatCompletion(
+          [
+            { role: "system", content: system },
+            { role: "user", content: user },
+          ],
+          {
+            maxTokens: rerankOutputTokenBudget(ids.length),
+            temperature: 0.0,
+            timeoutMs,
+            operation: "rerank",
+            priority: "recall-critical",
+            signal,
+          }
+        ),
+      deadlineMs,
+      limit,
+      opts.signal,
     );
+    if (!raced.settled) {
+      log.debug("local rerank stopped before it had an answer; keeping pre-rerank order");
+      return null;
+    }
+    res = raced.value;
   } catch (err) {
     // The local client answers an abort with null, the gateway chain rejects.
     if (!signal.aborted) throw err;
     log.debug("local rerank stopped before it had an answer; keeping pre-rerank order");
     return null;
-  } finally {
-    clearTimeout(limitTimer);
   }
   if (!res?.content) return null;
+  if (signal.aborted || Date.now() > deadlineMs) {
+    log.debug("local rerank finished after deadline; discarding late result");
+    return null;
+  }
 
   const parsed = parseRerankResponse(
     res.content,
@@ -268,7 +570,7 @@ export async function rerankLocalOrNoop(opts: {
   const rankedIds = parsed.map((p) => ids[p.originalIndex]!);
 
   if (opts.cache && opts.cacheEnabled && rerankModelReplyIsStructured(res.content)) {
-    opts.cache.set(key, rankedIds, opts.cacheTtlMs);
+    opts.cache.set(llmCacheKey, rankedIds, opts.cacheTtlMs);
   }
 
   return rankedIds;
